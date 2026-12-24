@@ -14,6 +14,20 @@ reads both settings itself and nothing rewrites either one: both choices stay as
 screen or a remote write turns one on through turn_on() alone, which reads the other and stores this one under
 a lock every such writer takes, in whatever process, so two of them cannot each find the other off.
 
+The two are read as one pair, as the store held them at one moment (snapshot()): under the lock the store itself
+holds while it changes any value, so no write of either setting, by any writer, lands between the two reads. A
+pair put together from two moments could be one that was never stored, and select a correction nobody chose.
+
+Whether a write can land during a read at all. The pair is read for steering only by controlsd and the model
+process, which run only during a drive. Every writer this tree has checks that the car is parked right before
+each write of either setting: the screens, a remote write, a backup being put back (sunnylink/parked_only.py), and
+the manager sets a missing value to its default before any drive. So a write reaches a running reader only when
+its check passed while parked and the write itself was held up past the start of the drive, and each such
+operation has one write in flight at most: several writes inside one read would take as many operations, all
+held up at once. Nothing here leans on that. The pair is one moment's whatever is written, by however many
+writers, in whatever order. The limit is a value put into the store's folder without the store, as a file: that
+takes no lock. The statement checked on every command does not depend on the settings and holds then as well.
+
 The command. Settings are read at different moments by two processes, so they cannot be what keeps one
 steering frame clean. The model process says, for every command it publishes, whether it has ever run Blendful.
 It says so in modelDataV2SP, sent before the modelV2 that carries the command, and names that one message: by
@@ -58,6 +72,9 @@ LaneCorrection = custom.ModelDataV2SP.Command.LaneCorrection
 PROOFS_KEPT = 2
 LOCK_NAME = ".lane_correction.lock"
 LOCK_TIMEOUT = 1.0  # s, the longest a writer waits for another to finish. One holds it for a read and a write
+STORE_LOCK_NAME = ".lock"  # the store's own: Params::put, remove and clearAll hold it while they change a value
+SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait (a screen, a remote write) does so for a write to finish
+SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one the store could not give
 
 
 # ***** the settings *****
@@ -83,22 +100,51 @@ def _read(params, key: str) -> bool | None:
   return value if isinstance(value, bool) else None
 
 
-def stored(params) -> tuple[bool | None, bool | None]:
-  """The two settings as the store has them (Blendful, lane centering), an unset one as its declared default.
-  One that cannot be read is None, which selects nothing.
+def _store_root(params) -> str:
+  """The folder the store keeps its own lock file in: the one above its values."""
+  return os.path.dirname(os.path.normpath(params.get_param_path()))
 
-  They are two reads, and a writer that takes no lock can get in between them: a backup being put back, or
-  either one being turned off. A pair made of one setting from before a change and the other from after it may be
-  one the store never held, and select a correction nobody chose. So Blendful is read again after lane centering,
-  and a pair whose Blendful changed meanwhile is not used: both come back None, which selects nothing, and the
-  next read gets the pair as it then stands. That covers any one, two or three writes landing inside a read. It
-  is not a lock: four or more writes inside the same read, with Blendful put back to what it was, could still
-  pass. What then keeps the two corrections apart is not this read but the statement checked on every command."""
-  blendful = _read(params, BLENDFUL_KEY)
-  centering = _read(params, CENTERING_KEY)
-  if _read(params, BLENDFUL_KEY) is not blendful:
-    return None, None
-  return blendful, centering
+
+def snapshot(params, wait: float = 0.0) -> tuple[bool | None, bool | None] | None:
+  """The two settings (Blendful, lane centering) as the store held them at one moment, an unset one as its declared
+  default and one that cannot be read as None. Or None, when no such pair could be had.
+
+  Read one after the other, the two could come from different moments: any number of writes can land between
+  two reads, and reading again cannot tell a value that never changed from one changed and put back. So both
+  are read while this holds, shared, the lock the store takes for itself whenever it changes a value: every put,
+  remove and clear, of any key, by any process, holds it across the change (common/params.cc). No write lands
+  while it is held here, whoever makes it: a screen, a remote write, a backup being put back, turning one off.
+
+  It never waits longer than `wait` for a write in progress to finish, and with no `wait` not at all: None then.
+  It holds the lock for two reads, so a writer waits for it no longer than it would for another writer. A store
+  that has no such lock to take gives None."""
+  try:
+    fd = os.open(os.path.join(_store_root(params), STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT, 0o775)
+  except Exception:
+    return None
+  try:
+    deadline = time.monotonic() + wait
+    while True:
+      try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        break
+      except BlockingIOError:
+        if time.monotonic() >= deadline:
+          return None
+        time.sleep(0.0005)
+    return _read(params, BLENDFUL_KEY), _read(params, CENTERING_KEY)
+  except Exception:
+    return None
+  finally:
+    os.close(fd)  # gives the lock up
+
+
+def stored(params) -> tuple[bool | None, bool | None]:
+  """The two settings as the store held them at one moment (snapshot()), for a reader that may wait a little for
+  a write in progress: a screen, a remote write. One that cannot be read is None, and so are both when no such
+  pair could be had. None selects nothing."""
+  pair = snapshot(params, SNAPSHOT_WAIT)
+  return (None, None) if pair is None else pair
 
 
 def selection(params) -> str:
@@ -116,21 +162,80 @@ def centering_selected(params) -> bool:
   return selection(params) == CENTERING
 
 
-def centering_choice(params) -> tuple[bool, bool]:
-  """controlsd, each time it refreshes its settings: whether they select lane centering, and, when they do not,
-  whether that is plainly the driver's choice of no correction at all: both read, and both off. Only then may
-  what lane centering was adding be eased out. Both on, Blendful on, or a setting that cannot be read is no such
-  choice: nothing of lane centering's may stay in the command while it is not known that nothing else goes in."""
-  blendful, centering = stored(params)
+def centering_choice(pair: tuple[bool | None, bool | None]) -> tuple[bool, bool]:
+  """What controlsd takes from a pair: whether it selects lane centering, and, when it does not, whether that is
+  plainly the driver's choice of no correction at all: both read, and both off. Only then may what lane centering
+  was adding be eased out. Both on, Blendful on, or a setting that cannot be read is no such choice: nothing of
+  lane centering's may stay in the command while it is not known that nothing else goes in."""
+  blendful, centering = pair
   return selected(blendful, centering) == CENTERING, blendful is False and centering is False
 
 
 def blendful_selected(params, brand: str) -> bool:
-  """The model process, each time it refreshes its settings. On a Rivian Blendful runs only when the settings
-  select it. Other cars follow the Blendful setting alone, as before."""
+  """On a Rivian Blendful runs only when the settings select it. Other cars follow the Blendful setting alone, as
+  before. The model process asks through BlendfulSwitch, which does not wait for the store."""
   if brand != 'rivian':
     return bool(params.get_bool(BLENDFUL_KEY))
   return selection(params) == BLENDFUL
+
+
+class Selection:
+  """The pair of settings one of the two steering processes acts on: the last one it read as the store held it at
+  one moment. Those processes run a loop that must not wait, so they never wait for the store. When a new
+  reading is asked for while a write is in progress, the pair read last goes on standing and the store is asked
+  again on every frame. If it still has not given one after `patience` frames, nothing is selected until it does.
+
+  The pair that stands in was itself stored at one moment, a few seconds earlier at most, which is how old a pair
+  between two refreshes is anyway. A process that has not read one yet has nothing selected."""
+  def __init__(self, params, patience: int):
+    self._params = params
+    self._patience = max(int(patience), 0)
+    self.pair: tuple[bool | None, bool | None] = (None, None)
+    self.owed = 0  # how many times in a row the store has been asked for a newer pair and had none. 0: none is owed
+    self.ask()
+
+  def ask(self) -> None:
+    """At each settings refresh: a newer pair is wanted, now if the store has one, else on the frames after."""
+    self.owed = max(self.owed, 1)
+    self._take()
+
+  def frame(self) -> None:
+    """Once every frame. Asks again while a pair is owed, and costs nothing otherwise."""
+    if self.owed:
+      self.owed += 1
+      self._take()
+
+  def _take(self) -> None:
+    pair = snapshot(self._params)
+    if pair is not None:
+      self.pair, self.owed = pair, 0
+    elif self.owed > self._patience:
+      self.pair = (None, None)
+
+
+class BlendfulSwitch:
+  """The model process's Blendful switch. On a Rivian it is on only while the settings select Blendful, read as
+  one pair (Selection). Other cars follow the Blendful setting alone, as before."""
+  def __init__(self, params, brand: str, patience: int):
+    self._params = params
+    self._selection = Selection(params, patience) if brand == 'rivian' else None
+    self._alone = False
+    if self._selection is None:
+      self.refresh()
+
+  def refresh(self) -> None:
+    """Each time the process refreshes its settings."""
+    if self._selection is not None:
+      self._selection.ask()
+    else:
+      self._alone = bool(self._params.get_bool(BLENDFUL_KEY))
+
+  def frame(self) -> bool:
+    """Once every model frame: whether Blendful runs on it."""
+    if self._selection is None:
+      return self._alone
+    self._selection.frame()
+    return selected(*self._selection.pair) == BLENDFUL
 
 
 def may_turn_on(params, key: str) -> bool:

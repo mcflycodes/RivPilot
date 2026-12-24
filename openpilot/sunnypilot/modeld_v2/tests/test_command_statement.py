@@ -6,6 +6,8 @@ Synthetic lanes only, no drive data.
 """
 import inspect
 import itertools
+import os
+import tempfile
 import time
 from functools import partial
 
@@ -19,8 +21,8 @@ from openpilot.selfdrive.modeld.modeld import get_action_from_model as stock_act
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.modeld import ModelState
 from openpilot.sunnypilot.modeld_v2.tests.test_blendful import frame as lane
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (BLENDFUL_KEY, CENTERING_KEY, CommandHistory, CommandProofs,
-                                                                          blendful_selected, publish_command)
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (BLENDFUL_KEY, CENTERING_KEY, BlendfulSwitch, CommandHistory,
+                                                                          CommandProofs, publish_command)
 
 TINYGRAD, STOCK = "tinygrad", "stock"
 SPEED = 20.0
@@ -32,6 +34,10 @@ NAMED, UNNAMED, NOTHING = "named", "unnamed", "nothing"
 class Settings:
   def __init__(self, blendful=False, centering=True):
     self.values = {BLENDFUL_KEY: blendful, CENTERING_KEY: centering}
+    self.folder = tempfile.TemporaryDirectory()  # a real folder: the pair is read under the store's lock file
+
+  def get_param_path(self, key=""):
+    return os.path.join(self.folder.name, "d", key)
 
   def get(self, key, return_default=False):
     return self.values[key]
@@ -56,6 +62,7 @@ class ModelProcess:
     self.settings = settings or Settings()
     self.blendful = Blendful()
     self.blendful_enabled = False
+    self.blendful_switch = BlendfulSwitch(self.settings, self.brand, 20) if runtime == TINYGRAD else None
     self.history = CommandHistory()
     self.prev_action = log.ModelDataV2.Action()
     self.frames = 0
@@ -73,8 +80,10 @@ class ModelProcess:
     model_v2_send.logMonoTime = int(time.monotonic() * 1e9)  # a new message on every frame, as the loop makes one
     model_v2_send.valid = True
     sp_send.valid = model_v2_send.valid  # as both loops set it
-    if self.runtime == TINYGRAD and self.frames % 60 == 0:  # the loop's settings refresh
-      self.blendful_enabled = blendful_selected(self.settings, self.brand)
+    if self.blendful_switch is not None:
+      if self.frames % 60 == 0:  # the loop's settings refresh
+        self.blendful_switch.refresh()
+      self.blendful_enabled = self.blendful_switch.frame()
     self.frames += 1
     output = {**lane(center=center), "action": np.array([[command * max(2.5, v_ego) ** 2, 0.0]])}
     if not lat_active:

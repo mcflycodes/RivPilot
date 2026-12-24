@@ -5,12 +5,14 @@ real controlsd step with real messages and check where the correction enters and
 """
 import contextlib
 import dataclasses
+import fcntl
 import itertools
 import math
 import os
 import struct
 import subprocess
 import sys
+import threading
 import time
 from typing import cast
 from collections import defaultdict
@@ -33,6 +35,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_ACCEL_NO_
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, CURVE_MAX_LAT_ACCEL, DEFAULT_GAIN,
                                                                           LOOKAHEAD_MAX, MAX_RAW_CORRECTION, PARAM_KEYS, RELEASE_TAU,
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
+from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CommandHistory, LaneCorrection, publish_command, stamp_command
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
@@ -197,24 +200,58 @@ def run(controls, frames=SETTLE):
 
 
 @contextlib.contextmanager
-def settings_read(unreadable=(), written=()):
+def settings_read(unreadable=(), written=(), patience=0.1):
   """What the store gives while this is open. Reading a setting named in `unreadable` fails. `written` holds, for
-  each read of Blendful or lane centering in turn, the settings another writer stores right after that read, in
-  order: a backup being put back while controlsd is reading the pair."""
+  each read of Blendful or lane centering in turn, the settings another thread stores right after that read, one
+  at a time and in order: a backup being put back, or a switch, while controlsd is reading the pair. The reader
+  waits for that thread until it has stored them, or for `patience` when something keeps it from storing. Yields
+  the list of pairs (Blendful, lane centering) the store has held, in order. On leaving, every write is stored."""
   real = Params.get
   pending = [list(writes) for writes in written]
+  now = {key: Params().get(key, return_default=True) for key in (BLENDFUL_KEY, "LaneCenteringEnabled")}
+  held = [(now[BLENDFUL_KEY], now["LaneCenteringEnabled"])]
+  writers: list[threading.Thread] = []
+
+  def write(batch, before, done):
+    if before is not None:
+      before.join()
+    store = Params()
+    for setting, to in batch:
+      store.put_bool(setting, to, block=True)
+      now[setting] = to
+      held.append((now[BLENDFUL_KEY], now["LaneCenteringEnabled"]))
+    done.set()
 
   def get(self, key, *args, **kwargs):
     if key in unreadable:
       raise OSError(f"{key} cannot be read")
     value = real(self, key, *args, **kwargs)
-    if key in (BLENDFUL_KEY, "LaneCenteringEnabled") and pending:
-      for setting, to in pending.pop(0):
-        self.put_bool(setting, to, block=True)
+    if key in (BLENDFUL_KEY, "LaneCenteringEnabled") and pending and threading.current_thread() is threading.main_thread():
+      done = threading.Event()
+      writer = threading.Thread(target=write, args=(pending.pop(0), writers[-1] if writers else None, done))
+      writers.append(writer)
+      writer.start()
+      done.wait(patience)
     return value
 
-  with mock.patch.object(Params, "get", get):
+  try:
+    with mock.patch.object(Params, "get", get):
+      yield held
+  finally:
+    for writer in writers:
+      writer.join(10)
+
+
+@contextlib.contextmanager
+def store_busy():
+  """As while the store is in the middle of changing a value: its own lock, held as a writer holds it."""
+  path = os.path.join(lane_correction._store_root(Params()), lane_correction.STORE_LOCK_NAME)
+  fd = os.open(path, os.O_RDONLY | os.O_CREAT, 0o775)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
     yield
+  finally:
+    os.close(fd)
 
 
 def refresh(controls):
@@ -1061,15 +1098,17 @@ class TestCommandExclusion(OpenpilotTestCase):
     assert all(0.0 <= after <= before for before, after in itertools.pairwise(fade)) and fade[-1] < 1e-5 * established
 
   def test_settings_read_while_a_backup_is_put_back_select_nothing(self):
-    # Both stored off. A backup that holds both on is put back, Blendful first, just after controlsd has read
-    # Blendful as off. Off and on would be lane centering selected, which was never stored: both on runs neither
+    # Both stored off. A backup that holds both on is put back, Blendful first, just as controlsd reads the pair:
+    # handed to the store right after Blendful was read as off. Off and on would be lane centering selected, which
+    # was never stored. The pair is read as the store held it at one moment, so the backup lands after it
     params = Params()
     controls, sm = make_controls(LaneCenteringEnabled=False, Blendful=False)
     self.offset(sm)
     run(controls, 50)
     assert params.get(BLENDFUL_KEY) is False and params.get("LaneCenteringEnabled") is False
-    with settings_read(written=[[(BLENDFUL_KEY, True), ("LaneCenteringEnabled", True)]]):
+    with settings_read(written=[[(BLENDFUL_KEY, True), ("LaneCenteringEnabled", True)]]) as held:
       refresh(controls)
+    assert held == [(False, False), (True, False), (True, True)] and (False, True) not in held
     assert params.get(BLENDFUL_KEY) is True and params.get("LaneCenteringEnabled") is True
     assert not controls.lane_centering.enabled
     for _ in range(SETTLE):
@@ -1077,26 +1116,93 @@ class TestCommandExclusion(OpenpilotTestCase):
       prev = controls.desired_curvature
       assert run(controls, 1) == stock(sm, 1, prev)
       assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
-    refresh(controls)  # and the next read, of the pair as stored, runs neither as well
+    refresh(controls)  # and the next read, of both on, runs neither as well
     assert not controls.lane_centering.enabled
 
-    # The same while lane centering is established: Blendful is turned on just after it was read as off. A pair
-    # read across a change is not acted on, and what was being added is taken away at once, never faded
+    # While lane centering is established: Blendful is turned on just after it was read as off. The pair read is
+    # the one stored at that moment, Blendful off and lane centering on, and it stands until the next refresh. That
+    # one reads both on, and what was being added is taken away at once, never faded
     controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
     self.offset(sm)
     run(controls)
     assert controls.lane_centering.correction * V_EGO ** 2 > 0.3
-    with settings_read(written=[[(BLENDFUL_KEY, True)]]):
+    with settings_read(written=[[(BLENDFUL_KEY, True)]]) as held:
       refresh(controls)
+    assert held == [(False, True), (True, True)] and controls.lane_centering.enabled
+    refresh(controls)
+    assert not controls.lane_centering.enabled
     prev = controls.desired_curvature
     assert run(controls, 1) == stock(sm, 1, prev) and controls.lane_centering.correction == 0.0
 
-    # A controlsd that starts while the backup is landing reads the same way on its first frames
+    # A controlsd that starts while the backup is landing reads the pair the same way: both off, then both on
     params.put_bool(BLENDFUL_KEY, False, block=True)
     params.put_bool("LaneCenteringEnabled", False, block=True)
-    with settings_read(written=[[(BLENDFUL_KEY, True), ("LaneCenteringEnabled", True)]]):
+    with settings_read(written=[[(BLENDFUL_KEY, True), ("LaneCenteringEnabled", True)]]) as held:
       new = Controls()
-    assert not new.lane_centering.enabled and params.get(BLENDFUL_KEY) is True and params.get("LaneCenteringEnabled") is True
+    assert (False, True) not in held and not new.lane_centering.enabled
+    assert params.get(BLENDFUL_KEY) is True and params.get("LaneCenteringEnabled") is True
+
+  def test_a_store_write_in_progress_neither_holds_controlsd_up_nor_drops_lane_centering(self):
+    # Some value is being stored just when controlsd reads its settings again: it does not wait, lane centering goes
+    # on as chosen, and the pair is read on the first frame the store allows. If the store stays busy for a
+    # second, nothing is selected: the correction goes at once, through the same limits, until the pair is read
+    hold = round(STEER_HOLD_OFF / DT_CTRL)
+    controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
+    self.offset(sm)
+    run(controls)
+    established = controls.lane_centering.correction
+    assert established * V_EGO ** 2 > 0.3
+    start = time.monotonic()
+    with store_busy():
+      refresh(controls)
+      for _ in range(30):
+        self.offset(sm)
+        run(controls, 1)
+        assert controls.lane_centering.active and controls.lane_centering.correction > 0.99 * established
+    assert time.monotonic() - start < 2.0, "controlsd did not wait for the store"
+    self.offset(sm)
+    run(controls, 1)
+    assert controls.lane_centering.enabled and controls.lane_centering._selection.owed == 0
+    assert controls.lane_centering.correction > 0.99 * established
+
+    with store_busy():
+      refresh(controls)
+      for frame in range(1, hold):
+        self.offset(sm)
+        run(controls, 1)
+        assert controls.lane_centering.correction > 0.99 * established, frame
+      self.offset(sm)
+      prev = controls.desired_curvature
+      assert run(controls, 1) == stock(sm, 1, prev), "the hundredth frame: nothing added, inside the limits"
+      assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.enabled
+    self.offset(sm)
+    run(controls, 1)
+    assert controls.lane_centering.enabled and controls.lane_centering.active
+    assert 0.0 < controls.lane_centering.correction < 0.05 * established, "read again, it builds up from nothing"
+
+  def test_four_writes_inside_one_read_add_nothing_to_the_steering_request(self):
+    # Both off, and controlsd reads its settings. Blendful is read as off. Both are turned on. Lane centering is read
+    # as on. Both are turned off again, and Blendful still reads off. Off and on, lane centering selected, was never
+    # stored, and the store ends with both off: nothing may be added to the command, on frames said to be clean
+    params = Params()
+    for first, second in ((BLENDFUL_KEY, "LaneCenteringEnabled"), ("LaneCenteringEnabled", BLENDFUL_KEY)):
+      with self.subTest(first=first):
+        controls, sm = make_controls(LaneCenteringEnabled=False, Blendful=False)
+        self.offset(sm)
+        run(controls, 50)
+        with settings_read(written=[[(first, True), (second, True)], [(second, False), (first, False)]]) as held:
+          refresh(controls)
+        assert held == [(False, False), (first == BLENDFUL_KEY, first != BLENDFUL_KEY), (True, True),
+                        (first == BLENDFUL_KEY, first != BLENDFUL_KEY), (False, False)]
+        assert (False, True) not in held or first != BLENDFUL_KEY
+        assert params.get(BLENDFUL_KEY) is False and params.get("LaneCenteringEnabled") is False
+        assert not controls.lane_centering.enabled, "lane centering was selected from a pair that was never stored"
+        for frame in range(SETTLE):
+          self.offset(sm)
+          prev = controls.desired_curvature
+          assert run(controls, 1) == stock(sm, 1, prev), f"frame {frame}: something was added to the steering request"
+          assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+        assert not controls.lane_centering.enabled
 
   def test_settings_are_followed_at_each_refresh_and_never_written(self):
     params = Params()

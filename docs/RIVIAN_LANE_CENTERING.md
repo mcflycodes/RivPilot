@@ -63,9 +63,14 @@ same steering frame. On a Rivian that never happens:
 - **One at a time.** A feature runs only when it is stored on and the other is stored off. With
   both stored on, or with a setting that cannot be read, neither runs and the truck steers on the
   model's request alone. Nothing picks one for you and nothing rewrites either setting. The two
-  are read together, and a reading taken while Blendful was being changed is not used: it could pair
-  one setting from before a change with the other from after it, and select a feature that was never
-  chosen. That reading selects neither, and the next one is taken a few seconds later.
+  are read as one pair, as they were stored at one moment: while they are read, the settings store
+  is held so that no change to either can land in between, whatever is making it: a screen,
+  Sunnylink, a backup being put back, or anything else that saves a setting. Read one after the
+  other without that, a pair could hold one setting from before a change and the other from after
+  it, and select a feature that was never chosen. Steering never waits for the store. If a setting
+  is being saved at the moment the pair is wanted, the pair read last stays in use and the store is
+  asked again on every steering frame. If it has given no pair after a second, neither feature
+  runs until it does.
 - **Chosen while parked.** On a Rivian both switches can be changed only while parked. A switch that
   is on can always be turned off. One that is off can be turned on only while the other is off: turn
   the other off first. This holds on both device screens and for Sunnylink, which refuses a remote
@@ -97,6 +102,14 @@ same steering frame. On a Rivian that never happens:
 
 The Default model cannot run Blendful and says so with every request, so lane centering works with
 it whenever the settings select lane centering.
+
+**Can the settings change while they are being read?** Hardly, in normal use. The settings are read
+only during a drive, and a screen, Sunnylink and a backup being put back each check that the truck
+is parked right before saving each one. A change could reach a drive only if it was checked while
+parked and then held up past the start of the drive, and each such request has one setting in hand
+at most. Reading the pair as one does not rely on that: it holds for any number of changes, in any
+order. It covers every change saved through the settings store. A file written into the store's
+folder by hand is not such a change. The check on every steering frame holds either way.
 
 **If you had Blendful on before updating to a build with lane centering:** lane centering is on by
 default, so both are now stored on and neither runs. Both settings screens show this. Turn off the

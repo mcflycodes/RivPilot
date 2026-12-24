@@ -1,10 +1,15 @@
 """RivPilot: Blendful and lane centering are never in the same Rivian steering command. The settings rule, what the
 model process says about each command it publishes, and what controlsd accepts as said about the command it reads."""
+import collections
+import contextlib
+import fcntl
 import itertools
 import math
 import multiprocessing
 import os
+import random
 import struct
+import tempfile
 import threading
 import time
 from typing import Any
@@ -29,6 +34,10 @@ class FakeParams:
     self.values = {BLENDFUL_KEY: blendful, CENTERING_KEY: centering}
     self.unreadable = set(unreadable)
     self.writes = 0
+    self.folder = tempfile.TemporaryDirectory()  # a real folder: the pair is read under the store's lock file
+
+  def get_param_path(self, key=""):
+    return os.path.join(self.folder.name, "d", key)
 
   def get(self, key, return_default=False):
     if key in self.unreadable:
@@ -78,6 +87,17 @@ def statement(model_v2_msg, blendful_history=False, valid=True, log_time=None, n
 def free(proofs, model_v2_msg) -> bool:
   """controlsd asking about the command in a message it read."""
   return proofs.free_of_blendful(model_v2_msg.modelV2, model_v2_msg.logMonoTime)
+
+
+@contextlib.contextmanager
+def store_busy(params):
+  """As while the store is in the middle of changing a value: its own lock, held as a writer holds it."""
+  fd = os.open(os.path.join(lane_correction._store_root(params), lane_correction.STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT, 0o775)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    yield
+  finally:
+    os.close(fd)
 
 
 def restarted(model_v2_msg):
@@ -174,87 +194,335 @@ class TestSettings(OpenpilotTestCase):
       assert not may_turn_on(FakeParams(False, False, unreadable=(other,)), key)
 
 
-class WrittenBetweenReads(FakeParams):
-  """A store another writer gets into while the pair is being read. `after` holds, for each read in turn, the
-  writes that land right after it, each one setting: a backup being put back, or a screen, stores them one at a
-  time. `held` is every pair the store has held from the first read on."""
-  def __init__(self, blendful, centering, after):
-    super().__init__(blendful, centering)
-    self.after = [list(writes) for writes in after]
-    self.held = []
-    self.reads = 0
+class WrittenByAnotherThread:
+  """The real store, read by this thread while another thread writes it. After each read of one of the two settings
+  the writer is handed the next of `batches` to store, one setting at a time, and the reader waits for it: until
+  it has stored them, or for `patience` when something keeps it from storing. `held` is every pair the store has
+  held, in order. `landed` is how many of the writes had been stored when the reader stopped waiting for them."""
+  def __init__(self, batches, patience=0.1):
+    self.params = Params()
+    self.batches = [list(batch) for batch in batches]
+    self.patience = patience
+    self.now = {key: self.params.get(key, return_default=True) for key in (BLENDFUL_KEY, CENTERING_KEY)}
+    self.held = [(self.now[BLENDFUL_KEY], self.now[CENTERING_KEY])]
+    self.landed = 0
+    self.writers: list[threading.Thread] = []
 
-  def get(self, key, return_default=False):
-    if not self.held:
-      self.held.append((self.values[BLENDFUL_KEY], self.values[CENTERING_KEY]))
-    value = super().get(key, return_default)
-    writes = self.after[self.reads] if self.reads < len(self.after) else []
-    self.reads += 1
-    for written, to in writes:
-      self.values[written] = to
-      self.held.append((self.values[BLENDFUL_KEY], self.values[CENTERING_KEY]))
+  def get(self, key, *args, **kwargs):
+    value = self.params.get(key, *args, **kwargs)
+    if key in (BLENDFUL_KEY, CENTERING_KEY) and self.batches:
+      done = threading.Event()
+      before = self.writers[-1] if self.writers else None
+      writer = threading.Thread(target=self._write, args=(self.batches.pop(0), before, done))
+      self.writers.append(writer)
+      writer.start()
+      done.wait(self.patience)
+      self.landed = len(self.held) - 1
     return value
 
+  def _write(self, batch, before, done):
+    if before is not None:
+      before.join()  # the batches are stored in the order they were handed over
+    store = Params()
+    for key, value in batch:
+      store.put_bool(key, value, block=True)
+      self.now[key] = value
+      self.held.append((self.now[BLENDFUL_KEY], self.now[CENTERING_KEY]))
+    done.set()
 
-class TestSettingsReadWhileWritten(OpenpilotTestCase):
-  """The two settings are two reads. A pair made of one setting from before a change and the other from after it
-  may be one the store never held, and so select a correction that was never chosen."""
+  def finish(self):
+    """The read is over: every write still waiting is stored now."""
+    for writer in self.writers:
+      writer.join(10)
+      assert not writer.is_alive()
 
-  def test_a_restore_that_lands_between_the_two_reads_selects_nothing(self):
-    # Both off, and a backup with both on is put back, Blendful first, after this reader has read Blendful as off.
-    # Off and on would be lane centering selected, which the store held at no moment
-    landing = [[(BLENDFUL_KEY, True), (CENTERING_KEY, True)]]
-    params = WrittenBetweenReads(False, False, landing)
-    assert stored(params) == (None, None)
-    assert (False, True) not in params.held
-    # the next read, with nothing written during it, is the pair as stored
-    assert stored(params) == (True, True) and selection(params) == NONE and in_conflict(params)
-    # neither process takes anything from the read that was written across, whichever setting went in first
-    for writes in (landing[0], landing[0][::-1]):
-      assert not centering_selected(WrittenBetweenReads(False, False, [writes]))
-      assert not blendful_selected(WrittenBetweenReads(False, False, [writes]), "rivian")
-      assert lane_correction.centering_choice(WrittenBetweenReads(False, False, [writes])) == (False, False)
-    # both on going to both off, Blendful first: on and off would be Blendful selected, also never stored
-    params = WrittenBetweenReads(True, True, [[(BLENDFUL_KEY, False), (CENTERING_KEY, False)]])
-    assert not blendful_selected(params, "rivian") and (True, False) not in params.held
+  def __getattr__(self, name):
+    return getattr(self.params, name)
+
+
+class TestSettingsAtOneMoment(OpenpilotTestCase):
+  """The pair a process acts on is one the store held at one moment, whatever is written while it is read."""
+
+  def _store(self, blendful, centering):
+    params = Params()
+    params.put_bool(BLENDFUL_KEY, blendful, block=True)
+    params.put_bool(CENTERING_KEY, centering, block=True)
+
+  def test_four_writes_inside_one_read_select_nothing_that_was_never_stored(self):
+    # Both off. Blendful is read as off. Both are turned on. Lane centering is read as on. Both are turned off again.
+    # Blendful, read a second time, is off as before. Off and on, lane centering selected, was never stored
+    for first, second, never in ((BLENDFUL_KEY, CENTERING_KEY, (False, True)), (CENTERING_KEY, BLENDFUL_KEY, (True, False))):
+      for read in (stored, selection, centering_selected, lambda store: blendful_selected(store, "rivian"), in_conflict):
+        with self.subTest(first=first, read=getattr(read, "__name__", "blendful_selected")):
+          self._store(False, False)
+          store = WrittenByAnotherThread([[(first, True), (second, True)], [(second, False), (first, False)]])
+          result = read(store)
+          store.finish()
+          assert len(store.held) == 5 and store.held[0] == store.held[-1] == (False, False) and store.held[2] == (True, True)
+          assert never not in store.held
+          if read is stored:
+            assert result in store.held, f"read {result}, which the store never held"
+          assert result in ((False, False), NONE, False), f"selected {result} from a pair that was never stored"
+          assert store.landed == 0, "no write is stored between the two reads: the writer waits until the pair is read"
+
+  def test_four_writes_from_both_on_select_nothing_that_was_never_stored(self):
+    # The same from both on: on, [both off], off, [both on], on again would be Blendful on and lane centering off
+    for first, second, never in ((BLENDFUL_KEY, CENTERING_KEY, (True, False)), (CENTERING_KEY, BLENDFUL_KEY, (False, True))):
+      with self.subTest(first=first):
+        self._store(True, True)
+        store = WrittenByAnotherThread([[(first, False), (second, False)], [(second, True), (first, True)]])
+        pair = stored(store)
+        store.finish()
+        assert never not in store.held and pair in store.held, f"read {pair}, which the store never held"
+        self._store(True, True)
+        store = WrittenByAnotherThread([[(first, False), (second, False)], [(second, True), (first, True)]])
+        assert not blendful_selected(store, "rivian")
+        store.finish()
+        self._store(True, True)
+        store = WrittenByAnotherThread([[(first, False), (second, False)], [(second, True), (first, True)]])
+        assert not centering_selected(store)
+        store.finish()
+
+  def test_whatever_is_handed_over_during_a_read_waits_until_it_is_over(self):
+    # Any writes of either setting, by a writer that takes no lock of ours, handed over after each of the two reads:
+    # the pair read is the one stored when the read began, and every write is stored after it
+    rng = random.Random(7)
+    writes = [(key, value) for key in (BLENDFUL_KEY, CENTERING_KEY) for value in (True, False)]
+    for case in range(12):
+      first = (rng.random() < 0.5, rng.random() < 0.5)
+      self._store(*first)
+      store = WrittenByAnotherThread([[rng.choice(writes) for _ in range(rng.randint(1, 3))] for _ in range(2)], patience=0.03)
+      pair = stored(store)
+      store.finish()
+      assert pair == first == store.held[0] and store.landed == 0, case
+      assert stored(Params()) == store.held[-1], case
+
+  def test_the_lock_taken_is_the_one_every_store_write_holds(self):
+    # What makes the pair one moment's: the store's writers wait for the lock the read holds. Held here as the read
+    # holds it, a put of either setting, a remove and a put of some other key all wait, and go through once it is
+    # given up
+    params = Params()
+    self._store(False, False)
+    path = os.path.join(lane_correction._store_root(params), lane_correction.STORE_LOCK_NAME)
+    assert os.path.isfile(path), "the store's own lock file, made when it stored the two values"
+
+    def values():
+      return [params.get(key, return_default=True) for key in (BLENDFUL_KEY, CENTERING_KEY, "IsMetric")]
+
+    changes = {
+      "a put": lambda store: store.put_bool(BLENDFUL_KEY, True, block=True),
+      "a remove": lambda store: store.remove(BLENDFUL_KEY),
+      "a put of another key": lambda store: store.put_bool("IsMetric", not params.get_bool("IsMetric"), block=True),
+      "a put that does not wait for its result": lambda store: store.put_bool(CENTERING_KEY, True),
+    }
+    for name, change in changes.items():
+      with self.subTest(name):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+          fcntl.flock(fd, fcntl.LOCK_SH)
+          before = values()
+          store = Params()
+          writer = threading.Thread(target=change, args=(store,))
+          writer.start()
+          time.sleep(0.15)
+          assert values() == before, f"{name} was stored while the lock was held"
+        finally:
+          os.close(fd)
+        writer.join(10)
+        deadline = time.monotonic() + 10
+        while values() == before and time.monotonic() < deadline:
+          time.sleep(0.005)
+        assert values() != before, f"{name} was never stored"
+        del store
+
+  def test_a_write_in_progress_is_waited_for_no_longer_than_asked(self):
+    params = Params()
+    self._store(False, True)
+    with store_busy(params):
+      start = time.monotonic()
+      assert lane_correction.snapshot(params) is None
+      assert time.monotonic() - start < 0.05, "with no wait asked for, it does not wait at all"
+      start = time.monotonic()
+      assert lane_correction.snapshot(params, 0.1) is None
+      assert 0.1 <= time.monotonic() - start < 0.5
+      start = time.monotonic()
+      assert stored(params) == (None, None) and time.monotonic() - start < 0.5
+      assert selection(params) == NONE and not centering_selected(params) and not in_conflict(params)
+      assert not blendful_selected(params, "rivian")
+    assert lane_correction.snapshot(params) == (False, True) == stored(params) and centering_selected(params)
+
+    # a reader that may wait gets the pair when the write finishes inside its wait
+    held = threading.Event()
+
+    def write():
+      with store_busy(params):
+        held.set()
+        time.sleep(0.03)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    assert held.wait(5)
+    start = time.monotonic()
+    assert lane_correction.snapshot(params, 2.0) == (False, True) and time.monotonic() - start < 1.0
+    writer.join(10)
+
+  def test_a_store_with_no_lock_to_take_selects_nothing(self):
+    class NoFolder:
+      def get(self, key, return_default=False):
+        return key == CENTERING_KEY
+
+      def get_bool(self, key):
+        return self.get(key)
+
+    assert lane_correction.snapshot(NoFolder()) is None and stored(NoFolder()) == (None, None)
+    assert selection(NoFolder()) == NONE and not centering_selected(NoFolder()) and not blendful_selected(NoFolder(), "rivian")
+    assert blendful_selected(NoFolder(), "toyota") is False  # another car reads the one setting, as before
+
+    class Gone(NoFolder):
+      def get_param_path(self, key=""):
+        return "/no/such/folder/d"
+
+    assert lane_correction.snapshot(Gone()) is None and stored(Gone()) == (None, None) and selection(Gone()) == NONE
 
   def test_what_controlsd_takes_from_each_pair(self):
     # selected: lane centering on and Blendful off. Plainly off: both read, and both off. Nothing else is either
+    for blendful, centering in itertools.product((True, False, None), repeat=2):
+      assert lane_correction.centering_choice((blendful, centering)) == (blendful is False and centering is True,
+                                                                         blendful is False and centering is False)
     for blendful, centering in itertools.product((True, False, None, 0, 1, "1"), repeat=2):
-      choice = lane_correction.centering_choice(FakeParams(blendful, centering))
-      assert choice == (blendful is False and centering is True, blendful is False and centering is False)
+      pair = stored(FakeParams(blendful, centering))
+      assert pair == (blendful if isinstance(blendful, bool) else None, centering if isinstance(centering, bool) else None)
     for unreadable in ((BLENDFUL_KEY,), (CENTERING_KEY,), (BLENDFUL_KEY, CENTERING_KEY)):
       for blendful, centering in itertools.product((True, False), repeat=2):
-        assert lane_correction.centering_choice(FakeParams(blendful, centering, unreadable)) == (False, False)
+        assert lane_correction.centering_choice(stored(FakeParams(blendful, centering, unreadable))) == (False, False)
+    assert lane_correction.centering_choice((None, None)) == (False, False)
 
-  def test_a_pair_is_only_ever_one_the_store_held(self):
-    # From every stored pair, up to three single writes of either setting, landing after any of the reads: what is
-    # read is a pair the store held at some moment during the read, or nothing
-    writes = [(key, value) for key in (BLENDFUL_KEY, CENTERING_KEY) for value in (True, False)]
-    checked = unread = 0
-    for blendful, centering in itertools.product((True, False), repeat=2):
-      for count in (0, 1, 2, 3):
-        for sequence in itertools.product(writes, repeat=count):
-          for cuts in itertools.combinations_with_replacement(range(count + 1), 2):
-            after = [sequence[:cuts[0]], sequence[cuts[0]:cuts[1]], sequence[cuts[1]:]]
-            params = WrittenBetweenReads(blendful, centering, after)
-            pair = stored(params)
-            checked += 1
-            if pair == (None, None):
-              unread += 1
-              continue
-            assert pair in params.held, (blendful, centering, after, pair)
-    assert checked > 1500 and 0 < unread < checked / 2, (checked, unread)
+  def test_a_process_that_cannot_wait_keeps_its_last_pair_for_a_while_then_selects_nothing(self):
+    params = Params()
+    self._store(False, True)
+    chosen = lane_correction.Selection(params, 5)
+    assert chosen.pair == (False, True) and chosen.owed == 0
+    with mock.patch.object(lane_correction, "snapshot", side_effect=AssertionError("the store was asked")):
+      for _ in range(10):
+        chosen.frame()  # with nothing owed a frame does not go to the store at all
+    self._store(True, True)
+    assert chosen.pair == (False, True), "between refreshes it is the pair it read"
 
-  def test_an_undisturbed_read_is_the_pair_as_stored(self):
-    for blendful, centering in itertools.product((True, False), repeat=2):
-      params = WrittenBetweenReads(blendful, centering, [])
-      assert stored(params) == (blendful, centering)
-    # a write to lane centering alone between the reads gives the pair from before it or after it: both were held
-    params = WrittenBetweenReads(False, True, [[(CENTERING_KEY, False)]])
-    assert stored(params) == (False, False)
-    params = WrittenBetweenReads(False, True, [[], [(CENTERING_KEY, False)]])
-    assert stored(params) == (False, True)
+    with store_busy(params):
+      start = time.monotonic()
+      chosen.ask()
+      assert chosen.pair == (False, True) and chosen.owed == 1
+      for frame in range(1, 5):
+        chosen.frame()
+        assert chosen.pair == (False, True), frame
+      chosen.frame()
+      assert chosen.pair == (None, None), "after five frames of asking, nothing is selected"
+      for _ in range(200):
+        chosen.frame()
+        assert chosen.pair == (None, None)
+      assert time.monotonic() - start < 0.5, "and none of that waited for the store"
+    chosen.frame()
+    assert chosen.pair == (True, True) and chosen.owed == 0, "the first frame the store can be read on"
+
+    # a refresh that comes round again while a pair is still owed does not start the count over
+    self._store(False, True)
+    chosen.ask()
+    assert chosen.pair == (False, True)
+    with store_busy(params):
+      chosen.ask()
+      chosen.frame()
+      chosen.frame()
+      chosen.ask()
+      chosen.frame()
+      chosen.frame()
+      assert chosen.pair == (False, True)
+      chosen.frame()
+      assert chosen.pair == (None, None)
+
+    # a process that starts while a write is in progress has nothing selected, and reads the pair once it can
+    with store_busy(params):
+      new = lane_correction.Selection(params, 5)
+      assert new.pair == (None, None) and new.owed == 1
+      new.frame()
+      assert new.pair == (None, None)
+    new.frame()
+    assert new.pair == (False, True) and new.owed == 0
+
+    # with no patience at all, nothing ever stands in
+    strict = lane_correction.Selection(params, 0)
+    assert strict.pair == (False, True)
+    with store_busy(params):
+      strict.ask()
+      assert strict.pair == (None, None)
+
+  def test_the_model_process_switch_follows_the_pair_without_waiting(self):
+    params = Params()
+    self._store(True, False)
+    switch = lane_correction.BlendfulSwitch(params, "rivian", 3)
+    assert switch.frame() is True
+    self._store(True, True)
+    assert switch.frame() is True, "read at a refresh, not on every frame"
+    switch.refresh()
+    assert switch.frame() is False, "both on: neither runs"
+    self._store(True, False)
+    switch.refresh()
+    assert switch.frame() is True
+    with store_busy(params):
+      start = time.monotonic()
+      switch.refresh()
+      assert [switch.frame() for _ in range(4)] == [True, True, False, False], "it stands for a while, then Blendful is off"
+      assert time.monotonic() - start < 0.5
+    assert switch.frame() is True
+    with store_busy(params):
+      assert lane_correction.BlendfulSwitch(params, "rivian", 3).frame() is False, "a process that has read nothing yet"
+
+    # any other car: the Blendful setting alone, read at each refresh, with no pair and no lock
+    class Alone:
+      def __init__(self):
+        self.on, self.reads = True, 0
+
+      def get_bool(self, key):
+        assert key == BLENDFUL_KEY
+        self.reads += 1
+        return self.on
+
+    alone = Alone()
+    switch = lane_correction.BlendfulSwitch(alone, "toyota", 3)
+    assert switch.frame() is True and alone.reads == 1
+    alone.on = False
+    assert switch.frame() is True and alone.reads == 1
+    switch.refresh()
+    assert switch.frame() is False and alone.reads == 2
+
+  def test_a_reader_racing_a_writer_never_gets_a_pair_that_was_not_stored(self):
+    # A writer going round the four writes as fast as the store lets it, and a reader taking pairs meanwhile, with
+    # and without waiting. The store only ever holds three of the four pairs
+    for first, second, never in ((BLENDFUL_KEY, CENTERING_KEY, (False, True)), (CENTERING_KEY, BLENDFUL_KEY, (True, False))):
+      with self.subTest(first=first):
+        self._store(False, False)
+        stop = threading.Event()
+        rounds = [0]
+
+        def write(first=first, second=second, stop=stop, rounds=rounds):
+          store = Params()
+          while not stop.is_set():
+            for key, value in ((first, True), (second, True), (second, False), (first, False)):
+              store.put_bool(key, value, block=True)
+            rounds[0] += 1
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        params = Params()
+        seen: collections.Counter = collections.Counter()
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+          seen[lane_correction.snapshot(params)] += 1
+          seen[lane_correction.snapshot(params, 0.05)] += 1
+        stop.set()
+        writer.join(10)
+        assert never not in seen, seen
+        assert set(seen) <= {None, (False, False), (True, True), (not never[0], not never[1])}, seen
+        assert sum(n for pair, n in seen.items() if pair is not None) > 50 and rounds[0] >= 3, (seen, rounds)
 
 
 class HeldBeforeWrite:
@@ -522,13 +790,14 @@ class TestModelProcess(OpenpilotTestCase):
     with open(tinygrad.__file__) as f:
       source = f.read()
     assert "lane_correction.publish_command(pm, modelv2_send, mdv2sp_send, command_history)" in source
-    assert "blendful_enabled = lane_correction.blendful_selected(params, CP.brand)" in source
-    assert 'params.get_bool("Blendful")' not in source
+    assert source.count("blendful_switch = lane_correction.BlendfulSwitch(params, CP.brand, ") == 1  # read as one pair
+    assert source.count("blendful_switch.refresh()") == 1 and source.count("blendful_enabled = blendful_switch.frame()") == 1
+    assert "blendful_selected" not in source and 'params.get_bool("Blendful")' not in source
     run_blendful = source.index("partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled)")
     note = source.index("command_history.note(blendful_enabled, blendful.curvature)")
     publish = source.index("lane_correction.publish_command(")
     assert run_blendful < note < publish
-    assert source.count("blendful_enabled =") == 2  # off until the settings are read, then only what they select
+    assert source.count("blendful_enabled =") == 1  # on every frame, only what the switch says
     assert source.count("command_history = lane_correction.CommandHistory()") == 1
     assert "command_history.blendful" not in source
 

@@ -6,8 +6,13 @@ without its recorded-drive replay.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import contextlib
+import fcntl
 import itertools
 import math
+import os
+import tempfile
+import time
 import unittest
 from types import SimpleNamespace
 
@@ -23,6 +28,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
                                                                           MIN_V_EGO, PARAM_KEYS, RELEASE_TAU, SINGLE_LINE_DEFAULT_DISTANCE,
                                                                           SINGLE_LINE_MAX_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_NEAR_X,
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import SELECTION_PATIENCE, STORE_LOCK_NAME
 
 
 class approx:
@@ -55,12 +61,28 @@ class FakeParams:
                    "LaneCenteringE2EAuthority": float(authority), "LaneCenteringGain": float(gain),
                    "LaneCenteringDeadband": float(deadband), "LaneCenteringSingleLine": bool(single_line),
                    "LaneCenteringSingleLineEdgeDist": float(edge_dist), "LaneCenteringSingleLineLaneDist": float(lane_dist)}
+    self.folder = tempfile.TemporaryDirectory()  # a real folder: the two switches are read under the store's lock file
+
+  def get_param_path(self, key=""):
+    return os.path.join(self.folder.name, "d", key)
 
   def get_bool(self, key):
     return bool(self.values[key])
 
   def get(self, key, return_default=False):
     return self.values[key]
+
+
+@contextlib.contextmanager
+def _store_busy(params):
+  """As while the store is in the middle of changing a value: its own lock, held as a writer holds it."""
+  folder = os.path.dirname(os.path.normpath(params.get_param_path()))  # the one above the values, as for the real store
+  fd = os.open(os.path.join(folder, STORE_LOCK_NAME), os.O_RDONLY | os.O_CREAT, 0o775)
+  try:
+    fcntl.flock(fd, fcntl.LOCK_EX)
+    yield
+  finally:
+    os.close(fd)
 
 
 def _path(y, y_std=0.1):
@@ -1643,3 +1665,102 @@ class TestLaneCentering(unittest.TestCase):
     params = Counting()
     LaneCenteringController(params).get_params()
     assert set(params.reads) == set(PARAM_KEYS) | {"Blendful"}
+
+  # --- review follow-up: the two switches are read as the store held them at one moment, under the store's own lock,
+  # --- and the control loop never waits for that lock
+
+  def test_a_store_that_is_busy_at_a_refresh_is_not_waited_for_and_drops_nothing_chosen(self):
+    # A write of some value is in progress just when the settings are read again. Lane centering stays as it was
+    # chosen, frame for frame like a controller that was not disturbed, and reads the pair on the first frame it can
+    assert SELECTION_PATIENCE == 1.0 and round(SELECTION_PATIENCE / DT_CTRL) == HOLD == 100
+    model = _model(**OFF_CENTER)
+    undisturbed, _ = _converge(model)
+    controller, _ = _converge(model)
+    undisturbed.get_params()
+    start = time.monotonic()
+    with _store_busy(controller.params):
+      controller.get_params()
+      assert controller.enabled and controller._selection.owed == 1
+      for _ in range(30):
+        assert _update(controller, model) == _update(undisturbed, model) and controller.active
+      assert controller._selection.owed == 31
+    assert time.monotonic() - start < 1.0, "none of it waited for the store"
+    for _ in range(120):
+      assert _update(controller, model) == _update(undisturbed, model) and controller.active
+    assert controller.enabled and controller._selection.owed == 0
+
+  def test_a_store_that_stays_busy_selects_nothing_after_a_second(self):
+    # The settings were changed to both on, and the store cannot be read at the refresh or for the second after it.
+    # The pair read last stands for that second at most. Then nothing is selected, and what was being added is
+    # taken away at once: no fade. The wait after the driver steers is armed and counted all the while
+    model = _model(**OFF_CENTER)
+    for changed in ({"Blendful": True}, {}):
+      with self.subTest(changed=changed):
+        undisturbed, _ = _converge(model)
+        controller, _ = _converge(model)
+        controller.params.values.update(changed)
+        start = time.monotonic()
+        with _store_busy(controller.params):
+          controller.get_params()
+          for frame in range(1, HOLD):
+            assert _update(controller, model) == _update(undisturbed, model) and controller.active, frame
+          assert _update(controller, model) == 0.0, "the hundredth frame"
+          assert controller.correction == 0.0 and not controller.active and not controller.enabled
+          for _ in range(50):
+            assert _update(controller, model) == 0.0
+          _update(controller, model, steering=True)
+          assert controller.steer_hold_frames == HOLD
+          _update(controller, model)
+          assert controller.steer_hold_frames == HOLD - 1
+        assert time.monotonic() - start < 1.0, "none of it waited for the store"
+        # the first frame the store can be read on: both on runs neither, lane centering alone waits out the driver
+        output = _update(controller, model)
+        assert controller._selection.owed == 0 and controller.enabled == (not changed)
+        assert output == 0.0 and not controller.active
+        if not changed:
+          for _ in range(HOLD - 2):
+            assert _update(controller, model) == 0.0 and not controller.active
+          first = _update(controller, model)
+          assert controller.active and 0.0 < first < 0.05 * _update(undisturbed, model), "and builds up again from nothing"
+
+  def test_a_change_read_after_a_busy_refresh_is_acted_on_at_once(self):
+    # The store was busy at the refresh and is readable three frames later, with both switches now on: what was
+    # being added goes on that frame, all of it. Plainly off, it is eased out as always
+    model = _model(**OFF_CENTER)
+    for changed, plain in (({"Blendful": True}, False), ({"Blendful": None}, False), ({"LaneCenteringEnabled": False}, True)):
+      with self.subTest(changed=changed):
+        controller, settled = _converge(model)
+        controller.params.values.update(changed)
+        with _store_busy(controller.params):
+          controller.get_params()
+          for _ in range(3):
+            assert _update(controller, model) > 0.99 * settled
+        output = _update(controller, model)
+        assert not controller.enabled and controller._selection.owed == 0
+        if plain:
+          assert output == approx(settled * math.exp(-DT_CTRL / RELEASE_TAU), rel=2e-3)
+        else:
+          assert output == 0.0 and controller.correction == 0.0
+
+  def test_a_controller_that_starts_while_the_store_is_busy_adds_nothing_until_it_has_read_the_pair(self):
+    params = FakeParams()
+    model = _model(**OFF_CENTER)
+    with _store_busy(params):
+      controller = LaneCenteringController(params)
+      assert controller._selection is not None
+      assert not controller.enabled and controller._selection.owed == 1
+      for _ in range(150):
+        assert _update(controller, model) == 0.0 and not controller.active
+    first = _update(controller, model)
+    assert controller.enabled and controller.active and first > 0.0
+
+  def test_a_store_with_no_lock_file_to_take_is_never_enabled(self):
+    class NoFolder(FakeParams):
+      def get_param_path(self, key=""):
+        return "/no/such/folder/d"
+
+    controller = LaneCenteringController(NoFolder())
+    controller.get_params()
+    assert not controller.enabled and controller.no_fade
+    for _ in range(300):
+      assert _update(controller, _model(**OFF_CENTER)) == 0.0

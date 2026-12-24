@@ -31,7 +31,7 @@ import numpy as np
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import centering_choice
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import SELECTION_PATIENCE, Selection, centering_choice
 
 LaneChangeState = log.LaneChangeState
 
@@ -108,8 +108,10 @@ class LaneCenteringController:
     # no_fade: not selected, and not plainly turned off either. Both settings read as off is the driver's plain
     # choice of no correction, and what was being added is eased out. Any other way of not being selected (both
     # on, Blendful on, a setting that cannot be read) takes it away at once
+    # The pair itself is read as the store held it at one moment, without ever waiting for the store: Selection
     self.enabled, self.no_fade = False, False
-    self._read_selection()
+    self._selection = Selection(params, round(SELECTION_PATIENCE / DT_CTRL)) if available else None
+    self._follow_selection()
     self.offset = DEFAULT_OFFSET
     self.e2e_authority = DEFAULT_E2E_AUTHORITY
     self.gain = DEFAULT_GAIN
@@ -144,16 +146,17 @@ class LaneCenteringController:
       return default
     return float(np.clip(value, low, high))
 
-  def _read_selection(self) -> None:
-    if self.available:
-      self.enabled, plainly_off = centering_choice(self.params)
+  def _follow_selection(self) -> None:
+    if self._selection is not None:
+      self.enabled, plainly_off = centering_choice(self._selection.pair)
       self.no_fade = not self.enabled and not plainly_off
 
   def get_params(self) -> None:
     # On a car it is not offered on nothing here is used, so nothing is read
-    if not self.available:
+    if self._selection is None:
       return
-    self._read_selection()
+    self._selection.ask()
+    self._follow_selection()
     self.offset = self._float_param("LaneCenteringOffset", DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET)
     self.e2e_authority = self._float_param("LaneCenteringE2EAuthority", DEFAULT_E2E_AUTHORITY, 0.0, 1.0)
     # Driver adjustable, and kept that way, for the same reason as the deadband below.
@@ -258,6 +261,11 @@ class LaneCenteringController:
     # a lane change, a slow stretch, a bad model frame or a lateral disengage is not forgotten when that ends.
     # A pressed frame arms it and spends none of it: every one of the STEER_HOLD_OFF / DT_CTRL frames is a frame
     # with the wheel released, and centering may act again on the frame after the last of them.
+    # A pair of settings the store could not give at the last refresh is asked for again, without waiting
+    if self._selection is not None and self._selection.owed:
+      self._selection.frame()
+      self._follow_selection()
+
     steer_hold = True
     if steering_pressed:
       self.steer_hold_frames = round(STEER_HOLD_OFF / DT_CTRL)
