@@ -27,6 +27,8 @@ OPENDBC_WORKFLOWS = ROOT / "opendbc_repo" / ".github" / "workflows"
 # workflows allowed to run in RivPilot: tests on standard runners and the artifact-only trial build, nothing that publishes
 RUNS_HERE = {
   "rivpilot.yaml",
+  "tool-checks.yaml",
+  "dependency-review.yaml",
   "tests.yaml",
   "docs.yaml",
   "cereal_validation.yaml",
@@ -72,6 +74,93 @@ REQUIRED_JOBS = {
 RUN_ID = "${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number || github.ref }}"
 TEST_GROUP = "tests-ci-run-${{ inputs.run_number }}-" + RUN_ID + "-${{ github.workflow }}-${{ github.event_name }}"
 GROUPS = {"tests.yaml": TEST_GROUP, "docs.yaml": "docs-" + TEST_GROUP, "rivpilot.yaml": "rivpilot-" + RUN_ID + "-${{ github.event_name }}"}
+
+# These small workflows have no upstream variants. Match every execution field and the
+# complete ordered steps, including action inputs. Extra steps can bypass a required check.
+TOOL_SETUP = [
+  {"uses": "actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683", "with": {"persist-credentials": False}},
+  {"uses": "astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951", "with": {"version": "0.13.7", "enable-cache": False}},
+]
+AUDITS = r"""uv run --no-project --with pyyaml==6.0.4 python tools/rivpilot/check_workflows.py
+uv run --no-project --with pyyaml==6.0.4 python tools/rivpilot/check_workflows.py --opendbc
+"""
+SUITES = r"""PYTHONPATH=opendbc_repo uv run --no-project --with numpy==2.5.3 --with pyyaml==6.0.4 \
+  --with pycapnp==2.1.0 --with zstandard==0.25.0 python -m tools.rivpilot.tool_suites
+"""
+ACTIONLINT = r"""curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/al.tar.gz"
+echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/al.tar.gz" | sha256sum --check
+tar -xzf "$RUNNER_TEMP/al.tar.gz" -C "$RUNNER_TEMP" actionlint
+"$RUNNER_TEMP/actionlint" -config-file .github/actionlint.yaml -shellcheck= -pyflakes= .github/workflows/*.yaml .github/workflows/*.yml
+"""
+SPELLING = r"""uv run --no-project --with codespell==2.4.3 codespell --builtin clear,rare,informal,code,names \
+  --ignore-words=.codespellignore --ignore-words-list=assertin \
+  README.md ATTRIBUTION.md SECURITY.md CHANGELOG.md docs/RIV*.md .github tools/rivpilot
+"""
+
+ACTIONLINT_CONFIG = {"paths": {
+  f".github/workflows/{path}.yaml": {"ignore": [r'^constant expression "false" in condition\. remove the if: section$']}
+  for path in ("tests", "ui_preview")
+}}
+
+TOOL_WORKFLOWS: dict[str, dict] = {
+  "tool-checks.yaml": {
+    "name": "RivPilot tools",
+    "on": {"push": {"branches": ["sp-1.0", "main"]}, "pull_request": None},
+    "permissions": {"contents": "read"},
+    "concurrency": {
+      "group": "rivpilot-tools-${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number }}-${{ github.event_name }}",
+      "cancel-in-progress": True,
+    },
+    "jobs": {
+      "tools": {
+        "name": "Tool suites", "runs-on": "ubuntu-24.04", "timeout-minutes": 25,
+        "steps": [*TOOL_SETUP,
+                  {"name": "Fetch the pinned schemas for the UI tests", "run": "git submodule update --init --depth 1 -- opendbc_repo"},
+                  {"name": "Audit both workflow trees and the submodule pins", "run": AUDITS},
+                  {"name": "Trial manifests, model checks, workflow guards and branding", "run": SUITES}],
+      },
+      "lint": {
+        "name": "Workflow and spelling lint", "runs-on": "ubuntu-24.04", "timeout-minutes": 15,
+        "steps": [*TOOL_SETUP,
+                  {"name": "Actionlint on every workflow", "run": ACTIONLINT},
+                  {"name": "Codespell on maintained documentation, workflows and tools", "run": SPELLING}],
+      },
+    },
+  },
+  "dependency-review.yaml": {
+    "name": "RivPilot dependencies",
+    "on": {"pull_request": None},
+    "permissions": {"contents": "read"},
+    "concurrency": {"group": "rivpilot-dependencies-${{ github.event.pull_request.number }}", "cancel-in-progress": True},
+    "jobs": {
+      "dependency-review": {
+        "name": "Dependency review", "runs-on": "ubuntu-24.04", "timeout-minutes": 10,
+        "steps": [{"uses": "actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec",
+                   "with": {"fail-on-severity": "moderate", "comment-summary-in-pr": "never"}}],
+      },
+    },
+  },
+}
+
+
+def check_tool_coverage(name: str, workflow: dict) -> list[str]:
+  expected = TOOL_WORKFLOWS[name]
+  actual = dict(workflow)
+  if True in actual and "on" not in actual:
+    actual["on"] = actual.pop(True)
+  jobs = actual.pop("jobs", {})
+  problems = []
+  for key in (set(expected) | set(actual)) - {"jobs"}:
+    if key not in expected or yaml.safe_dump(actual.get(key)) != yaml.safe_dump(expected[key]):
+      problems.append(f"{name}: unexpected or missing workflow field {key!r}")
+  if not isinstance(jobs, dict) or set(jobs) != set(expected["jobs"]):
+    problems.append(f"{name}: unexpected or missing jobs")
+  else:
+    for job, spec in expected["jobs"].items():
+      if yaml.safe_dump(jobs[job]) != yaml.safe_dump(spec):
+        problems.append(f"{name}: {job} must preserve the required name, runner, settings, pinned actions and commands")
+  return problems
+
 
 # Only these two jobs have a second checkout. Keep each upstream destination and guard together.
 UPSTREAM_CHECKOUTS = {
@@ -135,6 +224,10 @@ def guarded(condition) -> bool:
   """True when the condition can only hold in an upstream repository: one of its top-level && terms is an upstream guard."""
   if condition is None:
     return False
+  # A literal suffix (even a trailing YAML newline) turns an expression into a truthy string.
+  if isinstance(condition, str) and "${{" in condition:
+    if not condition.startswith("${{") or not condition.endswith("}}") or condition.count("}}") != 1:
+      return False
   text = normalize(condition)
   if condition is False or text == "false":
     return True
@@ -243,6 +336,8 @@ def check_steps(name: str, job: str, steps: list[dict], commands: list[str]) -> 
 
 def check_coverage(name: str, workflow: dict) -> list[str]:
   """Check the workflow definition. Actual check runs and their revisions need separate verification."""
+  if name in TOOL_WORKFLOWS:
+    return check_tool_coverage(name, workflow)
   problems = []
   on = workflow.get("on", workflow.get(True))
   events = {"push", "pull_request"}
@@ -296,8 +391,12 @@ def check(directory: Path = WORKFLOWS, runs_here: set[str] = RUNS_HERE, upstream
   for path in files:
     workflow = yaml.safe_load(path.read_text()) or {}
     problems += check_workflow(path.name, workflow, runs_here, upstream)
-    if runs_here == RUNS_HERE and path.name in REQUIRED_JOBS:
+    if runs_here == RUNS_HERE and (path.name in REQUIRED_JOBS or path.name in TOOL_WORKFLOWS):
       problems += check_coverage(path.name, workflow)
+  if runs_here == RUNS_HERE:
+    config = directory.parent / "actionlint.yaml"
+    if not config.is_file() or yaml.safe_load(config.read_text()) != ACTIONLINT_CONFIG:
+      problems.append("actionlint.yaml: allow only the two intentionally disabled jobs")
   missing = runs_here - {p.name for p in files}
   problems += [f"{name}: listed as running here but missing" for name in sorted(missing)]
   return problems

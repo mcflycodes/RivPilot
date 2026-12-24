@@ -42,6 +42,34 @@ history or an unpinned branch tip.
 7. **Merge with a merge commit**, never squash or rebase, so the sunnypilot parent stays in the
    history.
 
+## Additional 1.0 checks
+
+Every ordinary PR, including a stacked PR, runs these three checks alongside the twelve
+transition checks. Pushes to `sp-1.0` and `main` run the first two.
+
+- **Tool suites** audits the parent and pinned opendbc workflows, verifies the gitlinks,
+  and runs the RivPilot tool and branding tests. These cover trial manifests and extraction,
+  model comparison, offroad acceptance logic, workflow guards, UI wording and version labels.
+  Each module must meet its minimum case count and every case must pass. These offline
+  tests use synthetic fixtures and source files. They do not run a model on a device.
+- **Workflow and spelling lint** runs checksum-pinned actionlint on every workflow and
+  codespell on the maintained root documents, `docs/RIV*.md`, `.github` and `tools/rivpilot`.
+  As in the legacy job, the ShellCheck and Pyflakes integrations are off. Only the constant
+  false diagnostic in `tests.yaml` and `ui_preview.yaml` is exempt so the simulator and UI
+  preview stay disabled. The workflow guard checks the exception list.
+- **Dependency review** compares the PR base and head through GitHub's dependency graph
+  and blocks introduced vulnerabilities at moderate severity or higher. It runs without
+  a checkout or PR comments. A local workflow audit cannot verify the hosted comparison.
+
+The names match the legacy checks. The legacy branch-selector test and the archive,
+OSM, detector, release and replay tool suites are absent on this line. The trial manifest
+tests do not cover release publication or promotion. The existing process replay job
+does not exercise the legacy replay tools. These checks establish no release parity.
+
+To reproduce locally, initialize `opendbc_repo` at the gitlink and run the shell steps in
+[tool-checks.yaml](../.github/workflows/tool-checks.yaml) from the repository root with
+uv 0.13.7. The actionlint step expects Linux x86-64 and a writable `RUNNER_TEMP`.
+
 ## Baseline
 
 Sunnypilot `273a337e40` on standard runners, before any Rivian change (`tests` dispatched on

@@ -1,0 +1,61 @@
+name: RivPilot tools
+
+on:
+  push:
+    branches: [sp-1.0, main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rivpilot-tools-${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  tools:
+    name: Tool suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Fetch the pinned schemas for the UI tests
+        run: git submodule update --init --depth 1 -- opendbc_repo
+      - name: Audit both workflow trees and the submodule pins
+        run: |
+          uv run --no-project --with pyyaml==6.0.4 python tools/rivpilot/check_workflows.py
+          uv run --no-project --with pyyaml==6.0.4 python tools/rivpilot/check_workflows.py --opendbc
+      - name: Trial manifests, model checks, workflow guards and branding
+        run: |
+          PYTHONPATH=opendbc_repo uv run --no-project --with numpy==2.5.3 --with pyyaml==6.0.4 \
+            --with pycapnp==2.1.0 --with zstandard==0.25.0 python -m tools.rivpilot.tool_suites
+
+  lint:
+    name: Workflow and spelling lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.13.7'
+          enable-cache: false
+      - name: Actionlint on every workflow
+        run: |
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/al.tar.gz"
+          echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/al.tar.gz" | sha256sum --check
+          tar -xzf "$RUNNER_TEMP/al.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -config-file .github/actionlint.yaml -shellcheck= -pyflakes= .github/workflows/*.yaml .github/workflows/*.yml
+      - name: Codespell on maintained documentation, workflows and tools
+        run: |
+          uv run --no-project --with codespell==2.4.3 codespell --builtin clear,rare,informal,code,names \
+            --ignore-words=.codespellignore --ignore-words-list=assertin \
+            README.md ATTRIBUTION.md SECURITY.md CHANGELOG.md docs/RIV*.md .github tools/rivpilot
