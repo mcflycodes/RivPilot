@@ -72,6 +72,7 @@ class Controls(ControlsExt):
 
   def update(self):
     self.sm.update(15)
+    self.receive_command_proof()
     if self.sm.updated["extrinsicsCalibration"]:
       self.pose_calibrator.feed_extrinsics_calibration(self.sm['extrinsicsCalibration'])
     if self.sm.updated["deviceMotion"]:

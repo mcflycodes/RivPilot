@@ -6,6 +6,7 @@ real controlsd step with real messages and check where the correction enters and
 import dataclasses
 import itertools
 import math
+import time
 from typing import cast
 from collections import defaultdict
 
@@ -26,10 +27,11 @@ from openpilot.selfdrive.controls.lib.drive_helpers import MAX_LATERAL_ACCEL_NO_
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_ERROR_DEADBAND, CURVE_MAX_LAT_ACCEL, DEFAULT_GAIN,
                                                                           LOOKAHEAD_MAX, MAX_RAW_CORRECTION, PARAM_KEYS, SMOOTH_TAU,
                                                                           STEER_HOLD_OFF)
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CommandHistory, publish_command, stamp_command
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
-            'driverAssistance', 'radarState', 'selfdriveStateSP')
+            'driverAssistance', 'radarState', 'selfdriveStateSP', 'modelDataV2SP')
 X_IDXS = [192.0 * (i / 32) ** 2 for i in range(33)]
 V_EGO = 30.0
 SETTLE = 400  # frames, ten times the controller's smoothing time
@@ -45,6 +47,7 @@ class FakeSubMaster:
     self.logMonoTime = defaultdict(int)
     self.recv_frame = defaultdict(int)
     self.checks = True
+    self.model_frames = 0
 
   def __getitem__(self, service):
     return getattr(self.msgs[service], service)
@@ -57,10 +60,12 @@ class FakeSubMaster:
 
 
 def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane_change=log.LaneChangeState.off, curvature=0.0,
-              left_prob=None, right_prob=None, path_std=0.9):
+              left_prob=None, right_prob=None, path_std=0.9, blendful_history=False, stamped=True):
   """A lane with its lines at `left` and `right` and the model's path at `path_y`, straight unless given a
   `curvature` to bend with. Openpilot frame: y is positive to the right, so a negative path_y is a path left of
-  the lane's middle. `left_prob` and `right_prob` set how far each line is believed when they are to differ."""
+  the lane's middle. `left_prob` and `right_prob` set how far each line is believed when they are to differ.
+  A new model frame each time, said to hold nothing of Blendful as a model process that never ran it says:
+  `blendful_history` for one that has run it, `stamped=False` for a command nothing is said about."""
   bend = [curvature / 2 * x ** 2 for x in X_IDXS]
   model = sm['modelV2']
   lines = model.init('laneLines', 4)
@@ -74,6 +79,11 @@ def set_model(sm, path_y=0.0, left=-1.8, right=1.8, prob=0.95, command=0.0, lane
   model.position.yStd = [path_std] * len(X_IDXS)  # an unsure path by default, so the model keeps none of its departure
   model.meta.laneChangeState = lane_change
   model.action.desiredCurvature = command
+  sm.model_frames += 1
+  model.frameId = sm.model_frames
+  model.timestampEof = sm.model_frames * 50_000_000
+  if stamped:
+    stamp_command(sm['modelDataV2SP'], model, blendful_history)
 
 
 def one_line(sm, side, near=0.5, far=3.5, far_edge=None, far_prob=0.3, **kwargs):
@@ -103,10 +113,10 @@ def away(side):
   return 1.0 if side == 1 else -1.0
 
 
-def make_controls(rivian=True, angle=True, **settings):
+def make_controls(rivian=True, angle=True, statements=True, **settings):
   params = Params()
   for key, value in settings.items():
-    assert key in PARAM_KEYS
+    assert key in PARAM_KEYS or key == BLENDFUL_KEY
     params.put(key, value, block=True)
   if rivian:
     truck = Truck(angle=angle, check_safety=False)
@@ -120,6 +130,13 @@ def make_controls(rivian=True, angle=True, **settings):
   controls = Controls()
   sm = FakeSubMaster()
   controls.sm = cast(messaging.SubMaster, sm)
+  step = controls.state_control
+
+  def state_control():
+    controls.command_proofs.add(sm['modelDataV2SP'])  # what Controls.update receives, once per control frame
+    return step()
+  if statements:  # without: the test sends them itself, through the socket Controls.update reads
+    controls.state_control = state_control  # type: ignore[method-assign]
   sm['selfdriveState'].active = True
   sm['selfdriveState'].enabled = True
   sm['vehicleParameters'].stiffnessFactor = 1.0
@@ -652,6 +669,312 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
     set_model(sm, path_y=-0.3)
     run(controls, 50)
     assert set(controls.state_control_ext(controls.sm).to_dict()) <= fields
+
+
+class TestCommandExclusion(OpenpilotTestCase):
+  """Lane centering is added only to a command the model process has said holds nothing of Blendful: the exact
+  command controlsd is about to steer to, named frame by frame. Everything else is steered as the model sent it."""
+
+  def offset(self, sm, **kwargs):
+    set_model(sm, path_y=-0.3, command=0.0004, **kwargs)
+
+  def test_a_command_said_to_be_clean_is_corrected(self):
+    # what the stock runtime says about every command, and the tinygrad runtime about every command while it has
+    # never run Blendful
+    controls, sm = make_controls()
+    out = []
+    for _ in range(SETTLE):
+      self.offset(sm)  # a new model frame, with its own statement, on every control frame
+      out += run(controls, 1)
+    assert controls.lane_centering.active and controls.lane_centering.correction > 0.0
+    assert out[-1] == sm['modelV2'].action.desiredCurvature + controls.lane_centering.correction
+    assert out != stock(sm)
+
+  def test_a_command_nothing_is_said_about_is_stock(self):
+    # an older model process, a message that was lost, or a model process that publishes no statement at all
+    controls, sm = make_controls()
+    out = []
+    for _ in range(SETTLE):
+      self.offset(sm, stamped=False)  # the statement controlsd holds is about an earlier command
+      out += run(controls, 1)
+      assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+    assert out == stock(sm)
+
+  def test_nothing_ever_received_is_stock(self):
+    # controlsd restarted mid-drive, or started before the model process: it holds no statement at all
+    controls, sm = make_controls(statements=False)
+    self.offset(sm)
+    assert len(controls.command_proofs._proofs) == 0
+    assert run(controls) == stock(sm)
+    assert controls.lane_centering.enabled and controls.lane_centering.correction == 0.0
+
+  def test_a_command_with_blendful_history_is_stock(self):
+    controls, sm = make_controls()
+    out = []
+    for _ in range(SETTLE):
+      self.offset(sm, blendful_history=True)
+      out += run(controls, 1)
+      assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+    assert out == stock(sm)
+    # lane centering is still the one the settings select: it is the command that rules it out, on every frame
+    assert controls.lane_centering.enabled
+
+  def test_dropped_at_once_when_the_model_process_starts_running_blendful(self):
+    # Stale settings: controlsd still has lane centering on from its last refresh, and the model process has just
+    # picked up Blendful. No frame carries both.
+    controls, sm = make_controls()
+    self.offset(sm)
+    settled = run(controls)[-1]
+    assert controls.lane_centering.correction > 0.0
+    self.offset(sm, blendful_history=True)
+    before = controls.desired_curvature
+    after = run(controls, 1)[0]
+    assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active, "dropped, not faded"
+    assert after < before == settled  # heads back to the model's command, as fast as the jerk limit lets it
+    assert run(controls)[-1] == stock(sm)[-1]
+
+  def test_dropped_at_once_in_the_middle_of_a_fade(self):
+    controls, sm = make_controls()
+    self.offset(sm)
+    run(controls)
+    sm['carState'].steeringPressed = True
+    run(controls, 3)
+    fading = controls.lane_centering.correction
+    assert 0.0 < fading, "still fading out"
+    self.offset(sm, blendful_history=True)
+    run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+    sm['carState'].steeringPressed = False
+    for _ in range(SETTLE):  # and it does not come back while the model process says Blendful
+      self.offset(sm, blendful_history=True)
+      run(controls, 1)
+      assert controls.lane_centering.correction == 0.0
+
+  def test_one_frame_without_a_statement_drops_it_and_the_next_clean_one_starts_from_nothing(self):
+    controls, sm = make_controls()
+    self.offset(sm)
+    run(controls)
+    settled = controls.lane_centering.correction
+    assert settled > 0.0
+    self.offset(sm, stamped=False)
+    run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+    self.offset(sm)
+    run(controls, 1)
+    assert 0.0 < controls.lane_centering.correction < 0.2 * settled, "builds up again from zero, through its own smoothing"
+
+  def test_standstill_and_low_speed_follow_the_same_rule(self):
+    # The model process holds its command at a standstill and smooths it at low speed, so a held or smoothed
+    # command still carries what went into it. Its statement is what says so, at any speed.
+    for v_ego in (0.0, 0.2, 1.0, 3.0, 6.0, 12.0):
+      for history in (True, False):
+        with self.subTest(v_ego=v_ego, history=history):
+          controls, sm = make_controls()
+          sm['carState'].vEgo = v_ego
+          sm['carState'].standstill = v_ego < 0.1
+          for _ in range(100):
+            self.offset(sm, blendful_history=history)
+            run(controls, 1)
+            if history:
+              assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+
+  def test_statement_about_the_frame_before_does_not_cover_the_next_command(self):
+    controls, sm = make_controls(statements=False)
+    self.offset(sm)
+    controls.command_proofs.add(sm['modelDataV2SP'])
+    run(controls, 5)
+    assert controls.lane_centering.correction > 0.0
+    self.offset(sm, stamped=False)  # the next command is read before anything about it has arrived
+    run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+
+  def test_command_read_just_before_the_next_statement_arrived_is_still_covered(self):
+    # The two messages arrive separately. controlsd may hold command N and already have the statement about N+1:
+    # the one about N is still there, and still only about N.
+    controls, sm = make_controls(statements=False)
+    self.offset(sm)
+    controls.command_proofs.add(sm['modelDataV2SP'])
+    run(controls, 5)
+    command_n = sm.msgs['modelV2'].as_reader().as_builder()
+    self.offset(sm)
+    controls.command_proofs.add(sm['modelDataV2SP'])  # N+1's statement is in
+    sm.msgs['modelV2'] = command_n  # the SubMaster has not read N+1 itself yet
+    run(controls, 1)
+    assert controls.lane_centering.correction > 0.0
+    # and a statement about N+1 that says Blendful does not reach back to N, nor does N's reach forward to N+1
+    controls, sm = make_controls(statements=False)
+    self.offset(sm)
+    controls.command_proofs.add(sm['modelDataV2SP'])
+    run(controls, 5)
+    command_n = sm.msgs['modelV2'].as_reader().as_builder()
+    self.offset(sm, blendful_history=True)
+    controls.command_proofs.add(sm['modelDataV2SP'])
+    command_n1, sm.msgs['modelV2'] = sm.msgs['modelV2'], command_n
+    run(controls, 1)
+    assert controls.lane_centering.correction > 0.0
+    sm.msgs['modelV2'] = command_n1
+    run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+
+  def test_a_command_that_differs_from_the_one_named_is_stock(self):
+    controls, sm = make_controls(statements=False)
+    self.offset(sm)
+    controls.command_proofs.add(sm['modelDataV2SP'])
+    run(controls, 5)
+    assert controls.lane_centering.correction > 0.0
+    # same frame, another curvature: not the command the statement is about
+    sm['modelV2'].action.desiredCurvature = 0.0005
+    run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+
+  def test_restarted_model_process_is_taken_at_its_own_word(self):
+    controls, sm = make_controls()
+    for _ in range(50):
+      self.offset(sm, blendful_history=True)
+      run(controls, 1)
+    assert controls.lane_centering.correction == 0.0
+    # a new model process: new frame ids, no Blendful history of its own, and it says so
+    sm.model_frames += 1_000_000
+    for _ in range(SETTLE):
+      self.offset(sm)
+      run(controls, 1)
+    assert controls.lane_centering.active and controls.lane_centering.correction > 0.0
+
+  def test_both_settings_on_runs_neither(self):
+    controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=True)
+    assert not controls.lane_centering.enabled
+    for _ in range(100):
+      self.offset(sm)  # even on commands said to be clean
+      prev = controls.desired_curvature
+      assert run(controls, 1) == stock(sm, 1, prev)
+      assert controls.lane_centering.correction == 0.0
+    params = Params()
+    assert params.get("LaneCenteringEnabled") is True and params.get("Blendful") is True, "both choices kept as stored"
+
+  def test_settings_are_followed_at_each_refresh_and_never_written(self):
+    params = Params()
+    controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=True)
+
+    def refresh():
+      controls._param_update_time = 0.0
+      controls.get_params_sp(controls.sm)
+
+    for blendful, centering in ((True, True), (False, True), (True, True), (True, False), (False, False), (False, True)):
+      with self.subTest(blendful=blendful, centering=centering):
+        params.put_bool("Blendful", blendful, block=True)
+        params.put_bool("LaneCenteringEnabled", centering, block=True)
+        refresh()
+        assert controls.lane_centering.enabled == (centering and not blendful)
+        for _ in range(SETTLE):
+          self.offset(sm)
+          run(controls, 1)
+        # a setting turned off while parked is eased out by the controller, as before: gone well within the time
+        if centering and not blendful:
+          assert controls.lane_centering.active and controls.lane_centering.correction > 1e-5
+        else:
+          assert not controls.lane_centering.active and abs(controls.lane_centering.correction) < 1e-9
+        assert params.get("Blendful") is blendful and params.get("LaneCenteringEnabled") is centering
+
+  def test_another_car_is_the_same_whatever_is_said(self):
+    for kwargs in ({}, {"stamped": False}, {"blendful_history": True}):
+      for blendful in (False, True):
+        with self.subTest(kwargs=kwargs, blendful=blendful):
+          controls, sm = make_controls(rivian=False, LaneCenteringEnabled=True, Blendful=blendful)
+          set_model(sm, path_y=-0.3, command=0.0004, **kwargs)
+          assert not controls.lane_centering.enabled
+          assert run(controls) == stock(sm)
+
+  def test_statements_arrive_through_controls_update(self):
+    # The real path: the model process publishes the statement, then the command. Controls.update reads the
+    # command through its SubMaster and then the statement from a socket of its own.
+    controls, sm = make_controls(statements=False)
+    pm = messaging.PubMaster(['modelDataV2SP', 'modelV2'])
+    controls.update()  # a subscriber finds a publisher that has just started on its next read
+    history = CommandHistory()
+
+    def model_frame(frame, **kwargs):
+      sp_send = messaging.new_message('modelDataV2SP')
+      sm.model_frames = frame - 1
+      self.offset(sm, stamped=False, **kwargs)
+      publish_command(pm, sm.msgs['modelV2'].as_reader().as_builder(), sp_send, history.blendful)  # a copy: sent once
+
+    def control_frame():
+      controls.update()
+      return run(controls, 1)[0]
+
+    def wait_for(frame):
+      for _ in range(200):
+        controls.update()
+        if any(kept[0] == frame for kept in controls.command_proofs._proofs):
+          return
+        time.sleep(0.01)
+      raise AssertionError("statement not received")
+
+    model_frame(1)
+    wait_for(1)
+    for frame in range(2, 40):
+      for _ in range(5):  # five control frames to a model frame: the same statement is read once, then nothing new
+        control_frame()
+        assert controls.lane_centering.correction > 0.0
+      model_frame(frame)
+      wait_for(frame)
+    # the model process runs Blendful from here on
+    history.note(True, 0.0)
+    model_frame(40)
+    wait_for(40)
+    control_frame()
+    assert controls.lane_centering.correction == 0.0
+    history.note(False, 0.0)  # turned off again: the process still says Blendful
+    model_frame(41)
+    wait_for(41)
+    for _ in range(5):
+      control_frame()
+      assert controls.lane_centering.correction == 0.0
+
+  def test_commands_from_each_runtime_end_to_end(self):
+    # The command code of each model runtime, its statement, and controlsd acting on the pair. Lane centering acts
+    # on the stock runtime's commands and on the tinygrad runtime's while Blendful has not run, and on none of the
+    # tinygrad runtime's once it has, with controlsd's own setting still on.
+    from openpilot.sunnypilot.modeld_v2.tests.test_command_statement import STOCK, TINYGRAD, ModelProcess, Settings
+    for runtime, blendful, corrected in ((STOCK, False, True), (STOCK, True, True), (TINYGRAD, False, True), (TINYGRAD, True, False)):
+      with self.subTest(runtime=runtime, blendful=blendful):
+        process = ModelProcess(runtime, settings=Settings(blendful=blendful, centering=not blendful))
+        controls, sm = make_controls(statements=False)
+        assert controls.lane_centering.enabled
+        for _ in range(80):
+          set_model(sm, path_y=-0.3, stamped=False)
+          statement, published = process.frame(v_ego=V_EGO, center=0.3, command=0.0004,
+                                               model_v2_send=sm.msgs['modelV2'].as_reader().as_builder())
+          controls.command_proofs.add(statement.modelDataV2SP)  # sent first, so already received
+          sm.msgs['modelV2'] = published.as_builder()
+          for _ in range(5):
+            run(controls, 1)
+            if corrected:
+              assert controls.lane_centering.correction > 0.0
+            else:
+              assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+        assert controls.lane_centering.active == corrected
+        if runtime == TINYGRAD and blendful:
+          assert process.blendful.curvature != 0.0, "Blendful is the one steering toward the middle"
+
+  def test_statement_socket_is_read_once_per_update_and_only_there(self):
+    # A replay steps controlsd by its sockets: one read of this one per update, on every car
+    class Sock:
+      def __init__(self):
+        self.reads = []
+
+      def receive(self, non_blocking=False):
+        self.reads.append(non_blocking)
+
+    for rivian in (True, False):
+      controls, _ = make_controls(rivian=rivian, statements=False)
+      sock = Sock()
+      controls._command_proof_sock = cast(messaging.SubSocket, sock)
+      for n in range(1, 4):
+        controls.update()
+        assert sock.reads == [True] * n
+      run(controls, 3)
+      assert len(sock.reads) == 3
 
 
 class TestThroughThePanda(OpenpilotTestCase):

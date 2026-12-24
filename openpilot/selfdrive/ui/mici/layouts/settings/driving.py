@@ -4,7 +4,7 @@ from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl, BigMultiParamToggle
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
-from openpilot.selfdrive.ui.sunnypilot import rivian_camera, rivian_gap
+from openpilot.selfdrive.ui.sunnypilot import lane_correction, rivian_camera, rivian_gap
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.mici.layouts.settings.initial_cruise_speed import InitialCruiseSpeedButton
 
@@ -64,12 +64,21 @@ class DrivingLayoutMici(NavScroller):
                                                    "Disable to use your car's stock driver assistance.")
 
 
-    lane_centering_toggle = BigParamControl("lane centering", "LaneCenteringEnabled",
+    def lane_centering_pressed(checked):
+      # Called before the switch stores its value: a press that may not go through is taken back here
+      shown = lane_correction.press("LaneCenteringEnabled", checked)
+      if shown != checked:
+        lane_centering_toggle.set_checked(shown)
+
+    lane_centering_toggle = BigParamControl("lane centering", "LaneCenteringEnabled", toggle_callback=lane_centering_pressed,
                                             description="Keep the car in the middle of the painted lane.\n" +
                                                         "Steps aside for lane changes, turn signals and your steering.\n" +
-                                                        "Can only be changed while parked.")
+                                                        "Can only be changed while parked.\n" +
+                                                        "Only one of lane centering and Blendful can be on.")
     lane_centering_toggle.set_visible(rivian_camera.is_rivian)
-    lane_centering_toggle.set_enabled(ui_state.is_offroad)
+    # One of lane centering and Blendful at a time: off to on only while Blendful is off
+    lane_centering_toggle.set_enabled(lambda: lane_correction.changeable("LaneCenteringEnabled"))
+    self._lane_centering_toggle = lane_centering_toggle
 
     self._camera_buttons = [CameraButton(False), CameraButton(True)]
     self._gap_buttons = [GapButton(key) for key in rivian_gap.TITLES]
@@ -103,6 +112,11 @@ class DrivingLayoutMici(NavScroller):
 
   def _update_state(self):
     super()._update_state()
+
+    if rivian_camera.is_rivian():
+      notice = lane_correction.short_notice("LaneCenteringEnabled")
+      if self._lane_centering_toggle.value != notice:
+        self._lane_centering_toggle.set_value(notice)
 
     if ui_state.sm.updated["selfdriveState"]:
       personality = PERSONALITY_TO_INT[ui_state.sm["selfdriveState"].personality]

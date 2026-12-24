@@ -225,6 +225,81 @@ class TestDeviceState(OpenpilotTestCase):
     assert inputs.capability("torque_allowed") is False
 
 
+class TestOneLaneCorrection(OpenpilotTestCase):
+  """On a Rivian only one of Blendful and lane centering can be on (controls/lib/lane_correction.py)."""
+
+  def test_blendful_is_parked_only_on_a_rivian(self):
+    rules = schema_rules()
+    assert rules is not None and "Blendful" in parked_only.RIVPILOT_PARKED_RULES
+    # the drive's own CarParams decides, and a car that is missing, pending or not recognized is not let through
+    for brand, writable in (("rivian", False), (None, False), ("mock", False), ("toyota", True), ("honda", True)):
+      inputs = Inputs({"Blendful": True}, {"brand": brand or "", "custom_model_active": True}, brand=brand)
+      assert writable_onroad(rules["Blendful"], inputs) == writable, brand
+    assert refused_keys(["Blendful"], False, rules, Inputs()) == []
+
+  def test_a_request_that_would_leave_both_on(self):
+    rivian = Inputs(capabilities={"brand": "rivian"})
+
+    class Stored:
+      def __init__(self, blendful, centering):
+        self.values = {"Blendful": blendful, "LaneCenteringEnabled": centering}
+
+      def get(self, key, return_default=False):
+        if isinstance(self.values[key], Exception):
+          raise self.values[key]
+        return self.values[key]
+
+    both = parked_only.both_lane_corrections
+    for stored in ((False, False), (False, True), (True, False), (True, True)):
+      params = Stored(*stored)
+      assert not both({"LongitudinalPersonality": 2}, params, rivian), "a request that touches neither is not judged"
+      assert not both({"Blendful": False}, params, rivian) and not both({"LaneCenteringEnabled": False}, params, rivian)
+      assert both({"Blendful": True, "LaneCenteringEnabled": True}, params, rivian)
+      assert not both({"Blendful": True, "LaneCenteringEnabled": False}, params, rivian)
+      assert not both({"Blendful": False, "LaneCenteringEnabled": True}, params, rivian)
+      assert both({"Blendful": True}, params, rivian) == stored[1]
+      assert both({"LaneCenteringEnabled": True}, params, rivian) == stored[0]
+    # a value that is not a plain off counts as on: written or stored
+    for odd in (None, 1, 0, "0", b"0"):
+      assert both({"Blendful": odd}, Stored(False, True), rivian)
+      assert both({"Blendful": True}, Stored(False, odd), rivian)
+    assert both({"Blendful": True}, Stored(False, OSError("unreadable")), rivian)
+    # another car, or a device that has not met one: not judged. A car that cannot be read: judged as a Rivian
+    for brand in ("toyota", "honda", "mock", ""):
+      assert not both({"Blendful": True}, Stored(False, True), Inputs(capabilities={"brand": brand}))
+    assert both({"Blendful": True}, Stored(False, True), Inputs())
+
+  def test_only_a_settings_write_asks_for_it(self):
+    # write_guarded without one_lane_correction is the backup restore: it puts back what the backup holds
+    params = Params()
+    params.put_bool("IsOffroad", True, block=True)
+    params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    written: list[str] = []
+    parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, params, schema_rules(), "test", written)
+    assert written == ["Blendful", "LaneCenteringEnabled"]
+    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved"):
+      parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, params, schema_rules(), "test", [],
+                                one_lane_correction=True)
+
+  def test_a_restored_backup_with_both_on_is_kept_as_it_is_and_selects_neither(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
+    manager = BackupManagerSP.__new__(BackupManagerSP)
+    manager.params = Params()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    manager.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    manager._apply_config({"Blendful": _b64("1"), "LaneCenteringEnabled": _b64("1"), "LongitudinalPersonality": _b64("2")})
+    assert manager.params.get("Blendful") is True and manager.params.get("LaneCenteringEnabled") is True
+    assert manager.params.get("LongitudinalPersonality") == 2, "the rest of the backup is not held up"
+    assert lane_correction.in_conflict(manager.params)
+    assert not lane_correction.centering_selected(manager.params)
+    assert not lane_correction.blendful_selected(manager.params, "rivian")
+    # and it is parked-only like any other write: refused whole while driving
+    manager.params.put_bool("IsOffroad", False, block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
+      manager._apply_config({"Blendful": _b64("0"), "LongitudinalPersonality": _b64("0")})
+    assert manager.params.get("Blendful") is True and manager.params.get("LongitudinalPersonality") == 2
+
+
 class TestCurrentCarBrand(OpenpilotTestCase):
   def test_brand_from_this_drives_car_params(self):
     params = Params()

@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog, Bi
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle
 from openpilot.selfdrive.ui.mici.widgets.button import BigButton, BigParamControl
 from openpilot.selfdrive.ui.ui_state import ui_state, device
+from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.selfdrive.ui.sunnypilot.model_info import (active_source, big_model_state, bundles_for_source, carrying_model,
                                                            default_model_name, model_cache_size_mb, model_info, queued_name,
                                                            refresh_in_progress, refresh_model_list)
@@ -95,13 +96,20 @@ class ModelsLayoutMici(NavScroller):
     self.clear_cache_btn.set_click_callback(self._confirm_clear_cache)
     self._cache_size_time = 0.0
 
-    self.blendful_toggle = BigParamControl(tr("blendful (alpha)"), "Blendful",
+    self.blendful_toggle = BigParamControl(tr("blendful (alpha)"), "Blendful", toggle_callback=self._blendful_pressed,
                                            description=tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when " +
-                                                          "lane lines are clear. Yields around obstacles. Not available with the Default model."))
+                                                          "lane lines are clear. Yields around obstacles. Not available with the Default model. " +
+                                                          "On a Rivian it can only be changed while parked, and not turned on beside lane centering."))
 
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
                        self.blendful_toggle]
     self._scroller.add_widgets(self.main_items)
+
+  def _blendful_pressed(self, checked: bool):
+    # Called before the switch stores its value. On a Rivian a press that may not go through is taken back here
+    shown = lane_correction.press("Blendful", checked)
+    if shown != checked:
+      self.blendful_toggle.set_checked(shown)
 
   @property
   def model_manager(self):
@@ -223,13 +231,21 @@ class ModelsLayoutMici(NavScroller):
     self.current_model_info.info_header._shimmer = False
 
     blendful_allowed = ui_state.active_runner_tinygrad
-    if blendful_allowed:
+    blendful_notice = ""
+    if lane_correction.is_rivian():
+      # One of Blendful and lane centering at a time, chosen while parked. Shown as stored, whatever the model, so
+      # that a Blendful left on can be seen and turned off. Off to on needs a model that runs it and lane centering off
+      blendful_on = lane_correction.stored_on("Blendful")
+      self.blendful_toggle.set_checked(blendful_on)
+      self.blendful_toggle.set_enabled(lane_correction.changeable("Blendful") and (blendful_allowed or blendful_on))
+      blendful_notice = lane_correction.short_notice("Blendful")
+    elif blendful_allowed:
       self.blendful_toggle.set_checked(ui_state.params.get_bool("Blendful"))
       self.blendful_toggle.set_enabled(True)
     else:
       self.blendful_toggle.set_checked(False)
       self.blendful_toggle.set_enabled(False)
-    blendful_value = "" if blendful_allowed else tr("custom model only")
+    blendful_value = blendful_notice or ("" if blendful_allowed else tr("custom model only"))
     if self.blendful_toggle.value != blendful_value:
       self.blendful_toggle.set_value(blendful_value)
 

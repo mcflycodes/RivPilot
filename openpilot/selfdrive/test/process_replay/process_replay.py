@@ -455,7 +455,9 @@ CONFIGS = [
   ),
   ProcessConfig(
     proc_name="controlsd",
-    pubs=["vehicleParameters", "lateralTorqueParameters", "modelV2", "selfdriveState",
+    # modelDataV2SP: what the model process says about each command, which lane centering needs. A log made
+    # before it said anything has none, and lane centering then adds nothing: lib/lane_correction.py
+    pubs=["vehicleParameters", "lateralTorqueParameters", "modelDataV2SP", "modelV2", "selfdriveState",
           "extrinsicsCalibration", "deviceMotion", "longitudinalPlan", "carState", "carOutput",
           "driverMonitoringState", "onroadEvents", "driverAssistance"],
     subs=["carControl", "controlsState"],
@@ -558,7 +560,9 @@ CONFIGS = [
     proc_name="modeld",
     pubs=["deviceState", "narrowRoadCameraState", "wideRoadCameraState", "extrinsicsCalibration", "lateralDelay",
           "driverMonitoringState", "carState", "carControl", "controlsState"],
-    subs=["modelV2", "drivingModelData", "cameraOdometry"],
+    # modelDataV2SP first: outputs of one step get one log time and are fed on in this order, and what the model
+    # process says about a command has to reach controlsd before the command does (lib/lane_correction.py)
+    subs=["modelDataV2SP", "modelV2", "drivingModelData", "cameraOdometry"],
     ignore=["logMonoTime", "modelV2.frameDropPerc", "modelV2.modelExecutionTime", "drivingModelData.frameDropPerc", "drivingModelData.modelExecutionTime"],
     should_recv_callback=ModeldCameraSyncRcvCallback(),
     tolerance=NUMPY_TOLERANCE,

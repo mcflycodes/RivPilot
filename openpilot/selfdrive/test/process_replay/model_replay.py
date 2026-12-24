@@ -179,7 +179,8 @@ def model_replay(lr, frs):
   modeld = get_process_config("modeld")
   dmonitoringmodeld = get_process_config("dmonitoringmodeld")
 
-  modeld_msgs = replay_process(modeld, modeld_logs, frs)
+  # modelDataV2SP is replayed so that a chained controlsd gets it. It is not one of the three per frame compared here
+  modeld_msgs = [m for m in replay_process(modeld, modeld_logs, frs) if m.which() != "modelDataV2SP"]
   dmonitoringmodeld_msgs = replay_process(dmonitoringmodeld, dmodeld_logs, frs)
 
   msgs = modeld_msgs + dmonitoringmodeld_msgs

@@ -310,3 +310,150 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     for t in threads:
       t.join()
     assert self.params.get("ParamsVersion") == 8
+
+
+class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
+  """saveParams on the real store and save path: on a Rivian only one of Blendful and lane centering can be on, they
+  change only while parked, and a remote write does not turn the other one off for the driver."""
+
+  def setup_method(self):
+    self.params = Params()
+    self.params.put_bool("IsOffroad", True, block=True)
+
+  def _car(self, brand, this_drive=False):
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
+    if this_drive:
+      self.params.put("CarParams", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
+
+  def _store(self, blendful, centering):
+    self.params.put_bool("Blendful", blendful, block=True)
+    self.params.put_bool("LaneCenteringEnabled", centering, block=True)
+
+  def _stored(self):
+    return self.params.get("Blendful", return_default=True), self.params.get("LaneCenteringEnabled", return_default=True)
+
+  def _save(self, **values):
+    sunnylinkd.saveParams({key: _b64("1" if value else "0") for key, value in values.items()})
+
+  def test_turning_one_on_beside_the_other_is_refused(self):
+    self._car("rivian")
+    for stored, request in (((False, True), {"Blendful": True}), ((True, False), {"LaneCenteringEnabled": True}),
+                            ((False, False), {"Blendful": True, "LaneCenteringEnabled": True}),
+                            ((True, True), {"Blendful": True}), ((True, True), {"LaneCenteringEnabled": True})):
+      with self.subTest(stored=stored, request=request):
+        self._store(*stored)
+        self.params.remove("ParamsVersion")
+        with self.assertRaisesRegex(RemoteWriteRefused, "only one of Blendful and Lane Centering"):
+          self._save(**request)
+        assert self._stored() == stored, "nothing saved, and the other one not turned off"
+        assert self.params.get("ParamsVersion") is None
+
+  def test_an_untouched_setting_is_read_as_its_default(self):
+    # a device that never stored lane centering has it on by default
+    self._car("rivian")
+    self.params.remove("LaneCenteringEnabled")
+    self.params.put_bool("Blendful", False, block=True)
+    with self.assertRaises(RemoteWriteRefused):
+      self._save(Blendful=True)
+    assert self.params.get("Blendful") is False and self.params.get("LaneCenteringEnabled") is None
+
+  def test_choosing_the_other_one(self):
+    self._car("rivian")
+    # in one request that turns the first off, or in two
+    self._store(False, True)
+    self._save(Blendful=True, LaneCenteringEnabled=False)
+    assert self._stored() == (True, False)
+    self._save(LaneCenteringEnabled=True, Blendful=False)
+    assert self._stored() == (False, True)
+    self._save(LaneCenteringEnabled=False)
+    self._save(Blendful=True)
+    assert self._stored() == (True, False)
+
+  def test_the_one_turned_off_is_written_first(self):
+    # whatever order the request names them in, there is no moment with both stored on
+    self._car("rivian")
+    real_put = Params.put
+    for stored, request in (((False, True), {"Blendful": True, "LaneCenteringEnabled": False}),
+                            ((True, False), {"LaneCenteringEnabled": True, "Blendful": False})):
+      self._store(*stored)
+      seen = []
+
+      def put(params, key, value, block=False, seen=seen):
+        real_put(params, key, value, block)
+        if key in ("Blendful", "LaneCenteringEnabled"):
+          seen.append(self._stored())
+
+      with mock.patch.object(Params, "put", put):
+        self._save(**request)
+      assert (True, True) not in seen and len(seen) == 2
+      assert seen[0] == (False, False)
+
+  def test_turning_either_off_is_always_saved(self):
+    self._car("rivian")
+    for stored in ((True, True), (True, False), (False, True), (False, False)):
+      for key in ("Blendful", "LaneCenteringEnabled"):
+        self._store(*stored)
+        self._save(**{key: False})
+        expected = (False, stored[1]) if key == "Blendful" else (stored[0], False)
+        assert self._stored() == expected
+
+  def test_both_are_parked_only_on_a_rivian(self):
+    self._car("rivian", this_drive=True)
+    self._store(False, False)
+    self.params.put_bool("IsOffroad", False, block=True)
+    for key in ("Blendful", "LaneCenteringEnabled"):
+      for value in (True, False):
+        with self.assertRaisesRegex(RemoteWriteRefused, key):
+          self._save(**{key: value})
+    assert self._stored() == (False, False)
+    self._store(True, False)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
+      self._save(Blendful=False)
+    assert self._stored() == (True, False)
+
+  def test_the_other_turned_on_during_the_request_stops_it(self):
+    # the device's own screen turns lane centering on between the check and the write
+    self._car("rivian")
+    self._store(False, False)
+    real_put = Params.put
+
+    def put(params, key, value, block=False):
+      real_put(params, key, value, block)
+      if key == "LongitudinalPersonality":
+        real_put(params, "LaneCenteringEnabled", True, True)
+
+    with mock.patch.object(Params, "put", put), self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled was turned on"):
+      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1")})
+    assert self._stored() == (False, True)
+    assert self.params.get("LongitudinalPersonality") == 2
+
+  def test_another_car_is_as_before(self):
+    # lane centering never runs there, and its stored value, on by default, does not hold Blendful back
+    for brand in ("toyota", "honda"):
+      self._car(brand, this_drive=True)
+      for onroad in (False, True):
+        with self.subTest(brand=brand, onroad=onroad):
+          self._store(False, True)
+          self.params.put_bool("IsOffroad", not onroad, block=True)
+          self._save(Blendful=True)
+          assert self._stored() == (True, True)
+          self._save(Blendful=False)
+          assert self._stored() == (False, True)
+      self.params.put_bool("IsOffroad", True, block=True)
+
+  def test_a_device_that_has_not_met_a_car(self):
+    # no car to tell: parked, Blendful is saved as on any car. If the car turns out to be a Rivian, both on runs neither
+    self._store(False, True)
+    self._save(Blendful=True)
+    assert self._stored() == (True, True)
+    # and while driving with no CarParams yet it is parked-only, as the other Rivian-only locks are
+    self.params.put_bool("IsOffroad", False, block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
+      self._save(Blendful=False)
+
+  def test_a_car_that_cannot_be_read_is_taken_as_a_rivian(self):
+    self._store(False, True)
+    with mock.patch.object(DeviceRuleInputs, "capability", side_effect=OSError("unreadable")):
+      with self.assertRaises(RemoteWriteRefused):
+        self._save(Blendful=True)
+    assert self._stored() == (False, True)

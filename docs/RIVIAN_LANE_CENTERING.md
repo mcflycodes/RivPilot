@@ -27,6 +27,10 @@ was adding over a fraction of a second, when:
 - steering assist is not active, or the model's output is not valid
 - a steering maneuver test is running
 
+One more case is not a fade. Lane centering is added only to a steering request the driving model's
+process has said holds nothing of Blendful. On any other request it adds nothing and drops what it was
+adding at once. See [Lane centering and Blendful](#lane-centering-and-blendful).
+
 With One-Line Mode off, one line going faint is on that list like anything else: what was being
 added fades out whichever way it points, inside the cap described below. With One-Line Mode on,
 that mode takes over instead, and has stricter rules of its own.
@@ -44,6 +48,44 @@ Mode and while a correction is being released, where the bend of the lane is not
 this causes goes through the same steering limits as everything else, so the wheel still moves
 smoothly.
 
+## Lane centering and Blendful
+
+Blendful is a separate, optional feature of the downloadable driving models. It also nudges the
+steering request toward the middle of the lane, but inside the model's process, before lane
+centering sees the request. With both running, the two corrections would be added together in the
+same steering frame. On a Rivian that never happens:
+
+- **One at a time.** A feature runs only when it is stored on and the other is stored off. With
+  both stored on, or with a setting that cannot be read, neither runs and the truck steers on the
+  model's request alone. Nothing picks one for you and nothing rewrites either setting.
+- **Chosen while parked.** On a Rivian both switches can be changed only while parked. A switch that
+  is on can always be turned off. One that is off can be turned on only while the other is off: turn
+  the other off first. This holds on both device screens and for Sunnylink, which refuses a remote
+  change that would leave both on and saves nothing from that request.
+- **Checked on every steering frame.** The two features run in different processes that read their
+  settings at different moments, so the settings alone cannot keep one frame clean. The model's
+  process says, with every steering request it publishes, whether it has ever run Blendful, and
+  names the request it is talking about. Lane centering is added only to a request it holds exactly
+  that statement for, saying it has not. A request with no statement, a statement about a different
+  request, a statement from a build that does not make one, or one that says Blendful gets no
+  correction, and what lane centering was adding is dropped on that frame.
+- **Once Blendful has run, that process says so until it restarts.** The steering request is smoothed
+  against the one before it and held still at a standstill, so part of an old Blendful correction can
+  stay in later requests after Blendful is turned off. There is no frame on which it is certainly
+  gone, so the process does not claim one. A model process that starts afresh has no such history.
+  Starting a drive starts one.
+
+The Default model cannot run Blendful and says so with every request, so lane centering works with
+it whenever the settings select lane centering.
+
+**If you had Blendful on before updating to a build with lane centering:** lane centering is on by
+default, so both are now stored on and neither runs. Both settings screens show this. Turn off the
+one you do not want. Nothing is changed for you, and a restored backup that holds both on is put
+back as it is, with the same result.
+
+Other cars are not affected. Lane centering never runs there and Blendful follows its own setting,
+which can still be changed while driving.
+
 ## Settings
 
 Steering settings, on a Rivian. All of them can be changed only while parked, on the device and
@@ -51,7 +93,7 @@ through Sunnylink.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Lane Centering | On | The whole feature. Off returns steering to the model's request alone. |
+| Lane Centering | On | The whole feature. Off returns steering to the model's request alone. Runs only while Blendful is off, and cannot be turned on while Blendful is on. |
 | Centering Strength | 0.60 | Share of the computed correction that is applied. |
 | Close Enough To Center | 2 cm | Distance from the middle inside which nothing is added. |
 | Let the Model Sit Off Center | 1.0 | How far a confident model may override centering on a straight road. 0 never gives way. Has no effect in a curve or in One-Line Mode. |
@@ -81,6 +123,8 @@ What carries over from an earlier build depends on which build the truck ran las
   stops it. The correction can be worked out afterwards from the logged model output and car state.
 - AdventurePilot's separate off-track compensation is not part of this port.
 - The command of a steering maneuver test passes through uncorrected.
+- Never added on top of Blendful, as described above. AdventurePilot's lane centering did not look
+  at Blendful.
 - The wait after you steer starts and runs down whatever else is holding centering off, and
   lasts the whole second after you let go. In AdventurePilot a press during a turn signal, a lane
   change, a slow stretch or a disengagement did not start it, and it ended a frame early.
@@ -106,6 +150,8 @@ What carries over from an earlier build depends on which build the truck ran las
 ## Limits
 
 It relies on painted lines. Worn or missing paint, construction zones, splits and merges can leave
-it with nothing to act on, and it then does nothing. It cannot keep the truck in its lane by
+it with nothing to act on, and it then does nothing. It also does nothing on a steering request it
+has no statement for, which includes every request from a model process built before the statement
+existed, and a replay of a drive logged by such a build. It cannot keep the truck in its lane by
 itself and it does not change what RivPilot is: a driver assistance system that needs your hands
 and attention. See [LIMITATIONS.md](LIMITATIONS.md) and [SAFETY.md](SAFETY.md).

@@ -475,11 +475,28 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   blendfulLeftProb @7 :Float32;
   blendfulRightProb @8 :Float32;
   blendfulLaneWidth @9 :Float32;
+  command @10 :Command;
 
   enum TurnDirection {
     none @0;
     turnLeft @1;
     turnRight @2;
+  }
+
+  # RivPilot: what the steering command of one model frame (modelV2.action.desiredCurvature) holds beside the
+  # model's own steering. Sent before that modelV2, and names the one command it is about. A command nothing
+  # has been said about, or said about another, is unknown.
+  struct Command {
+    frameId @0 :UInt32;            # modelV2.frameId of the command
+    timestampEof @1 :UInt64;       # modelV2.timestampEof of the command
+    desiredCurvature @2 :Float32;  # modelV2.action.desiredCurvature of the command, bit for bit
+    laneCorrection @3 :LaneCorrection;
+
+    enum LaneCorrection {
+      unknown @0;   # nothing said: an older build, or a message that never arrived
+      none @1;      # this model process has never run Blendful, so nothing of it is in the command
+      blendful @2;  # this model process has run Blendful: its correction, or what its smoothing kept of one
+    }
   }
 }
 

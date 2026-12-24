@@ -51,6 +51,7 @@ from openpilot.sunnypilot.modeld_v2.helpers import load_model
 from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
 from openpilot.sunnypilot.models.helpers import get_active_bundle
+from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
@@ -401,6 +402,8 @@ def main(demo=False):
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
   blendful_enabled = False
+  # Whether this process has ever run Blendful, said with every command it publishes: lib/lane_correction.py
+  command_history = lane_correction.CommandHistory()
   turn_clear_pending = False
 
   while True:
@@ -445,7 +448,8 @@ def main(demo=False):
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.load_offset(params)
-      blendful_enabled = params.get_bool("Blendful")
+      # On a Rivian only when the settings select it, never beside lane centering. Other cars: the setting alone
+      blendful_enabled = lane_correction.blendful_selected(params, CP.brand)
     lat_delay, lat_smoothing = lateral_timing(CP.brand, v_ego, model.lat_delay, model.LAT_SMOOTH_SECONDS,
                                                post_fof=model.generation is not None and model.generation >= 10)
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
@@ -518,16 +522,17 @@ def main(demo=False):
     model_execution_time = mt2 - mt1
 
     if model_output is not None:
+      mdv2sp_send = messaging.new_message('modelDataV2SP')  # first: it is sent, and logged, before the command
       modelv2_send = messaging.new_message('modelV2')
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')
-      mdv2sp_send = messaging.new_message('modelDataV2SP')
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
       action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smoothing,
                                            partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
+      command_history.note(blendful_enabled, blendful.curvature)
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -557,10 +562,9 @@ def main(demo=False):
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, live_calib_seen)
-      pm.send('modelV2', modelv2_send)
+      lane_correction.publish_command(pm, modelv2_send, mdv2sp_send, command_history.blendful)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)
-      pm.send('modelDataV2SP', mdv2sp_send)
     last_vipc_frame_id = meta_main.frame_id
 
 if __name__ == "__main__":

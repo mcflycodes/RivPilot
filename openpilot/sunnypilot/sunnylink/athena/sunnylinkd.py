@@ -289,7 +289,7 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   # them: the device refuses the request itself, before anything is written, and re-checks before each write.
   written: list[str] = []
   try:
-    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started)
+    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, one_lane_correction=True)
   finally:
     # Increment version counter for frontend change detection, also after a request stopped part way
     if written:

@@ -31,6 +31,7 @@ import numpy as np
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import centering_selected
 
 LaneChangeState = log.LaneChangeState
 
@@ -88,8 +89,9 @@ MAX_ROAD_EDGE_STD = 1.0             # m, a road edge more uncertain than this is
 SINGLE_LINE_MIN_WIDTH = 2.6         # m, stricter than MIN_LANE_WIDTH because this width leans on the untrusted line
 FAR_EDGE_MIN_DISTANCE = 1.8         # m, car center to the far road edge after the push, about 0.8 m from the tire
 
-# Every setting this controller reads. All of them can only change while parked: on the device's screens and,
-# through sunnylink/parked_only.py, remotely.
+# Every setting of its own this controller reads. All of them can only change while parked: on the device's screens
+# and, through sunnylink/parked_only.py, remotely. It also reads Blendful, to tell whether the settings select lane
+# centering at all (lane_correction.py). Blendful is parked-only on a Rivian, by a rule of its own.
 PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
               "LaneCenteringDeadband", "LaneCenteringSingleLine", "LaneCenteringSingleLineEdgeDist",
               "LaneCenteringSingleLineLaneDist")
@@ -102,7 +104,8 @@ class LaneCenteringController:
     self.params = params
     # Where it is not available (a car it has not been validated on) the setting is never read as on
     self.available = available
-    self.enabled = self.available and self.params.get_bool("LaneCenteringEnabled")
+    # On only when the settings select it: stored on, and Blendful stored off. See lane_correction.py
+    self.enabled = self.available and centering_selected(self.params)
     self.offset = DEFAULT_OFFSET
     self.e2e_authority = DEFAULT_E2E_AUTHORITY
     self.gain = DEFAULT_GAIN
@@ -135,7 +138,7 @@ class LaneCenteringController:
     return float(np.clip(value, low, high))
 
   def get_params(self) -> None:
-    self.enabled = self.available and self.params.get_bool("LaneCenteringEnabled")
+    self.enabled = self.available and centering_selected(self.params)
     self.offset = self._float_param("LaneCenteringOffset", DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET)
     self.e2e_authority = self._float_param("LaneCenteringE2EAuthority", DEFAULT_E2E_AUTHORITY, 0.0, 1.0)
     # Driver adjustable, and kept that way, for the same reason as the deadband below.

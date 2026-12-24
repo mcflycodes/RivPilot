@@ -12,6 +12,7 @@ from openpilot.cereal import custom
 from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, get_selected_bundle, resolve_bundle_by_ref
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.ui_state import device, ui_state
+from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.selfdrive.ui.sunnypilot.model_info import (big_model_state, bundles_for_source, carrying_model, default_model_name,
                                                            model_cache_size_mb, queued_name, refresh_in_progress, refresh_model_list)
 from openpilot.system.ui.lib.multilang import tr
@@ -104,7 +105,7 @@ class ModelsLayout(Widget):
 
     self._blendful_desc = tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when lane lines are clear." +
                              " Yields around obstacles. Not available with the Default model.")
-    self.blendful_toggle = toggle_item_sp(tr("Blendful (Alpha)"), self._blendful_desc, param="Blendful")
+    self.blendful_toggle = toggle_item_sp(tr("Blendful (Alpha)"), self._blendful_desc, param="Blendful", callback=self._blendful_pressed)
 
     self.camera_offset = option_item_sp(tr("Adjust Camera Offset"), "CameraOffset", -35, 35,
                                         tr("Virtually shift camera's perspective to move model's center to Left(+ values) or Right (- values)"),
@@ -114,6 +115,13 @@ class ModelsLayout(Widget):
     self.items = [self.small_model_item, self.big_model_item, self.cancel_download_item, self.download_item, self.refresh_item, self.clear_cache_item,
                   self.blendful_toggle, self.lane_turn_desire_toggle, self.lane_turn_value_control, self.lagd_toggle, self.delay_control,
                   self.camera_offset]
+
+  def _blendful_pressed(self, state: bool):
+    # Called before the switch stores its value. On a Rivian a press that may not go through is taken back here,
+    # so what is stored is what was stored before
+    shown = lane_correction.press("Blendful", state)
+    if shown != state:
+      self.blendful_toggle.action_item.set_state(shown)
 
   def _update_lagd_description(self, lagd_toggle: bool):
     desc = tr("Enable this for the car to learn and adapt its steering response time. Disable to use a fixed steering response time. " +
@@ -333,7 +341,15 @@ class ModelsLayout(Widget):
     self.lagd_toggle.action_item.set_state(live_delay)
 
     blendful_allowed = ui_state.active_runner_tinygrad
-    if blendful_allowed:
+    blendful_notice = ""
+    if lane_correction.is_rivian():
+      # One of Blendful and lane centering at a time, chosen while parked. Shown as stored, whatever the model, so
+      # that a Blendful left on can be seen and turned off. Off to on needs a model that runs it and lane centering off
+      blendful_on = lane_correction.stored_on("Blendful")
+      self.blendful_toggle.action_item.set_state(blendful_on)
+      self.blendful_toggle.action_item.set_enabled(lane_correction.changeable("Blendful") and (blendful_allowed or blendful_on))
+      blendful_notice = lane_correction.notice("Blendful")
+    elif blendful_allowed:
       self.blendful_toggle.action_item.set_state(ui_state.params.get_bool("Blendful"))
       self.blendful_toggle.action_item.set_enabled(True)
     else:
@@ -342,9 +358,13 @@ class ModelsLayout(Widget):
 
     blendful_desc = self._blendful_desc if blendful_allowed else \
       f"<b>{tr('Select a non-Default model to use Blendful.')}</b><br><br>{self._blendful_desc}"
+    if lane_correction.is_rivian():
+      blendful_desc = f"{blendful_desc}<br><br>{lane_correction.PARKED_ONLY}"
+    if blendful_notice:
+      blendful_desc = f"<b>{blendful_notice}</b><br><br>{blendful_desc}"
     if self.blendful_toggle.description != blendful_desc:
       self.blendful_toggle.set_description(blendful_desc)
-      self.blendful_toggle.show_description(not blendful_allowed)
+      self.blendful_toggle.show_description(not blendful_allowed or bool(blendful_notice))
 
     self.delay_control.set_visible(not live_delay and advanced_controls)
     new_step = int(round(100 / CV.MPH_TO_KPH)) if ui_state.is_metric else 100

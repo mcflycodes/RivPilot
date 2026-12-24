@@ -50,8 +50,8 @@ class FakeParams:
   """Stands in for Params. Only the two kinds of read the controller makes are supported, and they
   return the same types the real store does: a bool for a BOOL key, a float for a FLOAT key."""
   def __init__(self, enabled=True, offset=0.0, authority=1.0, gain=DEFAULT_GAIN, deadband=CENTER_ERROR_DEADBAND,
-               single_line=False, edge_dist=SINGLE_LINE_DEFAULT_DISTANCE, lane_dist=SINGLE_LINE_DEFAULT_DISTANCE):
-    self.values = {"LaneCenteringEnabled": bool(enabled), "LaneCenteringOffset": float(offset),
+               single_line=False, edge_dist=SINGLE_LINE_DEFAULT_DISTANCE, lane_dist=SINGLE_LINE_DEFAULT_DISTANCE, blendful=False):
+    self.values = {"LaneCenteringEnabled": bool(enabled), "Blendful": blendful, "LaneCenteringOffset": float(offset),
                    "LaneCenteringE2EAuthority": float(authority), "LaneCenteringGain": float(gain),
                    "LaneCenteringDeadband": float(deadband), "LaneCenteringSingleLine": bool(single_line),
                    "LaneCenteringSingleLineEdgeDist": float(edge_dist), "LaneCenteringSingleLineLaneDist": float(lane_dist)}
@@ -800,7 +800,8 @@ class TestLaneCentering(unittest.TestCase):
     assert _update(controller, _model(left=-1.5, right=2.1)) == 0.0
 
   def test_param_keys_are_the_settings_read(self):
-    assert set(PARAM_KEYS) == set(FakeParams().values)
+    # and Blendful, read only to tell whether the settings select lane centering: lane_correction.py
+    assert set(PARAM_KEYS) | {"Blendful"} == set(FakeParams().values)
 
   # --- review follow-ups: the hold-off under every other reason to stand aside, the curve cap on the correction
   # --- that is actually applied, and values that are not finite numbers

@@ -26,6 +26,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, KEYS as LANE_CORRECTION_KEYS, other
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -54,6 +55,9 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
   # lane_centering.py: a steering correction controlsd re-reads while driving. The schema marks these parked-only
   # too; listed here so they stay parked-only whatever the page says.
   **{key: [_PARKED] for key in LANE_CENTERING_KEYS},
+  # lane_correction.py: on a Rivian Blendful and lane centering are chosen one at a time, while parked. Other
+  # recognized cars keep changing Blendful while driving, as before.
+  BLENDFUL_KEY: [_PARKED_ON_RIVIAN],
   # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
   "LongitudinalManeuverMode": [_PARKED],
   "LateralManeuverMode": [_PARKED],
@@ -252,17 +256,59 @@ def check_remote_write(keys: Iterable[str], params, rules: ParkedRules | None, s
     raise RemoteWriteRefused(f"refused while driving, nothing was saved: {', '.join(refused)} can only change while parked")
 
 
+def _is_rivian(inputs: RuleInputs) -> bool:
+  """The car the Sunnylink page shows settings for, as the device's own screens tell it. A device that cannot
+  read which car it has is taken as on a Rivian; one that has not met a car yet is not."""
+  try:
+    return bool(inputs.capability("brand") == "rivian")
+  except Exception:
+    return True
+
+
+def _stored_off(params, key: str) -> bool:
+  try:
+    return params.get(key, return_default=True) is False
+  except Exception:
+    return False
+
+
+def both_lane_corrections(items: dict[str, Any], params, inputs: RuleInputs) -> bool:
+  """Whether a request that touches Blendful or lane centering would leave both on, on a Rivian: only one of the
+  two runs there, and a remote write does not turn the other off for the driver (lane_correction.py). A value that
+  is not a plain off counts as on."""
+  if not any(key in items for key in LANE_CORRECTION_KEYS) or not _is_rivian(inputs):
+    return False
+  return not any(items[key] is False if key in items else _stored_off(params, key) for key in LANE_CORRECTION_KEYS)
+
+
 def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
-                  started: Callable[[], bool | None] = _no_started) -> None:
+                  started: Callable[[], bool | None] = _no_started, one_lane_correction: bool = False) -> None:
   """Write already decoded values. Check the whole request first, then for each key check the drive state and write
   straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
-  writes. Keys written are appended to `written`. A drive that starts mid-request stops it there."""
+  writes. Keys written are appended to `written`. A drive that starts mid-request stops it there.
+
+  With `one_lane_correction`, a request that would leave Blendful and lane centering both on, on a Rivian, is refused
+  whole, and the one being turned off is written before the one being turned on. A settings write asks for this. A
+  backup restore does not: it puts back what the backup holds, and both on then runs neither."""
   check_remote_write(items, params, rules, source, started)
+  if one_lane_correction:
+    inputs = DeviceRuleInputs(params)
+    if both_lane_corrections(items, params, inputs):
+      cloudlog.warning(f"{source}.parked_only: refused, Blendful and lane centering would both be on")
+      raise RemoteWriteRefused("refused, nothing was saved: on a Rivian only one of Blendful and Lane Centering can be on. " +
+                               "Turn the other off first")
+    turned_on = [key for key in LANE_CORRECTION_KEYS if key in items and items[key] is not False]
+    items = {**{k: v for k, v in items.items() if k not in turned_on}, **{k: items[k] for k in turned_on}}
   for key, value in items.items():
     if _refused_now([key], params, rules, started):
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
       saved = ", ".join(written) or "nothing"
       raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+    # the other of the two may have been turned on, on the device's own screen, since the request was checked
+    if one_lane_correction and key in LANE_CORRECTION_KEYS and value is not False and _is_rivian(inputs) and not _stored_off(params, other(key)):
+      cloudlog.warning(f"{source}.parked_only: {other(key)} was turned on mid-request, stopped before {key}")
+      saved = ", ".join(written) or "nothing"
+      raise RemoteWriteRefused(f"refused: {other(key)} was turned on during the request; saved: {saved}; not saved from {key} on")
     try:
       params.put(key, value, block=True)
       written.append(key)

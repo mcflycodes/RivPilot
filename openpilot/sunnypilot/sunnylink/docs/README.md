@@ -188,8 +188,17 @@ restore:
   (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
   `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless this drive's `CarParams` names a recognized car
   that is not a Rivian; `CarParams` is cleared at drive start, so they stay locked until the car is identified),
-  the two maneuver test modes, and every lane centering setting (locked on every car, so the lock does not
-  depend on the car being identified). The Sunnylink page is unchanged.
+  the two maneuver test modes, every lane centering setting (locked on every car, so the lock does not
+  depend on the car being identified), and `Blendful` (locked like the camera speed settings: unless this
+  drive's `CarParams` names a recognized car that is not a Rivian). The Sunnylink page is unchanged.
+- On a Rivian only one of `Blendful` and `LaneCenteringEnabled` runs, and both on runs neither (see
+  [RIVIAN_LANE_CENTERING.md](../../../../docs/RIVIAN_LANE_CENTERING.md)). `saveParams` refuses, whole and before
+  anything is written, a request that would leave both on: a value written, or stored where the request does not
+  write it, counts as on unless it is a plain off. It does not turn the other one off. Turning either off is
+  always saved, and when one request turns one off and the other on, the off is written first. The car is the
+  `brand` capability, as on the page; a brand that cannot be read is treated as a Rivian, and a device that has not
+  met a car yet is not. A backup restore is not judged this way: it puts back what the backup holds, and a backup
+  with both on leaves both on and neither running until one is turned off.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
   change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown

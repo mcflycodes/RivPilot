@@ -7,6 +7,7 @@ See the LICENSE.md file in the root directory for more details.
 from opendbc.car.structs import car
 from enum import IntEnum
 
+from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, simple_button_item_sp, option_item_sp, LineSeparatorSP
@@ -56,13 +57,15 @@ class SteeringLayout(Widget):
       button_width=800,
       callback=lambda: self._set_current_panel(PanelType.MADS)
     )
+    self._lane_centering_desc = tr("Keep the car in the middle of the painted lane instead of wherever the driving model chooses to sit. " +
+                                   "Only acts when both lane lines are clearly visible, unless One-Line Mode is on, and steps aside " +
+                                   "for lane changes, turn signals and your own steering. Corrections are small and gentle. Can only " +
+                                   "be changed while parked, and only one of Lane Centering and Blendful can be on.")
     self._lane_centering_toggle = toggle_item_sp(
       param="LaneCenteringEnabled",
       title=lambda: tr("Lane Centering"),
-      description=lambda: tr("Keep the car in the middle of the painted lane instead of wherever the driving model chooses to sit. " +
-                             "Only acts when both lane lines are clearly visible, unless One-Line Mode is on, and steps aside " +
-                             "for lane changes, turn signals and your own steering. Corrections are small and gentle. Can only " +
-                             "be changed while parked."),
+      description=self._lane_centering_desc,
+      callback=self._lane_centering_pressed,
     )
     self._lane_centering_settings_button = simple_button_item_sp(
       button_text=lambda: tr("Customize Lane Centering"),
@@ -137,6 +140,13 @@ class SteeringLayout(Widget):
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
 
+  def _lane_centering_pressed(self, state: bool):
+    # Called before the switch stores its value. A press that may not go through is taken back here, so what is
+    # stored is what was stored before
+    shown = lane_correction.press("LaneCenteringEnabled", state)
+    if shown != state:
+      self._lane_centering_toggle.action_item.set_state(shown)
+
   def _update_state(self):
     super()._update_state()
 
@@ -153,7 +163,17 @@ class SteeringLayout(Widget):
     lane_centering_available = ui_state.CP is not None and ui_state.CP.brand == "rivian"
     for item in (self._lane_centering_toggle, self._lane_centering_settings_button, self._lane_centering_separator):
       item.set_visible(lane_centering_available)
-    self._lane_centering_toggle.action_item.set_enabled(ui_state.is_offroad())
+    if lane_centering_available:
+      # One of lane centering and Blendful at a time: shown as stored, and off to on only while Blendful is off
+      self._lane_centering_toggle.action_item.set_state(lane_correction.stored_on("LaneCenteringEnabled"))
+      self._lane_centering_toggle.action_item.set_enabled(lane_correction.changeable("LaneCenteringEnabled"))
+      notice = lane_correction.notice("LaneCenteringEnabled")
+      lane_centering_desc = f"<b>{notice}</b><br><br>{self._lane_centering_desc}" if notice else self._lane_centering_desc
+      if self._lane_centering_toggle.description != lane_centering_desc:
+        self._lane_centering_toggle.set_description(lane_centering_desc)
+        self._lane_centering_toggle.show_description(bool(notice))
+    else:
+      self._lane_centering_toggle.action_item.set_enabled(ui_state.is_offroad())
     self._lane_centering_settings_button.action_item.set_enabled(self._lane_centering_toggle.action_item.get_state())
     self._blinker_control_options.set_visible(self._blinker_control_toggle.action_item.get_state())
     self._blinker_reengage_delay.set_visible(self._blinker_control_toggle.action_item.get_state())
