@@ -448,6 +448,7 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     self._car("rivian", this_drive=True)
     self._store(False, False)
     self.params.put_bool("IsOffroad", False, block=True)
+    self.device[0] = (True, 0.0)
     for key in ("Blendful", "LaneCenteringEnabled"):
       for value in (True, False):
         with self.assertRaisesRegex(RemoteWriteRefused, key):
@@ -482,11 +483,57 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
         with self.subTest(brand=brand, onroad=onroad):
           self._store(False, True)
           self.params.put_bool("IsOffroad", not onroad, block=True)
+          self.device[0] = (onroad, 0.0)  # truthful fresh device state, started exactly while onroad
           self._save(Blendful=True)
           assert self._stored() == (True, True)
           self._save(Blendful=False)
           assert self._stored() == (False, True)
       self.params.put_bool("IsOffroad", True, block=True)
+      self.device[0] = (False, 0.0)
+
+  def test_a_previous_drives_non_rivian_identity_does_not_exempt_blendful(self):
+    self._car("toyota")  # previous drive only: no current-drive CarParams
+    self._store(False, False)
+    self.params.put_bool("IsOffroad", False, block=True)
+    self.device[0] = (True, 0.0)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
+      self._save(Blendful=True)
+    assert self._stored() == (False, False)
+
+  def test_non_rivian_blendful_exemption_does_not_admit_a_mixed_tuning_request(self):
+    self._car("toyota", this_drive=True)
+    self._store(False, False)
+    self.device[0] = None
+    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: LaneCenteringGain"):
+      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "LaneCenteringGain": _b64("0.2")})
+    assert self.params.get("LongitudinalPersonality") is None and self.params.get("LaneCenteringGain") is None
+    assert self._stored() == (False, False)
+
+  def test_blendful_exemption_is_rechecked_when_current_identity_changes(self):
+    real_put = Params.put
+    for identity, onroad in (("rivian", True), ("missing", True), ("missing", False)):
+      with self.subTest(identity=identity, onroad=onroad):
+        self.params.remove("CarParams")
+        self._car("toyota", this_drive=True)
+        self._store(False, False)
+        self.params.remove("LongitudinalPersonality")
+        self.params.remove("IsMetric")
+        self.params.put_bool("IsOffroad", not onroad, block=True)
+        self.device[0] = (True, 0.0) if onroad else None
+
+        def put_then_change_identity(params, key, value, block=False, new_identity=identity):
+          real_put(params, key, value, block)
+          if key == "LongitudinalPersonality":
+            if new_identity == "rivian":
+              real_put(params, "CarParams", car.CarParams.new_message(brand="rivian").to_bytes(), True)
+            else:
+              params.remove("CarParams")
+
+        with mock.patch.object(Params, "put", put_then_change_identity), \
+             self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
+          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")})
+        assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("IsMetric") is None
+        assert self._stored() == (False, False)
 
   def test_a_device_that_has_not_met_a_car(self):
     # no car to tell: parked, Blendful is saved as on any car. If the car turns out to be a Rivian, both on runs neither
@@ -495,6 +542,7 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     assert self._stored() == (True, True)
     # and while driving with no CarParams yet it is parked-only, as the other Rivian-only locks are
     self.params.put_bool("IsOffroad", False, block=True)
+    self.device[0] = (True, 0.0)
     with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
       self._save(Blendful=False)
 

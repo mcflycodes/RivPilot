@@ -67,8 +67,8 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
   "LateralManeuverMode": [_PARKED],
 }
 
-# Every writer of these settings needs its own fresh, valid device state that says parked. This includes both
-# switches as well as lane centering's seven tuning values, whether the write is remote or a backup restore.
+# These settings are read back after every write. They need fresh, valid parked device evidence wherever their
+# existing rules do not explicitly allow an onroad remote write. Every restore of one needs that evidence.
 PARKED_EVIDENCE_KEYS = frozenset((*LANE_CENTERING_TUNING_KEYS, *LANE_CORRECTION_KEYS))
 
 
@@ -300,6 +300,20 @@ def _device_parked(device: Callable[[], tuple[bool, float] | None] | None) -> bo
     return False
 
 
+def _needs_parked_evidence(key: str, params, rules: ParkedRules | None, settings_write: bool) -> bool:
+  """Whether this write needs fresh parked evidence, by the setting's existing onroad applicability. A restore always
+  does. A remote settings write keeps Blendful's explicit exemption on a recognized current-drive non-Rivian. New
+  inputs on every call keep a missing, stale or changed current-car identity fail-closed."""
+  if key not in PARKED_EVIDENCE_KEYS:
+    return False
+  if not settings_write or rules is None or key not in rules:
+    return True
+  try:
+    return not writable_onroad(rules[key], DeviceRuleInputs(params))
+  except Exception:
+    return True
+
+
 def _stopped(key: str, saved: str, params, rules: ParkedRules | None, started: Callable[[], bool | None]) -> RemoteWriteRefused:
   """What a request is told when it stops part way because the car is no longer known to be parked."""
   if key in PARKED_EVIDENCE_KEYS and not _refused_now([key], params, rules, started):
@@ -371,13 +385,15 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   land, or that the store could not write at all, stops the request there, with what was saved before it reported:
   it is never passed over in silence with the request answered as saved. One that could not be read back is
   neither saved nor not saved, as above.
-  They also need the parked evidence a settings screen needs: `device`, the writer's own device state, valid, no
-  older than PARKED_FRESH and saying no drive has started (lane_correction.parked_by_device). The stored parked
-  record still reads parked at the start of a drive, and `started` says nothing of how old or how valid what it
-  goes by is. Without that evidence a request that names one of them is refused whole, and it is asked again
-  last of all before each of them is written. A writer that passes no `device` stores none of them."""
+  They need the parked evidence a settings screen needs wherever their existing rules do not explicitly allow an
+  onroad remote write: `device`, the writer's own device state, valid, no older than PARKED_FRESH and saying no
+  drive has started (lane_correction.parked_by_device). Every restore of one needs it; a remote Blendful write on
+  a recognized current-drive non-Rivian keeps its onroad exemption. The stored parked record still reads parked at
+  the start of a drive, and `started` says nothing of how old or how valid what it goes by is. Applicability is
+  evaluated at admission and again last of all before every write, with fresh current-car identity each time.
+  Without required evidence the request is refused whole, or stopped before that write."""
   check_remote_write(items, params, rules, source, started)
-  protected = [key for key in items if key in PARKED_EVIDENCE_KEYS]
+  protected = [key for key in items if _needs_parked_evidence(key, params, rules, one_lane_correction)]
   if protected and not _device_parked(device):
     cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(protected)}")
     raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(protected)} can only change while parked, and no device state " +
@@ -395,7 +411,8 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   for key, value in items.items():
     def parked(key=key) -> bool:
       # the stored record and what the writer was told first, the writer's own device state last
-      return not _refused_now([key], params, rules, started) and (key not in PARKED_EVIDENCE_KEYS or _device_parked(device))
+      return not _refused_now([key], params, rules, started) and \
+             (not _needs_parked_evidence(key, params, rules, one_lane_correction) or _device_parked(device))
 
     if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")

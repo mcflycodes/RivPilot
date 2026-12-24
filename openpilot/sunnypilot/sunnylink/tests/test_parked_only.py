@@ -580,6 +580,19 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
           self.manager._apply_config({key: encoded, "Mads": _b64("0")})
           assert self.params.get(key) is value and self.params.get("Mads") is False
 
+  def test_recognized_non_rivian_restore_still_requires_parked_evidence(self):
+    self.params.put("CarParams", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    self.params.put_bool("IsOffroad", False, block=True)
+    for value in (True, False):
+      with self.subTest(value=value):
+        self._new_subscriber()
+        self.receive(started=True)
+        self.params.remove("Blendful")
+        self.params.remove("LongitudinalPersonality")
+        with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful can only change while parked"):
+          self.manager._apply_config({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1" if value else "0")})
+        assert self.params.get("Blendful") is None and self.params.get("LongitudinalPersonality") is None
+
   def test_valid_both_on_backup_is_read_back_and_kept_both_on(self):
     self.receive(ago=lane_correction.PARKED_FRESH / 2)
     read_back = lane_correction.read_back_value
