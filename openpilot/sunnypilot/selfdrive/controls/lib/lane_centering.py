@@ -31,7 +31,7 @@ import numpy as np
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import centering_selected
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import centering_choice
 
 LaneChangeState = log.LaneChangeState
 
@@ -98,14 +98,18 @@ PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAu
 
 
 class LaneCenteringController:
-  def __init__(self, params, available: bool = True):
+  def __init__(self, params, available: bool = True, hold_at_start: bool = False):
     # Takes the caller's Params rather than making its own, so this module stays importable
     # off-device and the controller can be unit tested without the compiled params extension
     self.params = params
     # Where it is not available (a car it has not been validated on) the setting is never read as on
     self.available = available
-    # On only when the settings select it: stored on, and Blendful stored off. See lane_correction.py
-    self.enabled = self.available and centering_selected(self.params)
+    # On only when the settings select it: stored on, and Blendful stored off. See lane_correction.py.
+    # no_fade: not selected, and not plainly turned off either. Both settings read as off is the driver's plain
+    # choice of no correction, and what was being added is eased out. Any other way of not being selected (both
+    # on, Blendful on, a setting that cannot be read) takes it away at once
+    self.enabled, self.no_fade = False, False
+    self._read_selection()
     self.offset = DEFAULT_OFFSET
     self.e2e_authority = DEFAULT_E2E_AUTHORITY
     self.gain = DEFAULT_GAIN
@@ -116,7 +120,10 @@ class LaneCenteringController:
     self.correction = 0.0
     self.curved = False  # both lines trusted and the lane bends tighter than CURVE_MIN_CURVATURE
     self.straight = False  # both lines trusted and the lane measured as not a curve: the only time the curve cap lifts
-    self.steer_hold_frames = 0  # released frames left before centering may act again after the driver steered
+    # Released frames left before centering may act again after the driver steered. `hold_at_start` is for a
+    # process that may be starting in the middle of a drive, as controlsd can when it is replaced: it does not know
+    # when the driver last steered, so it begins with the whole wait, as if the driver had only just let go
+    self.steer_hold_frames = round(STEER_HOLD_OFF / DT_CTRL) if hold_at_start else 0
     self.one_line_push = False  # the correction carried into the next frame was set by One-Line Mode
     # State of the last update, for tests and offline replay. Nothing here feeds back into the control path.
     self.active = False
@@ -137,8 +144,16 @@ class LaneCenteringController:
       return default
     return float(np.clip(value, low, high))
 
+  def _read_selection(self) -> None:
+    if self.available:
+      self.enabled, plainly_off = centering_choice(self.params)
+      self.no_fade = not self.enabled and not plainly_off
+
   def get_params(self) -> None:
-    self.enabled = self.available and centering_selected(self.params)
+    # On a car it is not offered on nothing here is used, so nothing is read
+    if not self.available:
+      return
+    self._read_selection()
     self.offset = self._float_param("LaneCenteringOffset", DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET)
     self.e2e_authority = self._float_param("LaneCenteringE2EAuthority", DEFAULT_E2E_AUTHORITY, 0.0, 1.0)
     # Driver adjustable, and kept that way, for the same reason as the deadband below.
@@ -254,6 +269,13 @@ class LaneCenteringController:
     # Nothing is being applied when lateral is off or the model is bad, so there is nothing to fade.
     # A command that is not a finite number is passed on as it came, with nothing of ours in it
     if not lat_active or not model_valid or not math.isfinite(v_ego) or not math.isfinite(desired_curvature):
+      self._drop()
+      return desired_curvature
+
+    # Not selected, and not plainly turned off: the settings say both on, or Blendful, or cannot be read. Nothing
+    # of ours stays in the command on such a frame. It is not eased out, as it is for the reasons below. The wait
+    # after the driver steers was counted above and runs on
+    if not self.enabled and self.no_fade:
       self._drop()
       return desired_curvature
 

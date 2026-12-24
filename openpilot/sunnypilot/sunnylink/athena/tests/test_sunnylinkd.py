@@ -598,4 +598,3 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
       assert together == [False], "the two were at their writes together"
       if not results["remote"]:
         assert f"{on_screen} was turned on during the request" in results["why"]
-

@@ -174,6 +174,89 @@ class TestSettings(OpenpilotTestCase):
       assert not may_turn_on(FakeParams(False, False, unreadable=(other,)), key)
 
 
+class WrittenBetweenReads(FakeParams):
+  """A store another writer gets into while the pair is being read. `after` holds, for each read in turn, the
+  writes that land right after it, each one setting: a backup being put back, or a screen, stores them one at a
+  time. `held` is every pair the store has held from the first read on."""
+  def __init__(self, blendful, centering, after):
+    super().__init__(blendful, centering)
+    self.after = [list(writes) for writes in after]
+    self.held = []
+    self.reads = 0
+
+  def get(self, key, return_default=False):
+    if not self.held:
+      self.held.append((self.values[BLENDFUL_KEY], self.values[CENTERING_KEY]))
+    value = super().get(key, return_default)
+    writes = self.after[self.reads] if self.reads < len(self.after) else []
+    self.reads += 1
+    for written, to in writes:
+      self.values[written] = to
+      self.held.append((self.values[BLENDFUL_KEY], self.values[CENTERING_KEY]))
+    return value
+
+
+class TestSettingsReadWhileWritten(OpenpilotTestCase):
+  """The two settings are two reads. A pair made of one setting from before a change and the other from after it
+  may be one the store never held, and so select a correction that was never chosen."""
+
+  def test_a_restore_that_lands_between_the_two_reads_selects_nothing(self):
+    # Both off, and a backup with both on is put back, Blendful first, after this reader has read Blendful as off.
+    # Off and on would be lane centering selected, which the store held at no moment
+    landing = [[(BLENDFUL_KEY, True), (CENTERING_KEY, True)]]
+    params = WrittenBetweenReads(False, False, landing)
+    assert stored(params) == (None, None)
+    assert (False, True) not in params.held
+    # the next read, with nothing written during it, is the pair as stored
+    assert stored(params) == (True, True) and selection(params) == NONE and in_conflict(params)
+    # neither process takes anything from the read that was written across, whichever setting went in first
+    for writes in (landing[0], landing[0][::-1]):
+      assert not centering_selected(WrittenBetweenReads(False, False, [writes]))
+      assert not blendful_selected(WrittenBetweenReads(False, False, [writes]), "rivian")
+      assert lane_correction.centering_choice(WrittenBetweenReads(False, False, [writes])) == (False, False)
+    # both on going to both off, Blendful first: on and off would be Blendful selected, also never stored
+    params = WrittenBetweenReads(True, True, [[(BLENDFUL_KEY, False), (CENTERING_KEY, False)]])
+    assert not blendful_selected(params, "rivian") and (True, False) not in params.held
+
+  def test_what_controlsd_takes_from_each_pair(self):
+    # selected: lane centering on and Blendful off. Plainly off: both read, and both off. Nothing else is either
+    for blendful, centering in itertools.product((True, False, None, 0, 1, "1"), repeat=2):
+      choice = lane_correction.centering_choice(FakeParams(blendful, centering))
+      assert choice == (blendful is False and centering is True, blendful is False and centering is False)
+    for unreadable in ((BLENDFUL_KEY,), (CENTERING_KEY,), (BLENDFUL_KEY, CENTERING_KEY)):
+      for blendful, centering in itertools.product((True, False), repeat=2):
+        assert lane_correction.centering_choice(FakeParams(blendful, centering, unreadable)) == (False, False)
+
+  def test_a_pair_is_only_ever_one_the_store_held(self):
+    # From every stored pair, up to three single writes of either setting, landing after any of the reads: what is
+    # read is a pair the store held at some moment during the read, or nothing
+    writes = [(key, value) for key in (BLENDFUL_KEY, CENTERING_KEY) for value in (True, False)]
+    checked = unread = 0
+    for blendful, centering in itertools.product((True, False), repeat=2):
+      for count in (0, 1, 2, 3):
+        for sequence in itertools.product(writes, repeat=count):
+          for cuts in itertools.combinations_with_replacement(range(count + 1), 2):
+            after = [sequence[:cuts[0]], sequence[cuts[0]:cuts[1]], sequence[cuts[1]:]]
+            params = WrittenBetweenReads(blendful, centering, after)
+            pair = stored(params)
+            checked += 1
+            if pair == (None, None):
+              unread += 1
+              continue
+            assert pair in params.held, (blendful, centering, after, pair)
+    assert checked > 1500 and 0 < unread < checked / 2, (checked, unread)
+
+  def test_an_undisturbed_read_is_the_pair_as_stored(self):
+    for blendful, centering in itertools.product((True, False), repeat=2):
+      params = WrittenBetweenReads(blendful, centering, [])
+      assert stored(params) == (blendful, centering)
+    # a write to lane centering alone between the reads gives the pair from before it or after it: both were held
+    params = WrittenBetweenReads(False, True, [[(CENTERING_KEY, False)]])
+    assert stored(params) == (False, False)
+    params = WrittenBetweenReads(False, True, [[], [(CENTERING_KEY, False)]])
+    assert stored(params) == (False, True)
+
+
 class HeldBeforeWrite:
   """The store as one writer uses it. Its write that turns a setting on is held, after everything it read, until
   every writer sharing `barrier` is at its own such write, or until it has waited as long as the barrier allows."""
@@ -606,6 +689,24 @@ class TestCommandProofs(OpenpilotTestCase):
         assert free(proofs, commands[i - back]) == (back < 2)
         assert len(proofs._proofs) == min(i + 1, lane_correction.PROOFS_KEPT)
     assert lane_correction.PROOFS_KEPT == 2
+
+  def test_a_statement_that_names_no_message_takes_a_place_of_its_own(self):
+    # Two statements about two other messages push out what was kept about the command controlsd still holds. Two
+    # that name no message do the same, as the replay harness leaves a statement it could not carry over: nothing
+    # may be kept longer for having lost its name
+    for contents in ("different", "the same"):
+      for names in ("their own messages", "no message"):
+        with self.subTest(contents=contents, names=names):
+          held = command(frame=1)
+          proofs = CommandProofs()
+          proofs.add(statement(held))
+          assert free(proofs, held)
+          for i in (2, 3):
+            about = command(frame=i if contents == "different" else 9, curvature=0.002)
+            proofs.add(statement(about, names=None if names == "their own messages" else 0))
+            assert free(proofs, held) == (i == 2), "the second one takes the place of the statement about the held command"
+          assert len(proofs._proofs) == lane_correction.PROOFS_KEPT == 2
+          assert not free(proofs, held)
 
   def test_the_same_statement_read_again_changes_nothing(self):
     proofs = CommandProofs()

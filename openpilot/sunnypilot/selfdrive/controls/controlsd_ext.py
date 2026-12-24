@@ -30,8 +30,9 @@ class ControlsExt(ModelStateBase):
     self.params = params
     self._param_update_time: float = 0.0
     self.blinker_pause_lateral = BlinkerPauseLateral()
-    # Validated on the Rivian only, so on any other car the setting is never read as on
-    self.lane_centering = LaneCenteringController(params, available=CP.brand == 'rivian')
+    # Validated on the Rivian only, so on any other car the setting is never read as on. controlsd can be started
+    # again in the middle of a drive, so it begins with the whole wait that follows the driver steering
+    self.lane_centering = LaneCenteringController(params, available=CP.brand == 'rivian', hold_at_start=True)
     # What the model process has said about its commands, each statement about one command: lib/lane_correction.py.
     # Its own socket, not one of the SubMaster's, so that it is read after the command and never before it
     self.command_proofs = CommandProofs()

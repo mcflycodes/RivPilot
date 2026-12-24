@@ -441,4 +441,3 @@ class TestLaneCorrectionSettings(OpenpilotTestCase):
           screen.press(BLENDFUL)
         assert stored_by == [(BLENDFUL, turned_to, True)], "the widget's own write, and only that"
         assert self.stored() == (turned_to, True)
-

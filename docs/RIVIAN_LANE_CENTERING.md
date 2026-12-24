@@ -21,15 +21,20 @@ was adding over a fraction of a second, when:
 
 - a turn signal is on or a lane change is under way
 - you are steering, and for a full second after you let go, whatever else on this list is true at
-  the time
+  the time. The part of RivPilot that steers also waits that second whenever it starts, including a
+  restart in the middle of a drive: it cannot know when you last steered
 - either line is faint or uncertain, or the lane is unusually narrow or wide
 - the model's own measure of how sure it is of its path cannot be read
 - steering assist is not active, or the model's output is not valid
 - a steering maneuver test is running
 
-One more case is not a fade. Lane centering is added only to a steering request the driving model's
+Two more cases are not a fade. Lane centering is added only to a steering request the driving model's
 process has said holds nothing of Blendful. On any other request it adds nothing and drops what it was
-adding at once. See [Lane centering and Blendful](#lane-centering-and-blendful).
+adding at once. The same happens when the two settings stop selecting lane centering in any way but
+lane centering plainly turned off with Blendful off: both read as on, Blendful on, or a setting that
+cannot be read. Only your own plain choice to turn it off is eased out. The steering this leaves
+still passes through the same limits as any other change. See
+[Lane centering and Blendful](#lane-centering-and-blendful).
 
 With One-Line Mode off, one line going faint is on that list like anything else: what was being
 added fades out whichever way it points, inside the cap described below. With One-Line Mode on,
@@ -57,7 +62,10 @@ same steering frame. On a Rivian that never happens:
 
 - **One at a time.** A feature runs only when it is stored on and the other is stored off. With
   both stored on, or with a setting that cannot be read, neither runs and the truck steers on the
-  model's request alone. Nothing picks one for you and nothing rewrites either setting.
+  model's request alone. Nothing picks one for you and nothing rewrites either setting. The two
+  are read together, and a reading taken while Blendful was being changed is not used: it could pair
+  one setting from before a change with the other from after it, and select a feature that was never
+  chosen. That reading selects neither, and the next one is taken a few seconds later.
 - **Chosen while parked.** On a Rivian both switches can be changed only while parked. A switch that
   is on can always be turned off. One that is off can be turned on only while the other is off: turn
   the other off first. This holds on both device screens and for Sunnylink, which refuses a remote
@@ -78,7 +86,9 @@ same steering frame. On a Rivian that never happens:
   message, one that arrives marked invalid, or one that says Blendful gets no correction, and what
   lane centering was adding is dropped on that frame. A model process that restarts and sends the
   same frame and the same request again sends a new message: nothing said before covers it. The
-  wait after you steer still counts down on such frames.
+  wait after you steer still counts down on such frames. Only the last two statements are kept,
+  and one that names no message takes a place like any other, so nothing is kept longer because
+  later statements could not be matched to a message.
 - **Once Blendful has run, that process says so until it restarts.** The steering request is smoothed
   against the one before it and held still at a standstill, so part of an old Blendful correction can
   stay in later requests after Blendful is turned off. There is no frame on which it is certainly

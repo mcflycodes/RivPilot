@@ -156,7 +156,8 @@ class StepTimes:
     frame id, frame timestamp and curvature, and no statement that named it was seen before the command was.
 
   Its statements then name the step's new log time. Every other statement names nothing afterwards, which
-  controlsd reads as nothing said. So a statement that names a new log time always describes the one command
+  controlsd reads as nothing said, and keeps in a place of its own among the few statements it keeps, as it
+  kept the one that was published. So a statement that names a new log time always describes the one command
   that was named at it: one that named a command and described other contents covered nothing as published,
   and would cover a later command with those contents that came to share the log time. One that arrives in a
   later step about a command still named is kept about that command: it is then logged after it, so controlsd

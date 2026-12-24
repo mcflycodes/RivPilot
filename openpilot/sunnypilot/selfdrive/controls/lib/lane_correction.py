@@ -75,17 +75,30 @@ def selected(blendful, centering) -> str:
   return NONE
 
 
+def _read(params, key: str) -> bool | None:
+  try:
+    value = params.get(key, return_default=True)
+  except Exception:
+    return None
+  return value if isinstance(value, bool) else None
+
+
 def stored(params) -> tuple[bool | None, bool | None]:
   """The two settings as the store has them (Blendful, lane centering), an unset one as its declared default.
-  One that cannot be read is None, which selects nothing."""
-  values = []
-  for key in KEYS:
-    try:
-      value = params.get(key, return_default=True)
-    except Exception:
-      value = None
-    values.append(value if isinstance(value, bool) else None)
-  return values[0], values[1]
+  One that cannot be read is None, which selects nothing.
+
+  They are two reads, and a writer that takes no lock can get in between them: a backup being put back, or
+  either one being turned off. A pair made of one setting from before a change and the other from after it may be
+  one the store never held, and select a correction nobody chose. So Blendful is read again after lane centering,
+  and a pair whose Blendful changed meanwhile is not used: both come back None, which selects nothing, and the
+  next read gets the pair as it then stands. That covers any one, two or three writes landing inside a read. It
+  is not a lock: four or more writes inside the same read, with Blendful put back to what it was, could still
+  pass. What then keeps the two corrections apart is not this read but the statement checked on every command."""
+  blendful = _read(params, BLENDFUL_KEY)
+  centering = _read(params, CENTERING_KEY)
+  if _read(params, BLENDFUL_KEY) is not blendful:
+    return None, None
+  return blendful, centering
 
 
 def selection(params) -> str:
@@ -99,8 +112,17 @@ def in_conflict(params) -> bool:
 
 
 def centering_selected(params) -> bool:
-  """controlsd, each time it refreshes its settings: lane centering is the one the settings select."""
+  """Lane centering is the one the settings select."""
   return selection(params) == CENTERING
+
+
+def centering_choice(params) -> tuple[bool, bool]:
+  """controlsd, each time it refreshes its settings: whether they select lane centering, and, when they do not,
+  whether that is plainly the driver's choice of no correction at all: both read, and both off. Only then may
+  what lane centering was adding be eased out. Both on, Blendful on, or a setting that cannot be read is no such
+  choice: nothing of lane centering's may stay in the command while it is not known that nothing else goes in."""
+  blendful, centering = stored(params)
+  return selected(blendful, centering) == CENTERING, blendful is False and centering is False
 
 
 def blendful_selected(params, brand: str) -> bool:
@@ -218,10 +240,14 @@ class CommandProofs:
     self._newest = 0  # log time of the newest command asked about
 
   def add(self, event) -> None:
-    """A modelDataV2SP event as received, envelope and all. The same one read again changes nothing. Two that
-    name the same message and differ in anything leave it unknown. One that does not hold up as a statement is
+    """A modelDataV2SP event as received, envelope and all. One that names a message changes nothing when it is
+    read again. Two that name the same message and differ in anything leave it unknown. One that does not hold up as a statement is
     kept as saying unknown: an event not marked valid, one with no log time of its own, one that names no
-    message, or one logged after the message it names. The model process logs each before its command."""
+    message, or one logged after the message it names. The model process logs each before its command.
+    One that names no message takes a place of its own every time one is received, as one about another message
+    would: there is no message it could share with another. So what is kept about an earlier command is never
+    kept longer because later statements lost their names, as they do in a replay that could not carry them over
+    (process_replay.StepTimes)."""
     try:
       command = event.modelDataV2SP.command
       named = int(command.logMonoTime)
@@ -232,7 +258,7 @@ class CommandProofs:
     if not sound:
       proof = (*proof[:4], int(LaneCorrection.unknown))
     for i, kept in enumerate(self._proofs):
-      if kept[0] == proof[0]:
+      if named > 0 and kept[0] == proof[0]:
         if kept != proof:
           self._proofs[i] = (*kept[:4], int(LaneCorrection.unknown))
         return

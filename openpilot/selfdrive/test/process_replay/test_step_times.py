@@ -271,6 +271,26 @@ class TestStepTimes(unittest.TestCase):
       step_times.retime(step, 200 + i)
     assert step_times.retime([statement(a, log_time=101)], 300)[0].modelDataV2SP.command.logMonoTime == 0
 
+  def test_statements_that_come_to_name_nothing_still_push_out_older_ones(self):
+    # controlsd keeps the last two statements it read. As published, the statement about A and then two about
+    # commands it never reads leave nothing kept about A, and A, still the command it holds, is corrected no more.
+    # After the harness the two name nothing. They take a place each all the same: what was kept about A is not
+    # kept longer in a replay than it was on the road
+    assert lane_correction.PROOFS_KEPT == 2
+    a = command(100)
+    for same_contents in (False, True):
+      with self.subTest(same_contents=same_contents):
+        b, c = command(160, frame=8), command(220, frame=8 if same_contents else 9)
+        steps = ([statement(a), a], [statement(b)], [statement(c)], [])
+        assert accepted(*steps) == [False, True, True, False, False]
+        assert accepted_retimed(*steps) == [False, True, True, False, False]
+        out = StepTimes()
+        out.retime(steps[0], 5_000_000_000)
+        assert [m.modelDataV2SP.command.logMonoTime for step in steps[1:3] for m in out.retime(step, 5_050_000_000)] == [0, 0]
+    # one such statement leaves the one about A kept, in a replay as on the road
+    steps = ([statement(a), a], [statement(command(160, frame=8))], [])
+    assert accepted(*steps) == [False, True, True, True] == accepted_retimed(*steps)
+
   def test_a_step_with_no_command_names_nothing(self):
     c = command(100)
     out = StepTimes().retime([statement(c)], 200)
@@ -303,12 +323,13 @@ class TestStepTimes(unittest.TestCase):
     # Anything a model process could send, and worse: late, early, doubled, disagreeing and misnamed statements,
     # commands that repeat contents or log times, zero log times, several commands in a step, steps given the same
     # log time, statements controlsd never reads, either reading order. Ask for ask, controlsd may only accept
-    # after the harness what the statements it had read by then said of that command as published. That side is
-    # one that forgets no statement: keeping only the last few can lose a good one, which proves nothing here.
+    # after the harness what it accepted on the messages as published, keeping the last two statements on both
+    # sides as controlsd does. And what it accepted must also be what the statements read so far said of that
+    # command as published, with none forgotten: a replay gains nothing from what the two-statement memory drops.
     asks = accepted_after = accepted_before = stopped = 0
     for seed in range(600):
       rng = random.Random(seed)
-      original, controls, step_times = Controls(forgets_nothing=True), Controls(), StepTimes()
+      original, everything, controls, step_times = Controls(), Controls(forgets_nothing=True), Controls(), StepTimes()
       clock, given, late = 1_000, 5_000_000_000, []
       history = []  # commands so far
       for _ in range(40):
@@ -343,10 +364,12 @@ class TestStepTimes(unittest.TestCase):
           break
         before, after = len(original.answers), len(controls.answers)
         original.step(step, commands_first, lost)
+        everything.step(step, commands_first, lost)
         controls.step(retimed, commands_first, lost)
-        assert before == after and len(original.answers) == len(controls.answers)
-        for was, now in zip(original.answers[before:], controls.answers[after:], strict=True):
-          assert was or not now, f"seed {seed}: accepted after the harness what was rejected as published"
+        assert before == after and len(original.answers) == len(controls.answers) == len(everything.answers)
+        for was, said, now in zip(original.answers[before:], everything.answers[before:], controls.answers[after:], strict=True):
+          assert was or not now, f"seed {seed}: accepted after the harness what controlsd rejected as published"
+          assert said or not now, f"seed {seed}: accepted after the harness what the statements as published did not say"
         assert all(m.logMonoTime == given for m in retimed)
       asks += len(controls.answers)
       accepted_after += sum(controls.answers)

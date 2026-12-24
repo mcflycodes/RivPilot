@@ -1518,3 +1518,128 @@ class TestLaneCentering(unittest.TestCase):
 
     extra = (shift(fade[:100]) - shift([0.0] * 100)) * -_away(side)
     assert 0.0 <= extra < 0.05
+
+  # --- review follow-ups: a controlsd that has just started, settings that select neither correction plainly, and
+  # --- a car lane centering is not offered on
+
+  def test_a_controller_told_it_has_just_started_waits_out_the_whole_hold_off(self):
+    # controlsd can be replaced in the middle of a drive, a moment after the driver let go of the wheel. The new one
+    # cannot know that, so it starts as if the driver had only just let go: the whole wait, in released frames
+    controller = LaneCenteringController(FakeParams(), hold_at_start=True)
+    controller.get_params()
+    assert controller.steer_hold_frames == HOLD == 100
+    for _ in range(HOLD):
+      assert _update(controller, _model(**OFF_CENTER)) == 0.0
+      assert not controller.active and controller.correction == 0.0
+    assert _update(controller, _model(**OFF_CENTER)) != 0.0 and controller.active
+    # a press inside that wait starts it again, and frames with steering off count like any other released frame
+    controller = LaneCenteringController(FakeParams(), hold_at_start=True)
+    controller.get_params()
+    for _ in range(40):
+      _update(controller, _model(**OFF_CENTER))
+    _update(controller, _model(**OFF_CENTER), steering=True)
+    assert controller.steer_hold_frames == HOLD
+    for _ in range(60):
+      assert _update(controller, _model(**OFF_CENTER), active=False) == 0.0
+    for _ in range(40):
+      assert _update(controller, _model(**OFF_CENTER)) == 0.0 and not controller.active
+    _update(controller, _model(**OFF_CENTER))
+    assert controller.active
+    # one that is not told so acts from its first frame, as these cases have always run it
+    assert LaneCenteringController(FakeParams()).steer_hold_frames == 0
+
+  def test_settings_that_select_neither_plainly_take_the_correction_away_at_once(self):
+    # 30 m/s and 0.30 m off the middle: an established correction of about a third of a m/s^2. When the settings
+    # are then read as both on, as Blendful on, or cannot be read, none of it is left on the next frame. Fading it,
+    # as for a reason to stand aside, would still be adding most of it a tenth of a second later
+    speed = 30.0
+    model = _model(model_y=-0.3, path_std=0.9)
+
+    class Unreadable(FakeParams):
+      broken: tuple = ()
+
+      def get(self, key, return_default=False):
+        if key in self.broken:
+          raise OSError("unreadable")
+        return super().get(key, return_default)
+
+    def established():
+      controller = LaneCenteringController(Unreadable())
+      controller.get_params()
+      for _ in range(SETTLED):
+        correction = _update(controller, model, speed=speed)
+      assert correction * speed ** 2 > 0.3 and controller.active
+      return controller, correction
+
+    cases = {
+      "both on": {"Blendful": True},
+      "Blendful on, lane centering off": {"Blendful": True, "LaneCenteringEnabled": False},
+      "Blendful not a bool": {"Blendful": None},
+      "lane centering not a bool": {"LaneCenteringEnabled": 1},
+      "Blendful not a bool, lane centering off": {"Blendful": "0", "LaneCenteringEnabled": False},
+      "Blendful unreadable": ("Blendful",),
+      "lane centering unreadable": ("LaneCenteringEnabled",),
+      "neither readable": ("Blendful", "LaneCenteringEnabled"),
+    }
+    for name, change in cases.items():
+      with self.subTest(name):
+        controller, _ = established()
+        if isinstance(change, dict):
+          controller.params.values.update(change)
+        else:
+          controller.params.broken = change
+        controller.get_params()
+        assert not controller.enabled
+        for frame in range(HOLD):
+          assert _update(controller, model, speed=speed) == 0.0, frame
+          assert controller.correction == 0.0 and not controller.active
+        # the wait after the driver steers is still armed and counted on such frames
+        _update(controller, model, speed=speed, steering=True)
+        assert controller.steer_hold_frames == HOLD
+        _update(controller, model, speed=speed)
+        assert controller.steer_hold_frames == HOLD - 1
+        # and when the settings select lane centering again, it waits that out and builds up from nothing
+        controller.params.values.update({"Blendful": False, "LaneCenteringEnabled": True})
+        controller.params.broken = ()
+        controller.get_params()
+        assert controller.enabled
+        for _ in range(HOLD - 1):
+          assert _update(controller, model, speed=speed) == 0.0 and not controller.active
+        first = _update(controller, model, speed=speed)
+        assert controller.active and 0.0 < first * speed ** 2 < 0.02
+
+    # Lane centering turned off with Blendful off is the driver's plain choice, and is still eased out
+    controller, settled = established()
+    controller.params.values["LaneCenteringEnabled"] = False
+    controller.get_params()
+    fade = [_update(controller, model, speed=speed) for _ in range(300)]
+    decay = math.exp(-DT_CTRL / RELEASE_TAU)
+    assert fade[0] == approx(settled * decay, rel=1e-9) and fade[0] * speed ** 2 > 0.3
+    assert all(after == approx(before * decay, rel=1e-9, abs=1e-18) for before, after in itertools.pairwise(fade))
+    assert abs(fade[-1]) < 1e-6 * settled
+
+  def test_a_car_it_is_not_offered_on_reads_no_settings(self):
+    # On any other car nothing here is ever used, so the refresh that controlsd runs every few seconds reads nothing
+    class Counting(FakeParams):
+      def __init__(self):
+        super().__init__()
+        self.reads = []
+
+      def get(self, key, return_default=False):
+        self.reads.append(key)
+        return super().get(key, return_default)
+
+      def get_bool(self, key):
+        self.reads.append(key)
+        return super().get_bool(key)
+
+    params = Counting()
+    controller = LaneCenteringController(params, available=False, hold_at_start=True)
+    for _ in range(3):
+      controller.get_params()
+    assert params.reads == [] and not controller.enabled
+    assert _update(controller, _model(**OFF_CENTER)) == 0.0 and controller.correction == 0.0
+    # where it is offered, a refresh reads each of its settings, and Blendful to tell which correction is selected
+    params = Counting()
+    LaneCenteringController(params).get_params()
+    assert set(params.reads) == set(PARAM_KEYS) | {"Blendful"}
