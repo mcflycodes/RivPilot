@@ -56,6 +56,6 @@ jobs:
           "$RUNNER_TEMP/actionlint" -config-file .github/actionlint.yaml -shellcheck= -pyflakes= .github/workflows/*.yaml .github/workflows/*.yml
       - name: Codespell on maintained documentation, workflows and tools
         run: |
-          uv run --no-project --with codespell==2.4.3 codespell --builtin clear,rare,informal,code,names \
+          uv run --no-project --with codespell==2.4.3 codespell --check-hidden --builtin clear,rare,informal,code,names \
             --ignore-words=.codespellignore --ignore-words-list=assertin \
             README.md ATTRIBUTION.md SECURITY.md CHANGELOG.md docs/RIV*.md .github tools/rivpilot
