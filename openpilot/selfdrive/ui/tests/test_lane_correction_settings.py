@@ -508,8 +508,14 @@ class TestLaneCorrectionSettings(Screens):
 
   def rivian_for_sunnylink(self):
     from opendbc.car.structs import car
+    from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
     self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
     self.params.put_bool("IsOffroad", True, block=True)
+    # These are expected successful remote writes while parked: Sunnylink has fresh, valid started=False evidence.
+    for name, value in (("device_state", lambda: (False, 0.0)), ("device_started", lambda: False)):
+      patcher = patch.object(sunnylinkd, name, value)
+      patcher.start()
+      self.addCleanup(patcher.stop)
 
   def test_a_remote_switch_to_the_other_one_right_after_the_press_was_handled(self):
     # The driver turns one on. The press is handled and stored. Before the widget is done with the touch, Sunnylink

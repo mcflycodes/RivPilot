@@ -484,12 +484,49 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
           self._store(False, True)
           self.params.put_bool("IsOffroad", not onroad, block=True)
           self.device[0] = (onroad, 0.0)  # truthful fresh device state, started exactly while onroad
-          self._save(Blendful=True)
-          assert self._stored() == (True, True)
-          self._save(Blendful=False)
-          assert self._stored() == (False, True)
+          with mock.patch.object(sunnylinkd, "device_started", lambda onroad=onroad: onroad):
+            self._save(Blendful=True)
+            assert self._stored() == (True, True)
+            self._save(Blendful=False)
+            assert self._stored() == (False, True)
       self.params.put_bool("IsOffroad", True, block=True)
       self.device[0] = (False, 0.0)
+
+  def test_retained_identity_at_drive_start_is_not_an_onroad_exemption(self):
+    for brand in ("toyota", "honda"):
+      for value in (True, False):
+        with self.subTest(brand=brand, value=value):
+          self._car(brand, this_drive=True)
+          self._store(not value, False)
+          self.params.remove("LongitudinalPersonality")
+          self.params.put_bool("IsOffroad", True, block=True)  # manager has not finished the rising-edge transition
+          self.device[0] = (True, 0.0)
+          with mock.patch.object(sunnylinkd, "device_started", lambda: True), \
+               self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful can only change while parked"):
+            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1" if value else "0")})
+          assert self.params.get("LongitudinalPersonality") is None and self._stored() == (not value, False)
+
+  def test_drive_start_after_admission_invalidates_retained_identity_exemption(self):
+    self._car("toyota", this_drive=True)
+    self._store(False, False)
+    self.params.remove("IsMetric")
+    self.params.put_bool("IsOffroad", True, block=True)
+    started = [False]
+    self.device[0] = (False, 0.0)
+    real_put = Params.put
+
+    def put_then_start(params, key, value, block=False):
+      real_put(params, key, value, block)
+      if key == "LongitudinalPersonality":
+        # manager's rising-edge order: clear CarParams, then flip IsOffroad; neither has happened yet
+        started[0] = True
+        self.device[0] = (True, 0.0)
+
+    with mock.patch.object(sunnylinkd, "device_started", lambda: started[0]), mock.patch.object(Params, "put", put_then_start), \
+         self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
+      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")})
+    assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("IsMetric") is None
+    assert self._stored() == (False, False)
 
   def test_a_previous_drives_non_rivian_identity_does_not_exempt_blendful(self):
     self._car("toyota")  # previous drive only: no current-drive CarParams
@@ -504,14 +541,14 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     self._car("toyota", this_drive=True)
     self._store(False, False)
     self.device[0] = None
-    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: LaneCenteringGain"):
+    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful, LaneCenteringGain"):
       sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "LaneCenteringGain": _b64("0.2")})
     assert self.params.get("LongitudinalPersonality") is None and self.params.get("LaneCenteringGain") is None
     assert self._stored() == (False, False)
 
   def test_blendful_exemption_is_rechecked_when_current_identity_changes(self):
     real_put = Params.put
-    for identity, onroad in (("rivian", True), ("missing", True), ("missing", False)):
+    for identity, onroad in (("rivian", True), ("missing", True)):
       with self.subTest(identity=identity, onroad=onroad):
         self.params.remove("CarParams")
         self._car("toyota", this_drive=True)

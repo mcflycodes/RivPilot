@@ -300,15 +300,20 @@ def _device_parked(device: Callable[[], tuple[bool, float] | None] | None) -> bo
     return False
 
 
-def _needs_parked_evidence(key: str, params, rules: ParkedRules | None, settings_write: bool) -> bool:
+def _needs_parked_evidence(key: str, params, rules: ParkedRules | None, settings_write: bool,
+                           device: Callable[[], tuple[bool, float] | None] | None) -> bool:
   """Whether this write needs fresh parked evidence, by the setting's existing onroad applicability. A restore always
-  does. A remote settings write keeps Blendful's explicit exemption on a recognized current-drive non-Rivian. New
-  inputs on every call keep a missing, stale or changed current-car identity fail-closed."""
+  does. A remote write keeps Blendful's exemption only in an established current drive: fresh valid started=True,
+  an explicit IsOffroad=False, and a recognized current-drive non-Rivian. Before the manager finishes the rising-edge
+  transition, retained CarParams can still name the previous drive's car, so every other state needs the evidence."""
   if key not in PARKED_EVIDENCE_KEYS:
     return False
   if not settings_write or rules is None or key not in rules:
     return True
   try:
+    state = device() if device is not None else None
+    if state is None or not state[0] or not 0.0 <= state[1] <= PARKED_FRESH or params.get("IsOffroad") is not False:
+      return True
     return not writable_onroad(rules[key], DeviceRuleInputs(params))
   except Exception:
     return True
@@ -387,13 +392,13 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   neither saved nor not saved, as above.
   They need the parked evidence a settings screen needs wherever their existing rules do not explicitly allow an
   onroad remote write: `device`, the writer's own device state, valid, no older than PARKED_FRESH and saying no
-  drive has started (lane_correction.parked_by_device). Every restore of one needs it; a remote Blendful write on
-  a recognized current-drive non-Rivian keeps its onroad exemption. The stored parked record still reads parked at
+  drive has started (lane_correction.parked_by_device). Every restore of one needs it; a remote Blendful write keeps
+  its onroad exemption only in an established current drive on a recognized non-Rivian. The stored parked record still reads parked at
   the start of a drive, and `started` says nothing of how old or how valid what it goes by is. Applicability is
   evaluated at admission and again last of all before every write, with fresh current-car identity each time.
   Without required evidence the request is refused whole, or stopped before that write."""
   check_remote_write(items, params, rules, source, started)
-  protected = [key for key in items if _needs_parked_evidence(key, params, rules, one_lane_correction)]
+  protected = [key for key in items if _needs_parked_evidence(key, params, rules, one_lane_correction, device)]
   if protected and not _device_parked(device):
     cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(protected)}")
     raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(protected)} can only change while parked, and no device state " +
@@ -412,7 +417,7 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
     def parked(key=key) -> bool:
       # the stored record and what the writer was told first, the writer's own device state last
       return not _refused_now([key], params, rules, started) and \
-             (not _needs_parked_evidence(key, params, rules, one_lane_correction) or _device_parked(device))
+             (not _needs_parked_evidence(key, params, rules, one_lane_correction, device) or _device_parked(device))
 
     if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
