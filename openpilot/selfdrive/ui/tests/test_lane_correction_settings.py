@@ -131,27 +131,30 @@ class Stores:
     return [write for store in self.stores.values() for write in store.writes]
 
 
-def press_on_a_screen(key, barrier, results):
+def press_on_a_screen(key, contending, barrier, results):
   """A process of its own, as the device's screens are: a press that turns `key` on. Its write is held, after all it
   read, until the other process is at its own write too, or for as long as the barrier allows."""
   from openpilot.selfdrive.ui.ui_state import ui_state
-  with held_before_writing(barrier) as together:
+  with reaching_turn_on(lane_correction, contending) as contended, held_before_writing(barrier) as together:
     lane_correction.press(key, True)
     landed()
     shown = lane_correction.stored_on(key)
-  results.put(("screen", shown, ui_state.params.get(key), list(together)))
+  results.put(("screen", shown, ui_state.params.get(key), list(together), list(contended)))
 
 
-def remote_write(key, barrier, results):
+def remote_write(key, contending, barrier, results):
   """A process of its own, as the remote settings service is: a save that turns `key` on, held the same way."""
+  from openpilot.sunnypilot.sunnylink import parked_only
   from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
-  with held_before_writing(barrier) as together:
+  with patch.object(sunnylinkd, "device_state", lambda: (False, 0.0)), \
+       patch.object(sunnylinkd, "device_started", lambda: False), \
+       reaching_turn_on(parked_only, contending) as contended, held_before_writing(barrier) as together:
     try:
       sunnylinkd.saveParams({key: base64.b64encode(b"1").decode()})
       saved = True
     except RemoteWriteRefused:
       saved = False
-  results.put(("remote", saved, Params().get(key), list(together)))
+  results.put(("remote", saved, Params().get(key), list(together), list(contended)))
 
 
 class held_before_writing:
@@ -170,6 +173,30 @@ class held_before_writing:
     self.patcher = patch.object(Params, "put_bool", put_bool)
     self.patcher.start()
     return self.together
+
+  def __exit__(self, *exc):
+    self.patcher.stop()
+
+
+class reaching_turn_on:
+  """Proves a worker reached its real turn_on, before the selection lock can make it lose without a store write."""
+  def __init__(self, module, barrier):
+    self.module, self.barrier, self.reached = module, barrier, []
+
+  def __enter__(self):
+    real = self.module.turn_on
+
+    def turn_on(*args, **kwargs):
+      try:
+        self.barrier.wait()
+        self.reached.append(True)
+      except threading.BrokenBarrierError:
+        self.reached.append(False)
+      return real(*args, **kwargs)
+
+    self.patcher = patch.object(self.module, "turn_on", turn_on)
+    self.patcher.start()
+    return self.reached
 
   def __exit__(self, *exc):
     self.patcher.stop()
@@ -461,14 +488,17 @@ class TestLaneCorrectionSettings(Screens):
     ctx = multiprocessing.get_context("fork")
     for on_screen, remote in ((CENTERING, BLENDFUL), (BLENDFUL, CENTERING)) * 2:
       self.store(False, False)
-      barrier, results = ctx.Barrier(2, timeout=0.3), ctx.Queue()
-      processes = [ctx.Process(target=press_on_a_screen, args=(on_screen, barrier, results)),
-                   ctx.Process(target=remote_write, args=(remote, barrier, results))]
+      contending, barrier, results = ctx.Barrier(2, timeout=30), ctx.Barrier(2, timeout=0.3), ctx.Queue()
+      processes = [ctx.Process(target=press_on_a_screen, args=(on_screen, contending, barrier, results)),
+                   ctx.Process(target=remote_write, args=(remote, contending, barrier, results))]
       for process in processes:
         process.start()
-      got = {who: (accepted, stored, together) for who, accepted, stored, together in (results.get(timeout=30) for _ in processes)}
+      got = {who: (accepted, stored, together, contended) for who, accepted, stored, together, contended in
+             (results.get(timeout=30) for _ in processes)}
       for process in processes:
         process.join(10)
+      assert all(process.exitcode == 0 for process in processes), [(process.pid, process.exitcode) for process in processes]
+      assert got["screen"][3] == [True] and got["remote"][3] == [True], ("both reached turn_on", got)
       assert sorted((got["screen"][0], got["remote"][0])) == [False, True], got
       assert self.params.get(on_screen) is got["screen"][0] and self.params.get(remote) is got["remote"][0]
       assert not (self.params.get(BLENDFUL) and self.params.get(CENTERING))

@@ -291,11 +291,13 @@ class DeviceStateSeen:
       self.sm.update(100)
 
 
-def _device_parked(device: Callable[[], tuple[bool, float] | None] | None) -> bool:
+def _device_parked(device: Callable[[], tuple[bool, float] | None] | None,
+                   started: Callable[[], bool | None] = _no_started) -> bool:
   """For PARKED_EVIDENCE_KEYS: the writer's own device state is valid, no older than PARKED_FRESH and says no drive
-  has started. A writer with none to show, or whose look at it fails, has no such evidence."""
+  has started. Sunnylink publishes raw started separately from its last valid sample, so a newer raw started=True
+  vetoes an older fresh parked sample rather than letting that sample authorize a write during the transition."""
   try:
-    return device is not None and parked_by_device(device())
+    return started() is not True and device is not None and parked_by_device(device())
   except Exception:
     return False
 
@@ -399,7 +401,7 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   Without required evidence the request is refused whole, or stopped before that write."""
   check_remote_write(items, params, rules, source, started)
   protected = [key for key in items if _needs_parked_evidence(key, params, rules, one_lane_correction, device)]
-  if protected and not _device_parked(device):
+  if protected and not _device_parked(device, started):
     cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(protected)}")
     raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(protected)} can only change while parked, and no device state " +
                              f"from the last {PARKED_FRESH:g} seconds says the car is parked")
@@ -417,7 +419,7 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
     def parked(key=key) -> bool:
       # the stored record and what the writer was told first, the writer's own device state last
       return not _refused_now([key], params, rules, started) and \
-             (not _needs_parked_evidence(key, params, rules, one_lane_correction, device) or _device_parked(device))
+             (not _needs_parked_evidence(key, params, rules, one_lane_correction, device) or _device_parked(device, started))
 
     if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")

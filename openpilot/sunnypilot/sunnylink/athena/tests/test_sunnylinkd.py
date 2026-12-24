@@ -495,38 +495,43 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
   def test_retained_identity_at_drive_start_is_not_an_onroad_exemption(self):
     for brand in ("toyota", "honda"):
       for value in (True, False):
-        with self.subTest(brand=brand, value=value):
-          self._car(brand, this_drive=True)
-          self._store(not value, False)
-          self.params.remove("LongitudinalPersonality")
-          self.params.put_bool("IsOffroad", True, block=True)  # manager has not finished the rising-edge transition
-          self.device[0] = (True, 0.0)
-          with mock.patch.object(sunnylinkd, "device_started", lambda: True), \
-               self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful can only change while parked"):
-            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1" if value else "0")})
-          assert self.params.get("LongitudinalPersonality") is None and self._stored() == (not value, False)
+        for sample_started in (True, False):
+          with self.subTest(brand=brand, value=value, valid_sample_started=sample_started):
+            self._car(brand, this_drive=True)
+            self._store(not value, False)
+            self.params.remove("LongitudinalPersonality")
+            self.params.put_bool("IsOffroad", True, block=True)  # manager has not finished the rising-edge transition
+            # Raw started is newer. The valid sample can also be the previous parked one: that contradiction fails closed.
+            self.device[0] = (sample_started, 0.0)
+            with mock.patch.object(sunnylinkd, "device_started", lambda: True), \
+                 self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful can only change while parked"):
+              sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1" if value else "0")})
+            assert self.params.get("LongitudinalPersonality") is None and self._stored() == (not value, False)
 
   def test_drive_start_after_admission_invalidates_retained_identity_exemption(self):
-    self._car("toyota", this_drive=True)
-    self._store(False, False)
-    self.params.remove("IsMetric")
-    self.params.put_bool("IsOffroad", True, block=True)
-    started = [False]
-    self.device[0] = (False, 0.0)
     real_put = Params.put
+    for sample_started in (True, False):
+      with self.subTest(valid_sample_started=sample_started):
+        self._car("toyota", this_drive=True)
+        self._store(False, False)
+        self.params.remove("LongitudinalPersonality")
+        self.params.remove("IsMetric")
+        self.params.put_bool("IsOffroad", True, block=True)
+        started = [False]
+        self.device[0] = (False, 0.0)
 
-    def put_then_start(params, key, value, block=False):
-      real_put(params, key, value, block)
-      if key == "LongitudinalPersonality":
-        # manager's rising-edge order: clear CarParams, then flip IsOffroad; neither has happened yet
-        started[0] = True
-        self.device[0] = (True, 0.0)
+        def put_then_start(params, key, value, block=False, valid_sample_started=sample_started, state=started):
+          real_put(params, key, value, block)
+          if key == "LongitudinalPersonality":
+            # Manager has not cleared CarParams or flipped IsOffroad. Raw started can be newer than the valid sample.
+            state[0] = True
+            self.device[0] = (valid_sample_started, 0.0)
 
-    with mock.patch.object(sunnylinkd, "device_started", lambda: started[0]), mock.patch.object(Params, "put", put_then_start), \
-         self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
-      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")})
-    assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("IsMetric") is None
-    assert self._stored() == (False, False)
+        with mock.patch.object(sunnylinkd, "device_started", lambda state=started: state[0]), mock.patch.object(Params, "put", put_then_start), \
+             self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
+          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")})
+        assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("IsMetric") is None
+        assert self._stored() == (False, False)
 
   def test_a_previous_drives_non_rivian_identity_does_not_exempt_blendful(self):
     self._car("toyota")  # previous drive only: no current-drive CarParams
@@ -548,7 +553,7 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
 
   def test_blendful_exemption_is_rechecked_when_current_identity_changes(self):
     real_put = Params.put
-    for identity, onroad in (("rivian", True), ("missing", True)):
+    for identity, onroad in (("rivian", True), ("missing", True), ("missing", False)):
       with self.subTest(identity=identity, onroad=onroad):
         self.params.remove("CarParams")
         self._car("toyota", this_drive=True)
@@ -556,15 +561,18 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
         self.params.remove("LongitudinalPersonality")
         self.params.remove("IsMetric")
         self.params.put_bool("IsOffroad", not onroad, block=True)
-        self.device[0] = (True, 0.0) if onroad else None
+        # Offroad admission requires fresh parked evidence; losing it with current identity must still stop the write.
+        self.device[0] = (True, 0.0) if onroad else (False, 0.0)
 
-        def put_then_change_identity(params, key, value, block=False, new_identity=identity):
+        def put_then_change_identity(params, key, value, block=False, new_identity=identity, onroad=onroad):
           real_put(params, key, value, block)
           if key == "LongitudinalPersonality":
             if new_identity == "rivian":
               real_put(params, "CarParams", car.CarParams.new_message(brand="rivian").to_bytes(), True)
             else:
               params.remove("CarParams")
+              if not onroad:
+                self.device[0] = None
 
         with mock.patch.object(Params, "put", put_then_change_identity), \
              self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
