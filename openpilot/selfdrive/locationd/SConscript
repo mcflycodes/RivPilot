@@ -1,18 +1,31 @@
 Import('env', 'rednose')
 
-# build ekf models
+# SymPy hashes expressions to name out_* parameters. Rednose uses the same
+# environment for generation, compilation and linking, so seed only the scripts.
+hash_seed = "42"
+
+def generator_env(env, target, source, shell_env):
+  if source[0].name in ("car_kf.py", "pose_kf.py"):
+    return {**shell_env, "PYTHONHASHSEED": hash_seed}
+  return shell_env
+
+filter_env = env.Clone()
+filter_env.Append(SHELL_ENV_GENERATORS=[generator_env])
+
 rednose_gen_dir = 'models/generated'
 rednose_gen_deps = [
   "models/constants.py",
+  # Shell environment changes alone do not invalidate SCons' cached .cpp and .h files.
+  Value(f"locationd-codegen-v1:PYTHONHASHSEED={hash_seed}"),
 ]
-pose_ekf = env.RednoseCompileFilter(
+pose_ekf = filter_env.RednoseCompileFilter(
   target='pose',
   filter_gen_script='models/pose_kf.py',
   output_dir=rednose_gen_dir,
   extra_gen_artifacts=[],
   gen_script_deps=rednose_gen_deps,
 )
-car_ekf = env.RednoseCompileFilter(
+car_ekf = filter_env.RednoseCompileFilter(
   target='car',
   filter_gen_script='models/car_kf.py',
   output_dir=rednose_gen_dir,
