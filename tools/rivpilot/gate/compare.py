@@ -569,15 +569,15 @@ OTHER_END = {STANDING: TO_REST, TO_REST: STANDING}
 CONTACT = "lead_contact"
 
 
-def asked_at(reading: str, check: Mapping) -> bool:
-  """Whether a limit is one that a reading at one end of what the car's samples leave open is asked by: the end
-  the candidate has the least room at for a limit from below and for whether it is at the vehicle, the end it
-  has the most room at for a limit from above. A limit from both sides is asked at both."""
-  if reading not in OTHER_END:
-    return True
-  if check["metric"] == CONTACT:
-    return reading == STANDING
-  return ("min" if reading == STANDING else "max") in check["limit"]
+def outside_at_least(one: float, other: float, limit: Mapping) -> float:
+  """How far outside a limit a figure is at the least that lies somewhere from `one` to `other`: nothing where
+  that stretch reaches into what the limit allows, at an end of it or between the two."""
+  low, high = min(one, other), max(one, other)
+  if "max" in limit and low > limit["max"]:
+    return low - limit["max"]
+  if "min" in limit and high < limit["min"]:
+    return limit["min"] - high
+  return 0.0
 
 
 def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, scenario: Mapping, settings: Mapping, tolerances: Mapping,
@@ -604,15 +604,22 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
   When the truck came to rest is open from the car's last sample before its rest to the rest, and what a build
   has from then on, through the hold, depends on it (metrics.stop_metrics). The two builds are not asked at one
   time of rest each: a candidate can be further in than the baseline by more than the tolerance for a time
-  between the two ends and for neither end. They are asked across the stretch. For a limit from below, and for
-  whether the build is at the vehicle, the candidate is taken where it has the least room (standing from that
-  last sample on) and the baseline where it has the most (under way until the rest): the difference between
-  them at any one time of rest is no more than that. For a limit from above it is the other way round, and a
-  limit from both sides is asked both ways. One thing is left out of that, and only that: where the two builds
-  are followed from the very same things through the stop (metrics.projected_alike), one has at every moment
-  what the other has whenever the truck came to rest, and the baseline is read at the candidate's end. A miss
-  is then the baseline's as well, to the last digit, with any tolerance and with none. What is asked of the
-  candidate alone stays as it is at both ends: its own limits, and its gap with what was let go put back."""
+  between the two ends and for neither end. They are asked across the stretch. The candidate is asked at each
+  of its two ends, and a figure of its that misses a limit is held against the baseline wherever, from one of
+  the baseline's two ends to the other, the baseline is nearest to what the limit allows
+  (outside_at_least). Where the baseline's two ends reach into what the limit allows, at an end or anywhere
+  between them, the baseline may meet the limit for a time of rest at which the candidate does not, and the
+  miss is one the baseline does not have. Where they do not, the candidate is further out by what it is
+  outside less the least the baseline is. For a limit from below that is the candidate standing from the
+  last sample against the baseline under way until the rest, and for one from above the other way round. A
+  limit from both sides is not two limits asked one at a time: a baseline under it at one end and over it at
+  the other meets it in between, and misses at both its ends are no miss the candidate's can be passed by.
+
+  One thing is left out of that, and only that: where the two builds are followed from the very same things
+  through the stop (metrics.projected_alike), one has at every moment what the other has whenever the truck
+  came to rest, and the baseline is read at the candidate's end. A miss is then the baseline's as well, to
+  the last digit, with any tolerance and with none. What is asked of the candidate alone stays as it is at
+  both ends: its own limits, and its gap with what was let go put back."""
   # (what a gap decides: the gap, the clearance it leaves, and whether the build is at the vehicle)
   held_to = [check for check in checks if check["on"] == "replay" and check["metric"] in (CLEARANCE, GAP, CONTACT) and check["status"] in ("pass", "fail")]
   if not held_to:
@@ -621,36 +628,56 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
   measured = theirs["candidate"].get("as measured", {})
   alike: bool | None = None
   out = []
+  # (a build that an end is no other reading for has the stop at its moments there)
+  at_moments = {role: of.get("at the moments", of.get("as measured", {})) for role, of in theirs.items()}
+  ends = {role: {end: of.get(end, at_moments[role]) for end in OTHER_END} for role, of in theirs.items()}
   for reading, how in READ_BY.items():
+    across = False  # (whether the baseline is taken from one of its two ends to the other)
     if reading in OTHER_END:
       if not any(end in of for of in theirs.values() for end in OTHER_END):
         continue
       if alike is None:
         alike = metrics.projected_alike(base, cand, scenario)
-      # (a build that an end is no other reading for has the stop at its moments there)
-      at_moments = {role: of.get("at the moments", of.get("as measured", {})) for role, of in theirs.items()}
-      read = {"candidate": theirs["candidate"].get(reading, at_moments["candidate"]),
-              "baseline": theirs["baseline"].get(reading if alike else OTHER_END[reading], at_moments["baseline"])}
+      across = not alike
+      read = {"candidate": ends["candidate"][reading], "baseline": ends["baseline"][reading if alike else OTHER_END[reading]]}
     elif not any(reading in of for of in theirs.values()):
       continue
     else:
       # (a build the reading is no other one for has what was measured)
       read = {role: of.get(reading, of.get("as measured", {})) for role, of in theirs.items()}
     again, why = [], []
+    at_the_other_end = True  # (whether the baseline is nearest what each limit allows at its other end, for what is said here)
     for check in held_to:
       name = check["metric"]
       b, c = read["baseline"].get(name, math.nan), read["candidate"].get(name, math.nan)
       limit = {k: v for k, v in check["limit"].items() if k != "optional"}
       missed, missed_before = check_bound(c, limit), check_bound(b, limit)
       worsened = missed == "fail" and missed_before == "fail" and beyond(c, limit) - beyond(b, limit) > tolerances.get(name, 0.0)
+      meets_between = False
+      if across:
+        here, there = (ends["baseline"][end].get(name, math.nan) for end in (reading, OTHER_END[reading]))
+        if finite(here) and finite(there) and missed_before in ("pass", "fail"):
+          least = outside_at_least(here, there, limit)
+          meets_between = least == 0.0 and missed_before == "fail"
+          missed_before = "fail" if least > 0.0 else "pass"
+          worsened = missed == "fail" and least > 0.0 and beyond(c, limit) - least > tolerances.get(name, 0.0)
+          nearest_there = least == beyond(b, limit)
+        else:
+          missed_before, nearest_there = "not judged", True
       again.append({**check, "baseline": b, "candidate": c, "baseline_status": missed_before, "status": missed, "worsened": worsened})
       known = missed == "fail" and missed_before == "fail" and not worsened
-      if not asked_at(reading, check):
-        continue
       if "not judged" in (missed, missed_before):
         why.append(f"{name} cannot be worked out")
-      elif missed == "fail" and (strict or not known):
-        how_missed = "as the baseline does, which strict mode fails" if known else "further out than the baseline" if worsened else "and the baseline does not"
+        continue
+      if across and missed == "fail":
+        # (said once, at the end the candidate is further out at; at this one where it is as far out at both)
+        other = beyond(ends["candidate"][OTHER_END[reading]].get(name, math.nan), limit)
+        if other > beyond(c, limit) or (other == beyond(c, limit) and reading != STANDING):
+          continue
+      if missed == "fail" and (strict or not known):
+        how_missed = ("as the baseline does, which strict mode fails" if known else "further out than the baseline" if worsened
+                      else "and the baseline need not: between its two ends it meets the limit" if meets_between else "and the baseline does not")
+        at_the_other_end = at_the_other_end and (not across or nearest_there)
         if name == CONTACT:
           why.append(f"the build is at the vehicle or past it ({name}), {how_missed}")
         else:
@@ -659,7 +686,9 @@ def clearance_read_otherwise(checks: list[dict], base: Signals, cand: Signals, s
             for text in clearance_unsaid(again, read["candidate"], cand, scenario, settings, with_it=read["candidate"].get("with", {}))]
     if why:
       against = ""
-      if reading in OTHER_END and not alike:
+      if across and not at_the_other_end:
+        against = ", against the baseline wherever from that last sample to the rest it is nearest its limit,"
+      elif across:
         against = f", against the baseline {'under way until the rest' if reading == STANDING else 'standing from that last sample'},"
       out.append(f"the gap to the vehicle ahead is {metres(measured.get(GAP, math.nan))} m as this window measures it and is not refused by that. "
                  + f"The same stop read {how}{against} has {metres(read['candidate'].get(GAP, math.nan))} m, and there: {'; and '.join(why)}. "

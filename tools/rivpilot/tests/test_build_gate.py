@@ -19902,3 +19902,115 @@ class TestAStopIsReadAtBothEndsOfWhatTheCarsSamplesLeaveOpen(StopsTheCarsSamples
     for arrays in (base, cand):
       self.assertEqual(set(metrics.clearance_readings(Signals(arrays), sc, self.SETTINGS)), {"as measured"})
     self.assertFalse(metrics.projected_alike(Signals(base), Signals(base), sc))  # (no hold: nothing is said of it)
+
+  def test_a_limit_from_both_sides_that_the_baseline_meets_between_its_two_ends_is_no_miss_it_has(self):
+    """A limit on the gap from both sides, 0.02 mm wide, and a baseline whose two ends are 0.05 mm apart: under it
+    with the truck standing from the last sample, over it under way until the rest, and in it for a time of rest
+    between. A candidate 1 mm further in is under it whenever the truck came to rest. Held against the baseline
+    one end at a time, both of its misses are misses the baseline has, within the tolerance; for the time of rest
+    between, the baseline has none. The other way round as well: a candidate with 1 mm more room, over a limit
+    the baseline meets between its two ends."""
+    a_millimetre = (((9.30, 9.40, 0.2),), ((9.40, 9.50, -0.2),))  # (0.01 m/s faster at the most, over 0.2 s)
+    further = (*self.MINE, *a_millimetre)
+    # (3.100000 m standing from the last sample and 3.100050 m under way until the rest, by the first build)
+    how = {"gap": 2.744735, **self.ONE_STEP}
+    between = "and the baseline need not: between its two ends it meets the limit"
+    nearest = "wherever from that last sample to the rest it is nearest its limit"
+
+    def held(low, high, tolerance=0.01):
+      return {"bounds": {"lead_gap_min_m": {"min": low, "max": high}}, "tolerances": {"lead_gap_min_m": tolerance}}
+
+    ways = (("further in", self.MINE, further, 3.100010, 3.100030, "taken as standing from the car's last sample"),
+            ("more room", further, self.MINE, 3.099010, 3.099030, "taken as under way until its rest itself"))
+    for name, base_parts, cand_parts, low, high, end in ways:
+      for window, where in self.ONE_STEP_WINDOWS.items():
+        with self.subTest(candidate=name, window=window):
+          letters, release, (sc, recorded, _, _) = self.whole({**how, **where}, base_parts, cand_parts, omit=(), more=held(low, high))
+          self.assertEqual(letters, "PIFFPIFF")
+          self.assertEqual(len(release["inconclusive"]), 1)
+          for said in (between, nearest, end, "lead_gap_min_m"):
+            self.assertIn(said, release["inconclusive"][0])
+          # by the reference: the baseline misses at both ends and meets the limit between them, where the candidate does not
+          rest = how["rest"]
+          first = max(round(float(sent) * 1e9) for sent in recorded["log/carState/t"] if sent < rest - 1e-9)
+          swept = {role: [self.beside(sc, recorded, parts).gap(taken, rest, how["off"], how["gap"]) for taken in self.times(first / 1e9, rest)]
+                   for role, parts in (("baseline", base_parts), ("candidate", cand_parts))}
+          self.assertLess(swept["baseline"][0], low)
+          self.assertGreater(swept["baseline"][-1], high)
+          self.assertTrue(all(not low <= c <= high for c in swept["candidate"]))
+          self.assertTrue(any(low <= b <= high for b in swept["baseline"]))
+          self.assertAlmostEqual(abs(swept["baseline"][0] - swept["candidate"][0]), 0.001, places=9)
+    kept = {"the same build twice": (self.MINE, self.MINE, held(3.100010, 3.100030), "PPFFPPFF", ()),
+            "the baseline under it whenever the truck came to rest": (self.MINE, further, held(3.100060, 3.100090), "PPFFPPFF", ()),
+            "the baseline over it whenever the truck came to rest": (self.MINE, further, held(3.099900, 3.099990), "PPFFPPFF", ()),
+            "the baseline over it, the candidate with more room": (further, self.MINE, held(3.098900, 3.098990), "PPFFPPFF", ()),
+            "the baseline in it under way until the rest": (self.MINE, further, held(3.100040, 3.100200), "PIFFPIFF",
+                                                            ("and the baseline does not", self.AGAINST_LATE)),
+            "both builds in it at one end or the other": (self.MINE, further, held(3.098000, 3.100005), "PPPPPPPP", ()),
+            "further out than the tolerance": (self.MINE, further, held(3.100010, 3.100030, 0.0005), "FFFFFFFF", ())}
+    for name, (base_parts, cand_parts, limits, expected, says) in kept.items():
+      with self.subTest(kept=name):
+        letters, release, _ = self.whole(how, base_parts, cand_parts, omit=(), more=limits)
+        self.assertEqual(letters, expected)
+        for said in says:
+          self.assertIn(said, release["inconclusive"][0])
+    both = {"min": 3.10001, "max": 3.10003}
+    least_outside = ((3.1, 3.10005, both, 0.0), (3.10005, 3.1, both, 0.0), (3.10002, 3.10002, both, 0.0), (1.0, 2.0, {"min": 3.0}, 1.0),
+                     (5.0, 4.0, {"max": 3.0}, 1.0), (2.0, 4.0, {"max": 3.0}, 0.0), (2.0, 4.0, {"min": 3.0}, 0.0), (1.0, 2.0, {"min": 3.0, "max": 9.0}, 1.0))
+    for one, other, limit, least in least_outside:
+      self.assertEqual(compare.outside_at_least(one, other, limit), least, (one, other, limit))
+
+  def test_less_than_the_floor_is_no_difference_whichever_way_it_is_less(self):
+    """0.05 m/s2 less than the recorded request is as little a difference as 0.05 m/s2 more. What is left of it
+    beyond the 0.1 m/s2 is a zero with a minus sign, which is the same number as a zero without."""
+    none = {"tolerances": {"lead_clearance_min_m": 0.0, "lead_gap_min_m": 0.0}}
+    pair = self.EARLIER.pair
+    candidates = {"0.05 m/s2 less for half a second": ((*self.MINE, ((3.0, 3.5, -0.05),)), "PPFFPPFF", True),
+                  "0.05 m/s2 more for half a second": ((*self.MINE, ((3.0, 3.5, 0.05),)), "PPFFPPFF", True),
+                  "one step of 0.2 m/s2 less at 3 s": ((*self.MINE, *pair(3.0, -0.2)), "PIFFPIFF", False)}
+    for layout, how, omit in (("one step", self.ONE_STEP, ()), ("a sample not sent", self.LATER, (13.18,))):
+      for name, (cand_parts, expected, alike) in candidates.items():
+        with self.subTest(layout=layout, candidate=name):
+          letters, _, (sc, _, base, cand) = self.whole({"gap": 2.5, **how}, self.MINE, cand_parts, omit=omit, more=none)
+          self.assertEqual(letters, expected)
+          self.assertEqual(metrics.projected_alike(Signals(base), Signals(cand), sc), alike)
+          scene = metrics.Scene(Signals(cand), sc)
+          left = metrics.asked_beyond(scene, metrics.delivered(Signals(cand), scene.grid, "out")[0])
+          # (the zero with the minus sign is there, where less was asked for and less than the floor)
+          self.assertEqual(bool(np.signbit(left[left == 0.0]).any()), name.startswith("0.05 m/s2 less"))
+    # with the limits and the tolerance as they are: a stop that ends 0.01 mm past the vehicle or 0.04 mm short of it
+    near = (*self.MINE, ((9.20, 9.50, 1.29),), ((10.60, 10.90, -1.29),))
+    for window, where in self.ONE_STEP_WINDOWS.items():
+      with self.subTest(window=window, limits="as they are"):
+        letters, _, (sc, _, base, cand) = self.whole({"gap": 0.144525, **self.ONE_STEP, **where}, near, (*near, ((3.0, 3.5, -0.05),)), omit=())
+        self.assertEqual(letters, "PPFFPPFF")
+        early, late, _, _ = self.ends(sc, cand)
+        self.assertAlmostEqual(early, -0.00001, places=9)
+        self.assertAlmostEqual(late, 0.00004, places=9)
+        self.assertEqual(self.ends(sc, base)[:2], (early, late))
+
+  def test_what_a_build_asks_for_after_the_hold_has_ended_is_no_difference(self):
+    """A window that goes on has the step after the one the hold ends in, and a build's request there. It is no
+    part of what the build is followed from to the end of the hold: the two builds are the same pair in every
+    window. A request in the step the hold ends in is part of it."""
+    none = {"tolerances": {"lead_clearance_min_m": 0.0, "lead_gap_min_m": 0.0}}
+    near = (*self.MINE, ((9.20, 9.50, 1.29),), ((10.60, 10.90, -1.29),))
+    layouts = {"the rest and the moving off in one step": ({"gap": 2.5, **self.ONE_STEP}, (), 13.18, self.ONE_STEP_WINDOWS, self.MINE, none),
+               "a sample not sent": ({"gap": 2.5, **self.LATER}, (13.18,), 13.19, self.LATER_WINDOWS, self.MINE, none),
+               "at the vehicle, with the limits and the tolerance as they are": ({"gap": 0.144525, **self.ONE_STEP}, (), 13.18, self.ONE_STEP_WINDOWS,
+                                                                                 near, None)}
+    # (the window that goes on to 13.3 s has the request in it, and what else is measured there moves: no release is made of that)
+    expected = {"ends 0.5 ms after the moving off": "PPFFPPFF", "ends at the step after": "PPFFPPFF", "to 13.3 s": "FFFFPPFF"}
+    for layout, (how, omit, after, windows, parts, more) in layouts.items():
+      for window, where in windows.items():
+        with self.subTest(layout=layout, window=window):
+          letters, _, (sc, _, base, cand) = self.whole({**how, **where}, parts, (*parts, ((after, after + 0.05, 1.0),)), omit=omit, more=more)
+          self.assertEqual(letters, expected[window])
+          self.assertTrue(metrics.projected_alike(Signals(base), Signals(cand), sc))
+        if more is not None:
+          with self.subTest(layout=layout, window=window, request="in the step the hold ends in"):
+            in_it = ((round(after - 0.01, 2), after, 0.3),)
+            letters, release, (sc, _, base, cand) = self.whole({**how, **where}, parts, (*parts, in_it), omit=omit, more=more)
+            self.assertEqual(letters, "PIFFPIFF")
+            self.assertFalse(metrics.projected_alike(Signals(base), Signals(cand), sc))
+            self.assertIn(self.AGAINST_LATE, release["inconclusive"][0])

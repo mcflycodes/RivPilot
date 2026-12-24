@@ -1406,15 +1406,24 @@ What this does and does not do:
   stop the system finished.
 - **The two builds are asked across the stretch, not at one time of rest each.** A candidate can be further in
   than the baseline by more than the tolerance for a time of rest between the two ends and for neither end.
-  For a limit from below, and for whether the build is at the vehicle, the candidate is read standing from
-  the last sample and the baseline under way until the rest. The difference between the builds at any one
-  time of rest is no more than that. For a limit from above it is the other way round, and a limit from both
-  sides is asked both ways. A release that would pass and is refused by this is `INVALID`, and its reason
-  names both ends. This asks more than any one time of rest does: a stop can be withheld where no single
-  time of rest has the candidate over the tolerance, by as much as the baseline's own two ends are apart.
+  The candidate is asked at each of its two ends. A figure of its that misses a limit is held against the
+  baseline wherever, from one of the baseline's two ends to the other, the baseline is nearest to what the
+  limit allows. For a limit from below, and for whether the build is at the vehicle, that is the candidate
+  standing from the last sample against the baseline under way until the rest; for a limit from above it
+  is the other way round. The difference between the builds at any one time of rest is no more than that.
+  A limit from both sides is not two limits asked one at a time: a baseline under it at one end and over it
+  at the other meets it for a time of rest between, so its two misses are no miss that a candidate's can
+  be passed by, and the release is withheld. Where the baseline's two ends do not reach into what the limit
+  allows, the candidate is further out by what it is outside less the least the baseline is. A release
+  that would pass and is refused by this is `INVALID`, and its reason names both ends. This asks more than
+  any one time of rest does: a stop can be withheld where no single time of rest has the candidate over the
+  tolerance, by as much as the baseline's own two ends are apart.
 - **Two builds followed from the same things are not set against each other.** Where both ask for the same
-  beyond the recorded request at every step up to the end of the hold, less the 0.1 m/s2 that is no
-  difference, one has at every moment what the other has whenever the truck came to rest. The baseline is
+  beyond the recorded request at every step up to the one the hold ends in, less the 0.1 m/s2 that is no
+  difference, one has at every moment what the other has whenever the truck came to rest. Less than the
+  0.1 m/s2 is no difference whichever way it is less. What a build asks for after the hold has ended is no
+  part of this, so the two builds are the same pair in a window that ends there and in one that goes on.
+  The baseline is
   then read at the candidate's end, so a build is never further out than itself, with any tolerance and
   with none. Only that comparison is left out. What is asked of the candidate alone is asked at both ends
   as before: its own limits, and its gap with what was let go put back. A gap of three metres and more
@@ -1921,8 +1930,15 @@ is asked across and `INVALID`; the same build twice at 2.99999 m and 3.00004 m a
 reading, which passes, and the next number under it, which does not; a limit from above and one from
 both sides, with the candidate further out at 0.500030 m across and 0.499980 m at any one time of rest;
 a build that stands beside a truck at 0.5 m/s with 90 m behind it, whose reading is the same to the bit
-with the last sample at a step, 2 ns after it and 5 ms after it; and a stop the driver took over, which
-has one reading; and 77 stops,
+with the last sample at a step, 2 ns after it and 5 ms after it; a stop the driver took over, which
+has one reading; a limit on the gap from both sides, 0.02 mm wide, that the baseline is under at one end,
+over at the other and meets between, with a candidate 1 mm further in or with 1 mm more room, which is
+`INVALID` in every window, and passes where the baseline is under it or over it throughout or the build
+is the same twice; 0.05 m/s2 less than the recorded request and 0.05 m/s2 more, both of which are no
+difference with no tolerance, where one step of 0.2 m/s2 less is; a request after the hold has ended,
+which leaves a release what it is in three windows, where one in the step the hold ends in does not; and
+the last two with the limits and the tolerance as they are, on a stop that ends 0.01 mm past the vehicle
+or 0.04 mm short of it; and 77 stops,
 with the earlier ones, have every figure to the last digit as the code before had it, and every verdict
 in all eight modes the same or a release that passed and is `INVALID`, seventeen of them; and
 the time to the vehicle and the braking needed are, to the last digit, what the

@@ -1809,19 +1809,36 @@ def asked_beyond(scene: Scene, request: np.ndarray) -> np.ndarray:
 
 def projected_alike(one: Signals, other: Signals, scenario: Mapping) -> bool:
   """Whether two builds are followed from the same things through a stop to where its hold ends: what each asks
-  for beyond the recorded request at every step up to there, and the recorded truck it is followed beside. Then
-  one has at every moment what the other has, whenever the truck came to rest. Not so where there is no hold."""
-  def followed_from(sig: Signals) -> tuple | None:
+  for beyond the recorded request at every step up to the one the hold ends in, and the recorded truck it is
+  followed beside up to that moment. Then one has at every moment what the other has, whenever the truck came to
+  rest. Not so where there is no hold.
+
+  Only what a build is followed from to that moment is held against the other's. A step after the one the hold
+  ends in is no part of it, though a window that goes on has it: what a build asks for after the truck has
+  moved off does not make two builds another pair than they are in a window that ends there. Nor is a sample
+  of the car after that moment. And the numbers are compared as numbers: a request that is less than the
+  recorded one by under REQUEST_FLOOR leaves a zero with a minus sign where one that is more leaves a zero
+  without, and both are no difference. What is not a number is not the same as anything."""
+  def followed_from(sig: Signals) -> tuple[tuple, tuple] | None:
     scene = Scene(sig, scenario)
     if scene.hold_ns is None or not len(scene.grid):
       return None
+    hold = int(scene.hold_ns)
+    final = int(scene.hold_end) if hold >= int(ns(scene.grid)[scene.hold_end]) else int(scene.hold_end) - 1  # (as stop_metrics has it)
+    if final < 0:
+      return None
     request, _ = delivered(sig, scene.grid, "out")
-    upto = int(scene.hold_end) + 1
-    return (asked_beyond(scene, request)[:upto].tobytes(), scene.slowest[:upto].tobytes(), scene.travelled[:upto].tobytes(),
-            scene.grid[:upto].tobytes(), scene.rest_ns, scene.hold_ns, scene.anchor_ns, scene.eval_ns, scene.takeover_ns, scene.gap)
+    marks, travelled, said = scene._along
+    heard = int(np.searchsorted(marks, hold, side="right"))  # (the car's samples up to the moment the hold ends at)
+    vouched_for = np.sort(ns(sig.raw("log", "carState", "t")[0][vouched(sig, "log", "carState")]))
+    return ((asked_beyond(scene, request)[:final + 1], scene.grid[:final + 1], marks[:heard], travelled[:heard], said[:heard],
+             vouched_for[vouched_for <= hold]),
+            (scene.rest_ns, scene.hold_ns, scene.anchor_ns, scene.eval_ns, scene.takeover_ns, scene.gap))
 
   mine, theirs = followed_from(one), followed_from(other)
-  return mine is not None and mine == theirs
+  if mine is None or theirs is None:
+    return False
+  return mine[1] == theirs[1] and all(np.array_equal(a, b) for a, b in zip(mine[0], theirs[0], strict=True))
 
 
 def let_go(dropped: np.ndarray, faster_by: np.ndarray, ending: Ending | None = None) -> np.ndarray:
