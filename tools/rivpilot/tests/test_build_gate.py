@@ -6015,6 +6015,97 @@ class TestANumberNobodyToldOf(RunnerCase):
     for text in written:
       self.assertNotIn(self.VIN, text)
     self.assertEqual(data["builds"]["baseline"]["label"], "old-truck[redacted]x")
+  def run_named(self, nowhere=(), what="make_dirs", car=None, fake=":"):
+    """A run whose manifest is named with the car's number run together with other letters. The replays of the
+    builds in `nowhere` cannot have a directory made (`what`: the replay's own, or its worker's in it); the
+    report's directory can be written. car: the number the workers that do run read and tell of. fake: what
+    the stand-in for the worker does (FAKE_WORKER)."""
+    real = getattr(run.private, what)
+
+    def make(path, *a, **k):
+      if any(f"/work/{role}/" in f"{path}/" for role in nowhere):
+        raise OSError(28, "No space left on device", str(path))
+      return real(path, *a, **k)
+
+    out = self.root / "out"
+    shutil.rmtree(out, ignore_errors=True)
+    self.runs.unlink(missing_ok=True)
+    manifest = Path(self.manifest("one"))
+    manifest.write_text(json.dumps({**json.loads(manifest.read_text()), "name": f"drives of {self.INSIDE}"}))
+    env = {"GATE_FAKE": fake, **({"GATE_FAKE_CAR": car} if car else {})}
+    with contextlib.redirect_stdout(io.StringIO()), mock.patch.dict(os.environ, env), mock.patch.object(run.private, what, make):
+      code = run.main(["--manifest", str(manifest), "--baseline", f"{self.root / 'same'}=old", "--candidate",
+                       f"{self.root / 'same2'}=new-Route0123456789abcdefXYZ", "--out", str(out), "--jobs", "2"])
+    written = [p.read_text(errors="replace") for p in out.rglob("*") if p.is_file()] + [str(p) for p in out.rglob("*")]
+    return code, json.loads((out / "report.json").read_text()), written, (out / "report.md").read_text()
+
+  def test_a_run_none_of_whose_replays_had_anywhere_to_work(self):
+    """Neither build's replay gets as far as a worker: its directory cannot be made. No worker read the car, and
+    none ended without telling of it either, which is where a recording used to be noted as one nobody told
+    of. The report can be written, and it is written about a car whose number the run does not know: the
+    number run together with other letters in the manifest's name is in neither the JSON nor the text."""
+    not_written = f"baseline: {run.NOT_WRITTEN}: No space left on device; candidate: {run.NOT_WRITTEN}: No space left on device"
+    for what in ("make_dirs", "make_dir"):
+      with self.subTest(cannot_be_made="the replay's directory" if what == "make_dirs" else "its worker's directory in it"):
+        code, data, written, text = self.run_named(("baseline", "candidate"), what, car=self.VIN)
+        self.assertEqual((code, data["verdict"], data["counts"]["not_run"]), (2, "NOT RUN", 1))
+        self.assertEqual((data["results"][0]["verdict"], data["results"][0]["error"]), ("NOT RUN", not_written))
+        self.assertEqual(self.started(), [])  # (no worker of either build)
+        for kept in written:
+          self.assertNotIn(self.VIN, kept)
+        self.assertEqual(data["manifest"]["name"], "drives of [withheld]")
+        self.assertNotIn(self.INSIDE, text)
+        self.assertIn("drives of [withheld]", text)
+        self.assertEqual(sum("the recorded car could not be read for 1 recordings" in w for w in data["warnings"]), 1)
+        self.assertIn("the recorded car could not be read for 1 recordings", text)
+        self.assertEqual(data["builds"]["candidate"]["label"], "new-[withheld]")  # (as in any run nobody told the number in)
+        self.assertIsNone(report.pair_problem(self.root / "out"))
+
+  def test_a_run_one_of_whose_replays_had_nowhere_to_work(self):
+    """One build's replay has no directory, the other's worker reads the car and tells of it. The scenario is NOT
+    RUN all the same; the run knows the car, takes its number out by value and withholds nothing else. Where
+    the worker that ran tells of no car, the run does not know it, as before."""
+    for nowhere in ("baseline", "candidate"):
+      with self.subTest(nowhere=nowhere, told=True):
+        code, data, written, _ = self.run_named((nowhere,), car=self.VIN)
+        self.assertEqual((code, data["verdict"], data["results"][0]["error"]), (2, "NOT RUN", f"{nowhere}: {run.NOT_WRITTEN}: No space left on device"))
+        self.assertEqual(len(self.started()), 1)
+        for kept in written:
+          self.assertNotIn(self.VIN, kept)
+        self.assertEqual(data["manifest"]["name"], "drives of truck[redacted]x")
+        self.assertFalse([w for w in data["warnings"] if "could not be read" in w])
+        self.assertEqual(data["builds"]["candidate"]["label"], "new-Route0123456789abcdefXYZ")
+      with self.subTest(nowhere=nowhere, told=False), mock.patch.dict(os.environ, {"GATE_FAKE_SAYS": self.INSIDE}):
+        code, data, written, _ = self.run_named((nowhere,), fake="car-not-read:*")
+        self.assertEqual((code, data["verdict"]), (2, "NOT RUN"))
+        for kept in written:
+          self.assertNotIn(self.VIN, kept)
+        self.assertEqual(data["manifest"]["name"], "drives of [withheld]")
+        self.assertEqual(sum("the recorded car could not be read for 1 recordings" in w for w in data["warnings"]), 1)
+
+  def test_a_run_whose_workers_all_told_of_the_car_withholds_nothing_for_having_been_asked_first(self):
+    """Every recording counts as one nobody told of until a worker tells of it. An ordinary run, both of whose
+    workers read the car and say so, ends knowing it: no warning, the number taken out by value where it
+    stands, and every other long name written as it is."""
+    code, data, written, text = self.run_named(car=self.VIN)
+    self.assertEqual((code, data["verdict"], data["counts"]["pass"]), (0, "PASS", 1))
+    self.assertEqual(len(self.started()), 2)
+    for kept in written:
+      self.assertNotIn(self.VIN, kept)
+    self.assertEqual(data["manifest"]["name"], "drives of truck[redacted]x")
+    self.assertIn("drives of truck[redacted]x", text)
+    self.assertFalse([w for w in data["warnings"] if "could not be read" in w])
+    self.assertEqual(data["builds"]["candidate"]["label"], "new-Route0123456789abcdefXYZ")
+    self.assertIsNone(report.pair_problem(self.root / "out"))
+    # and the note itself: nobody has told, a worker tells, the recording is another one
+    recordings, key = run.Recordings(), (str(self.root / "segment.bin"),)
+    self.assertEqual((recordings.knows(key), recordings.unidentified), (False, 0))
+    recordings.told(key, False)
+    self.assertEqual((recordings.knows(key), recordings.unidentified), (False, 1))
+    recordings.told(key, False)
+    self.assertEqual(recordings.unidentified, 1)  # (one recording, however often)
+    recordings.told(key)
+    self.assertEqual((recordings.knows(key), recordings.unidentified), (True, 0))
 
 
 class TestTheTextSaysWhatTheReportHolds(unittest.TestCase):

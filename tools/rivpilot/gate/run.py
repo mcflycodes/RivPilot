@@ -1090,6 +1090,14 @@ def main(argv=None) -> int:
     print(f"{args.jobs} replays at once and not {asked}: each may hold its own shared memory up to a limit", flush=True)
   print(f"{len(scenarios)} scenarios x 2 builds, {args.jobs} at once", flush=True)
   recordings = Recordings()  # of this run only
+  # Whose car a recording is, a run knows only from a worker of its own that read it and said so (work_in), and
+  # work_in is also where a recording is noted as one nobody told of. A replay that ends before it has a worker
+  # never comes there: its directory cannot be made, its lock is a link, the disk is full. Where every replay
+  # of a recording ends so, nothing had noted the recording at all, and the report was written as one of a run
+  # that knows every car it wrote about. So each recording that was selected is one nobody has told of from
+  # before the first replay is scheduled, and stays that until a worker tells of it (Recordings.unidentified).
+  for scenario in scenarios:
+    recordings.told(tuple(scenario["segments"]), False)
   pool = ThreadPoolExecutor(max_workers=args.jobs)
   try:
     futures = [pool.submit(run_worker, build, scenario, work, args.reuse, args.timeout, recordings, own_recording(scenario, builds),

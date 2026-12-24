@@ -1562,7 +1562,11 @@ about a recording meanwhile is written without any unbroken run of 17 or more le
 digit in it, whatever it is: `[withheld]`. That covers the lines a worker prints before it has read the
 car, everything a worker keeps or reports when it fails before that, and, when no worker of the run could
 read the car of some recording, the whole report and what is kept of those replays; the report then opens
-with a warning. Two kinds of run stay: a word without a digit, and a run of nothing but digits and the
+with a warning. A recording counts as one no worker has read from before the first replay is scheduled until
+a worker of the run says it has, so a run whose replays never get as far as a worker (a replay's directory
+that cannot be made, a full disk) writes its report with the same care: the scenario is NOT RUN, the warning
+is there, and a number run together with other text in a label or in the manifest's name is not in the
+report. Two kinds of run stay: a word without a digit, and a run of nothing but digits and the
 lower-case letters a to f, which is how the gate writes commits and digests. A scenario whose id holds one gets a directory named without
 it, with a short digest that keeps two such scenarios apart. A directory is named before any worker has read
 the car, and has to have the same name in every run, so there a number run together with other text cannot
