@@ -7,6 +7,7 @@ repository guard (or be `if: false`), so publishing, model uploads, Discourse po
 pull_request_target jobs and jobs that need upstream secrets never start in this repository. The
 workflows that do run here may only use GitHub's standard hosted runners and no upstream secrets.
 
+Check the PR and push coverage of the 1.0 jobs across the branch transition.
 Run after every upstream sync; CI runs it on every pull request. `--opendbc` audits the workflows of
 the opendbc submodule instead, which run in this repository on its sp-1.0-opendbc branch. See
 docs/RIVPILOT_SYNC.md.
@@ -33,6 +34,31 @@ RUNS_HERE = {
   "build-prebuilt-arm.yaml",
 }
 OPENDBC_RUNS_HERE = {"tests.yml"}
+
+# The twelve unconditional checks. Keep the job IDs, status names and a real command from each
+# together so a renamed, skipped or empty replacement cannot silently take over a check.
+REQUIRED_JOBS = {
+  "tests.yaml": {
+    "build_release": ("build release", "python3 openpilot/system/manager/build.py"),
+    "build_mac": ("build macOS", "tools/op.sh build"),
+    "static_analysis": ("static analysis", "scripts/lint/lint.sh"),
+    "unit_tests": ("unit tests", "tools/op.sh test"),
+    "process_replay": ("process replay", "openpilot/selfdrive/test/process_replay/test_processes.py -j$(nproc)"),
+    "create_ui_report": ("Create UI Report", "python3 openpilot/selfdrive/ui/tests/diff/replay.py",
+                         "python3 openpilot/selfdrive/ui/tests/diff/replay.py --big"),
+  },
+  "docs.yaml": {
+    "docs": ("build docs", "./tools/op.sh docs --build"),
+  },
+  "rivpilot.yaml": {
+    "checks": ("workflows and lint", "python tools/rivpilot/check_workflows.py", "ruff check tools/rivpilot",
+               "ty check tools/rivpilot", "python tools/test_runner.py tools/rivpilot"),
+    "opendbc": ("opendbc ./test.sh", "./test.sh"),
+    "safety": ("opendbc safety", "./opendbc/safety/tests/test.sh"),
+    "mutation": ("opendbc safety mutation", "python opendbc/safety/tests/mutation.py"),
+    "rivian": ("rivian", "python tools/test_runner.py -v \\", "  opendbc_repo/opendbc/car/rivian/tests/test_rivian.py \\"),
+  },
+}
 
 # GitHub's standard hosted runners, free for public repositories; larger and self-hosted runners are not
 STANDARD_RUNNERS = {
@@ -141,11 +167,73 @@ def check_workflow(name: str, workflow: dict, runs_here: set[str] = RUNS_HERE, u
   return problems
 
 
+def check_coverage(name: str, workflow: dict) -> list[str]:
+  """Check the workflow definition. Actual check runs and their revisions need separate verification."""
+  problems = []
+  on = workflow.get("on", workflow.get(True))
+  events = {"push", "pull_request"}
+  if name != "rivpilot.yaml":
+    events.add("workflow_call")
+  if name != "docs.yaml":
+    events.add("workflow_dispatch")
+  if not isinstance(on, dict) or set(on) != events:
+    return [f"{name}: expected events {sorted(events)}"]
+
+  # PR branch filters match the base. Even a list of both transition branches would miss stacked PRs.
+  if on["pull_request"] is not None:
+    problems.append(f"{name}: pull_request must be unfiltered, including stacked PRs")
+  branches = ["sp-1.0", "main"]
+  if name != "rivpilot.yaml":
+    branches.insert(0, "master")
+  if on["push"] != {"branches": branches}:
+    problems.append(f"{name}: expected unfiltered pushes to {branches}")
+  if workflow.get("permissions") != {"contents": "read"}:
+    problems.append(f"{name}: require read-only contents permission")
+
+  jobs = workflow.get("jobs") or {}
+  required = REQUIRED_JOBS[name]
+  expected = set(required)
+  if name == "tests.yaml":
+    expected.add("simulator_driving")
+    if jobs.get("simulator_driving", {}).get("if") is not False:
+      problems.append(f"{name}: simulator driving must stay disabled")
+  if set(jobs) != expected:
+    problems.append(f"{name}: unexpected or missing jobs {sorted(set(jobs) ^ expected)}")
+  for job, (context, *commands) in required.items():
+    if job not in jobs:
+      continue
+    spec = jobs[job]
+    if spec.get("name") != context:
+      problems.append(f"{name}: {job} must report {context!r}")
+    for key in ("if", "needs", "strategy", "continue-on-error", "permissions", "uses"):
+      if key in spec:
+        problems.append(f"{name}: {job} must not set {key}")
+    steps = spec.get("steps") or []
+    checkout = steps[0] if steps else {}
+    if (not checkout.get("uses", "").startswith("actions/checkout@") or "if" in checkout
+        or {"ref", "repository"} & checkout.get("with", {}).keys()):
+      problems.append(f"{name}: {job} must check out the event revision")
+    # Upstream tolerates replay differences only on master.
+    allowed = "${{ github.ref == 'refs/heads/master' }}" if job == "process_replay" else False
+    for command in commands:
+      matches = [step for step in steps if command in step.get("run", "").splitlines()]
+      if len(matches) != 1 or "if" in matches[0] or matches[0].get("continue-on-error", False) not in (False, allowed):
+        problems.append(f"{name}: {job} must run {command!r} unconditionally and propagate failures")
+    for step in steps:
+      script = step.get("run", "") or step.get("with", {}).get("command", "")
+      if "git push" in script and not guarded(step.get("if")):
+        problems.append(f"{name}: {job} must guard upstream pushes")
+  return problems
+
+
 def check(directory: Path = WORKFLOWS, runs_here: set[str] = RUNS_HERE, upstream: str = "sunnypilot/sunnypilot") -> list[str]:
   problems = []
   files = sorted(p for p in directory.iterdir() if p.suffix in (".yml", ".yaml"))
   for path in files:
-    problems += check_workflow(path.name, yaml.safe_load(path.read_text()) or {}, runs_here, upstream)
+    workflow = yaml.safe_load(path.read_text()) or {}
+    problems += check_workflow(path.name, workflow, runs_here, upstream)
+    if runs_here == RUNS_HERE and path.name in REQUIRED_JOBS:
+      problems += check_coverage(path.name, workflow)
   missing = runs_here - {p.name for p in files}
   problems += [f"{name}: listed as running here but missing" for name in sorted(missing)]
   return problems

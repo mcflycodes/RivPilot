@@ -1,21 +1,20 @@
 name: rivpilot
 
-# RivPilot's own checks on the sp-1.0 line, next to sunnypilot's tests.yaml (which runs unchanged and,
-# outside commaai/openpilot, already uses GitHub's standard hosted runners). Standard hosted runners
-# only: never larger or self-hosted. tools/rivpilot/check_workflows.py keeps every inherited workflow
+# RivPilot's own checks alongside tests.yaml. Use standard hosted runners only.
+# tools/rivpilot/check_workflows.py keeps every inherited workflow
 # that publishes, uses upstream secrets or runs on a schedule from running in this repository.
 
 on:
   push:
     branches:
       - sp-1.0
+      - main
+  # A stacked PR can target a feature branch. Run the same checks on every base.
   pull_request:
-    branches:
-      - sp-1.0
   workflow_dispatch:
 
 concurrency:
-  group: rivpilot-${{ github.head_ref || github.ref }}-${{ github.event_name }}
+  group: rivpilot-${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number || github.ref }}-${{ github.event_name }}
   cancel-in-progress: true
 
 permissions:
