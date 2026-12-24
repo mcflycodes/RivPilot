@@ -91,7 +91,7 @@ def accepted_retimed(*steps, start=5_000_000_000, every=50_000_000, times=None):
 def outputs_before_any_input(start_time, msgs):
   """What a replayed process's container makes of outputs drained in a step that began at `start_time`."""
   container = ProcessContainer.__new__(ProcessContainer)
-  container.rc, container.sockets, container.step_times = mock.Mock(), [object()], StepTimes()
+  container.rc, container.sockets, container.step_times = mock.Mock(), [messaging.SubSocket()], StepTimes()
   container.cfg = mock.Mock(processing_time=0.004)
   with mock.patch.object(process_replay.messaging, "drain_sock", return_value=list(msgs)):
     return container.get_output_msgs(start_time)
