@@ -1,0 +1,91 @@
+name: locationd ARM64 parity
+
+# PR pilot only. Compare native Ubuntu builds at the same path (debug info embeds it).
+# Re-run all jobs together so both measurements belong to the same attempt.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/locationd-parity.yaml
+      - tools/rivpilot/locationd_parity.py
+      - tools/rivpilot/tests/test_locationd_*.py
+      - openpilot/selfdrive/locationd/SConscript
+      - openpilot/selfdrive/locationd/models/**
+      - rednose_repo
+      - SConstruct
+      - .python-version
+      - pyproject.toml
+      - uv.lock
+
+permissions:
+  contents: read
+
+concurrency:
+  group: locationd-parity-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+  GIT_LFS_SKIP_SMUDGE: '1'
+
+jobs:
+  first:
+    if: github.repository == 'mcflycodes/RivPilot'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      PYTHONHASHSEED: '1'
+    outputs:
+      report: ${{ steps.measure.outputs.report }}
+    steps: &build
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+    - name: Check the PR head and fetch only the gitlinks needed by SCons
+      run: |
+        test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+        test "$(uname -m)" = aarch64
+        git submodule update --init --depth 1 -- msgq_repo opendbc_repo panda rednose_repo
+    - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      with:
+        version: '0.13.7'
+        checksum: 71279f8d3c67241e807b9d8db872d1bf541579fb9f08b7d1eb1682196d1e57dc
+        enable-cache: false
+    - name: Build just the two locationd filters from scratch
+      run: |
+        uv sync --frozen --no-build --no-install-local --extra tools --no-install-package spidev --no-install-package libdatachannel-py
+        source .venv/bin/activate
+        test ! -e openpilot/selfdrive/locationd/models/generated
+        test ! -e .sconsign.dblite
+        scons --minimal --cache-disable cache_dir="$RUNNER_TEMP/scons" -j2 openpilot/selfdrive/locationd/models/generated/{libcar,libpose}.so
+    - name: Hash the six outputs
+      id: measure
+      run: .venv/bin/python tools/rivpilot/locationd_parity.py measure
+
+  second:
+    if: github.repository == 'mcflycodes/RivPilot'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    env:
+      PYTHONHASHSEED: '999'
+    outputs:
+      report: ${{ steps.measure.outputs.report }}
+    steps: *build
+
+  compare:
+    needs: [first, second]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        ref: ${{ github.event.pull_request.head.sha }}
+        persist-credentials: false
+        sparse-checkout: tools/rivpilot
+    - name: Require identical SHA-256 digests for the PR head
+      env:
+        FIRST: ${{ needs.first.outputs.report }}
+        SECOND: ${{ needs.second.outputs.report }}
+      run: |
+        test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+        python3 tools/rivpilot/locationd_parity.py compare
