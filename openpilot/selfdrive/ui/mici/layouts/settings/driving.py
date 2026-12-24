@@ -65,7 +65,8 @@ class DrivingLayoutMici(NavScroller):
 
 
     def lane_centering_pressed(checked):
-      # Called before the switch stores its value: a press that may not go through is taken back here
+      # This stores the value, and the switch's own write is dropped. A press that may not go through is taken
+      # back here
       shown = lane_correction.press("LaneCenteringEnabled", checked)
       if shown != checked:
         lane_centering_toggle.set_checked(shown)
@@ -75,6 +76,7 @@ class DrivingLayoutMici(NavScroller):
                                                         "Steps aside for lane changes, turn signals and your steering.\n" +
                                                         "Can only be changed while parked.\n" +
                                                         "Only one of lane centering and Blendful can be on.")
+    lane_correction.only_through_press(lane_centering_toggle)
     lane_centering_toggle.set_visible(rivian_camera.is_rivian)
     # One of lane centering and Blendful at a time: off to on only while Blendful is off
     lane_centering_toggle.set_enabled(lambda: lane_correction.changeable("LaneCenteringEnabled"))

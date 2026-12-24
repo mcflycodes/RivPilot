@@ -139,20 +139,82 @@ class ProcessConfig:
       self.main_pub = self.should_recv_callback.trigger_msg_type
 
 
-def retimed(msgs: list[capnp._DynamicStructReader], log_mono_time: int) -> list[capnp._DynamicStructReader]:
-  """The outputs of one step, all given one log time. What the model process says about a command names the
-  modelV2 it is about by that message's log time (sunnypilot/selfdrive/controls/lib/lane_correction.py). One that
-  named a modelV2 of this step still names it afterwards. One that named anything else is left as it was."""
-  commands = {m.logMonoTime for m in msgs if m.which() == "modelV2"}
-  out = []
-  for m in msgs:
-    renamed = m.which() == "modelDataV2SP" and m.logMonoTime > 0 and m.modelDataV2SP.command.logMonoTime in commands
-    m = m.as_builder()
-    if renamed:
-      m.modelDataV2SP.command.logMonoTime = log_mono_time
-    m.logMonoTime = log_mono_time
-    out.append(m.as_reader())
-  return out
+class StepTimes:
+  """Gives the outputs of each step of one replayed process one log time, without making what the model process
+  said about a command cover anything it did not cover as published.
+
+  A statement (modelDataV2SP.command) names the modelV2 it is about by that message's log time, and controlsd
+  accepts it only for the message with that log time and those contents, and only if the statement was logged no
+  later than it (sunnypilot/selfdrive/controls/lib/lane_correction.py). Giving every output of a step one log
+  time can break all three: a statement logged after its command stops being late, two commands get one log
+  time, and a statement that named nothing can come to name something. So a statement goes on naming a command
+  only where nothing is lost by it:
+
+  - the step holds one modelV2, with a log time of its own that is later than that of every command before it,
+    and the step's new log time is later than every one given to a command before;
+  - every statement in the step that names it was logged no later than it, and no statement that named it was
+    seen before the command was.
+
+  Its statements then name the step's new log time. Every other statement names nothing afterwards, which
+  controlsd reads as nothing said. One that arrives in a later step about a command still named is kept about
+  that command: it is then logged after it, so controlsd reads it as it reads a late one, and the command is
+  unknown from there on. Where the one log time would make a statement cover a message it was not made about,
+  and nothing short of changing what a message says would prevent it, the replay stops."""
+  KEPT = 4  # commands whose statements are still followed: controlsd keeps fewer
+
+  def __init__(self):
+    self._command_time = 0     # newest log time given to a step with a modelV2 in it
+    self._command_original = 0  # newest original log time of any modelV2
+    self._dropped = 0          # newest original log time a statement named and was not left naming
+    self._named: dict[int, tuple[int, tuple]] = {}  # original log time of a named command: its new one, its contents
+
+  @staticmethod
+  def _contents(event) -> tuple:
+    model = event.modelV2
+    return int(model.frameId), int(model.timestampEof), np.float32(model.action.desiredCurvature).tobytes()
+
+  def retime(self, msgs: list[capnp._DynamicStructReader], log_mono_time: int) -> list[capnp._DynamicStructReader]:
+    commands = [m for m in msgs if m.which() == "modelV2"]
+    statements = [m for m in msgs if m.which() == "modelDataV2SP"]
+    for original, (given, contents) in self._named.items():
+      assert not any(given == log_mono_time and self._contents(m) == contents for m in commands), \
+        f"a modelV2 would get the log time and contents of the one published at {original}, which a statement names"
+
+    keeps = None  # the original log time of the command this step's statements go on naming
+    if len(commands) == 1:
+      original = int(commands[0].logMonoTime)
+      about = [m for m in statements if m.modelDataV2SP.command.logMonoTime == original]
+      if (original > max(self._command_original, self._dropped, 0) and log_mono_time > self._command_time and
+          about and all(0 < m.logMonoTime <= original for m in about)):
+        keeps = original
+    if commands:
+      self._command_time = max(self._command_time, log_mono_time)
+      self._command_original = max([self._command_original] + [int(m.logMonoTime) for m in commands])
+
+    out = []
+    for m in msgs:
+      builder = m.as_builder()
+      if m.which() == "modelDataV2SP":
+        named = int(m.modelDataV2SP.command.logMonoTime)
+        if named == keeps:
+          renamed = log_mono_time
+        elif named in self._named:
+          renamed = self._named[named][0]
+          # in the same log time as its command it would no longer be late: only one that was not late may stay
+          assert renamed < log_mono_time or 0 < m.logMonoTime <= named, \
+            f"a statement logged after the modelV2 it names, published at {named}, would get that message's log time"
+        else:
+          renamed = 0
+          self._dropped = max(self._dropped, named)
+        builder.modelDataV2SP.command.logMonoTime = renamed
+      builder.logMonoTime = log_mono_time
+      out.append(builder.as_reader())
+
+    if keeps is not None:
+      self._named[keeps] = (log_mono_time, self._contents(commands[0]))
+      while len(self._named) > self.KEPT:
+        del self._named[next(iter(self._named))]
+    return out
 
 
 class ProcessContainer:
@@ -162,6 +224,7 @@ class ProcessContainer:
     self.process = copy.deepcopy(managed_processes[cfg.proc_name])
     self.msg_queue: list[capnp._DynamicStructReader] = []
     self.last_input_log_mono_time: int = -1
+    self.step_times = StepTimes()
     self.cnt = 0
     self.pm: messaging.PubMaster | None = None
     self.sockets: list[messaging.SubSocket] | None = None
@@ -284,7 +347,7 @@ class ProcessContainer:
     self.rc.wait_for_recv_called()
     drained = [m for socket in self.sockets for m in messaging.drain_sock(socket)]
     assert not drained or start_time > 0, "start_time must be positive"
-    return retimed(drained, start_time + int(self.cfg.processing_time * 1e9))
+    return self.step_times.retime(drained, start_time + int(self.cfg.processing_time * 1e9))
 
   def run_step(self, msg: capnp._DynamicStructReader, frs: dict[str, FrameReader] | None) -> list[capnp._DynamicStructReader]:
     assert self.rc and self.pm and self.sockets and self.process.proc

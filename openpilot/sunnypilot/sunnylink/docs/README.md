@@ -199,8 +199,9 @@ restore:
   written first. The one turned on is stored by `lane_correction.turn_on`, under a lock file beside the params
   store's own that the device's screens take for the same thing: the drive state and the other setting are read
   and this one is stored with no other such writer in between, so a screen and a remote write cannot each find the
-  other off and both store theirs. A write that cannot get its turn within a second saves nothing from that key
-  on and says so. The car is the `brand` capability, as on the page; a brand that cannot be read is treated as a
+  other off and both store theirs. A screen stores either setting nowhere else on a Rivian: the switch widget's own
+  write after a press is dropped (`selfdrive/ui/sunnypilot/lane_correction.py`), so it cannot land behind a remote
+  change. A write that cannot get its turn within a second saves nothing from that key on and says so. The car is the `brand` capability, as on the page; a brand that cannot be read is treated as a
   Rivian, and a device that has not met a car yet is not. On any other car, and for a request that names neither
   setting, the request is written as it came, in its own order. A backup restore is not judged this way: it puts
   back what the backup holds, and a backup with both on leaves both on and neither running until one is turned off.

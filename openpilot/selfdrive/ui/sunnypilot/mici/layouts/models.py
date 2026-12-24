@@ -101,12 +101,15 @@ class ModelsLayoutMici(NavScroller):
                                                           "lane lines are clear. Yields around obstacles. Not available with the Default model. " +
                                                           "On a Rivian it can only be changed while parked, and not turned on beside lane centering."))
 
+    lane_correction.only_through_press(self.blendful_toggle)
+
     self.main_items = [self.current_model_info, self.select_model_btn, self.cancel_download_btn, self.refresh_btn, self.clear_cache_btn,
                        self.blendful_toggle]
     self._scroller.add_widgets(self.main_items)
 
   def _blendful_pressed(self, checked: bool):
-    # Called before the switch stores its value. On a Rivian a press that may not go through is taken back here
+    # On a Rivian this stores the value, and the switch's own write is dropped. A press that may not go through
+    # is taken back here
     shown = lane_correction.press("Blendful", checked)
     if shown != checked:
       self.blendful_toggle.set_checked(shown)

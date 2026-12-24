@@ -27,17 +27,32 @@ def cp(brand):
 
 
 class Store:
-  """The settings store as a switch uses it. Writes land before the next line of the test and are kept."""
-  def __init__(self):
-    self.params = Params()
+  """What a switch writes its own value to after a press, with the test looking on. It is put around whatever the
+  screen gave the switch, not in its place: the write goes on to that, lands before the next line of the test, and
+  is kept. `before_write` runs when the switch comes to write, which is after its press was handled."""
+  def __init__(self, given):
+    self.given = given
     self.writes = []
+    self.before_write = None
 
   def put_bool(self, key, value, block=False):
     self.writes.append((key, value))
-    self.params.put_bool(key, value, block=True)
+    if self.before_write is not None:
+      self.before_write()
+    self.given.put_bool(key, value, block=True)
 
   def __getattr__(self, name):
-    return getattr(self.params, name)
+    return getattr(self.given, name)
+
+
+class Stores:
+  """The four switches' stores, as one."""
+  def __init__(self, stores):
+    self.stores = stores
+
+  @property
+  def writes(self):
+    return [write for store in self.stores.values() for write in store.writes]
 
 
 def press_on_a_screen(key, barrier, results):
@@ -99,9 +114,10 @@ class Screen:
       from openpilot.selfdrive.ui.sunnypilot.layouts.settings import models, steering
       self.steering, self.models = steering.SteeringLayout(), models.ModelsLayout()
       self.switches = {CENTERING: self.steering._lane_centering_toggle.action_item, BLENDFUL: self.models.blendful_toggle.action_item}
-    self.store = Store()
-    for switch in self.switches.values():
-      (switch if small else switch.toggle).params = self.store
+    self.widgets = {key: (switch if small else switch.toggle) for key, switch in self.switches.items()}
+    for widget in self.widgets.values():
+      widget.params = Store(widget.params)
+    self.store = Stores({key: widget.params for key, widget in self.widgets.items()})
 
   def update(self):
     self.steering._update_state()
@@ -124,12 +140,17 @@ class Screen:
     item = self.steering._lane_centering_toggle if key == CENTERING else self.models.blendful_toggle
     return item.description
 
-  def press(self, key, force=False):
-    """A touch on the switch. `force` is a touch that gets through although the screen shows it locked."""
+  def press(self, key, force=False, before_own_write=None):
+    """A touch on the switch, released: the widget's own handling of it, all of it. `force` is a touch that gets
+    through although the screen shows it locked. `before_own_write` happens after the press was handled and before
+    the widget stores its own value, if it stores one."""
     if not (force or self.enabled(key)):
       return
-    switch = self.switches[key] if self.small else self.switches[key].toggle
-    switch._handle_mouse_release(MousePos(0, 0))
+    self.widgets[key].params.before_write = before_own_write
+    try:
+      self.widgets[key]._handle_mouse_release(MousePos(0, 0))
+    finally:
+      self.widgets[key].params.before_write = None
     self.update()
 
 
@@ -336,4 +357,88 @@ class TestLaneCorrectionSettings(OpenpilotTestCase):
     assert lane_correction.press(CENTERING, True) is False
     thread.join(5)
     assert self.params.get(CENTERING) is False and self.params.get(BLENDFUL) is False
+
+  def remote(self, **values):
+    """A Sunnylink save, start to finish."""
+    from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
+    sunnylinkd.saveParams({key: base64.b64encode(b"1" if value else b"0").decode() for key, value in values.items()})
+
+  def rivian_for_sunnylink(self):
+    from opendbc.car.structs import car
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    self.params.put_bool("IsOffroad", True, block=True)
+
+  def test_a_remote_switch_to_the_other_one_right_after_the_press_was_handled(self):
+    # The driver turns one on. The press is handled and stored. Before the widget is done with the touch, Sunnylink
+    # switches to the other one: this one off, the other on, a request it is right to accept. Whatever the widget
+    # does after that, with the value it was pressed to, must not put this one back on beside the other.
+    self.rivian_for_sunnylink()
+    for small in (False, True):
+      for pressed, remote_on in ((CENTERING, BLENDFUL), (BLENDFUL, CENTERING)):
+        with self.subTest(small=small, pressed=pressed):
+          screen = self.screen(small, False, False)
+          handled = []
+
+          def switch_remotely(pressed=pressed, remote_on=remote_on, handled=handled):
+            handled.append(self.params.get(pressed))
+            self.remote(**{pressed: False, remote_on: True})
+            assert self.params.get(pressed) is False and self.params.get(remote_on) is True
+
+          screen.press(pressed, before_own_write=switch_remotely)
+          assert handled == [True], "the press itself had gone through, and the widget came to store its own value after it"
+          assert not (self.params.get(BLENDFUL) and self.params.get(CENTERING)), "both on, after a remote switch that was saved"
+          assert self.params.get(pressed) is False and self.params.get(remote_on) is True
+          assert not screen.shown(pressed) and screen.shown(remote_on)
+
+  def test_a_remote_change_right_after_a_press_that_turned_one_off_is_kept(self):
+    # the widget's own write of the off it was pressed to must not undo a remote on that came after the press
+    self.rivian_for_sunnylink()
+    for small in (False, True):
+      for key in (CENTERING, BLENDFUL):
+        with self.subTest(small=small, key=key):
+          screen = self.screen(small, key == BLENDFUL, key == CENTERING)
+          screen.press(key, before_own_write=lambda key=key: self.remote(**{key: True}))
+          assert self.params.get(key) is True and self.params.get(lane_correction.other(key)) is False
+          assert screen.shown(key)
+
+  def test_on_a_rivian_a_switch_stores_nothing_of_its_own(self):
+    # every value stored for either setting from a screen goes through the press: the widget's own write does not
+    # reach the store, on either screen, for a press either way
+    real = Params.put_bool
+    for small in (False, True):
+      for key in (CENTERING, BLENDFUL):
+        with self.subTest(small=small, key=key):
+          screen = self.screen(small, False, False)
+          for turned_to in (True, False):
+            stored_by = []
+
+            def put_bool(params, name, value, block=False, stored_by=stored_by, real=real, own=screen.widgets[key].params):
+              stored_by.append((name, value, own.writes[-1:] == [(name, value)]))
+              real(params, name, value, block)
+
+            del screen.widgets[key].params.writes[:]
+            with patch.object(Params, "put_bool", put_bool):
+              screen.press(key)
+            assert self.params.get(key) is turned_to
+            assert screen.widgets[key].params.writes == [(key, turned_to)], "the widget did come to write"
+            assert stored_by == [(key, turned_to, False)], "one write reached the store, made before the widget's own"
+
+  def test_on_another_car_a_switch_stores_its_own_value_as_before(self):
+    real = Params.put_bool
+    self.car(brand="toyota", offroad=True)
+    for small in (False, True):
+      screen = self.screen(small, False, True)
+      for turned_to in (True, False):
+        stored_by = []
+
+        def put_bool(params, name, value, block=False, stored_by=stored_by, real=real, own=screen.widgets[BLENDFUL].params):
+          stored_by.append((name, value, own.writes[-1:] == [(name, value)]))
+          real(params, name, value, block)
+
+        del screen.widgets[BLENDFUL].params.writes[:]
+        with patch.object(Params, "put_bool", put_bool), \
+             patch("openpilot.sunnypilot.selfdrive.controls.lib.lane_correction.selection_lock", side_effect=AssertionError("locked")):
+          screen.press(BLENDFUL)
+        assert stored_by == [(BLENDFUL, turned_to, True)], "the widget's own write, and only that"
+        assert self.stored() == (turned_to, True)
 

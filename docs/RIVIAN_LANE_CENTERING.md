@@ -64,6 +64,8 @@ same steering frame. On a Rivian that never happens:
   change that would leave both on and saves nothing from that request. A screen and Sunnylink take
   turns at it: whichever turns one on reads the other setting and stores its own in one step that
   nothing else can get between, so two changes made at the same moment cannot both go through.
+  That step is the only time a screen stores either setting: a switch does not write its value a
+  second time after the press, so a remote change that lands right behind a press is not undone.
   Turning either off is never held up or refused for the other's sake, whatever model is selected,
   so both on can always be cleared from a screen or from Sunnylink.
 - **Checked on every steering frame.** The two features run in different processes that read their

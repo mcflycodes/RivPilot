@@ -1177,6 +1177,7 @@ class TestCommandExclusion(OpenpilotTestCase):
     # a hundred times a second. Lane centering comes on for a process that never ran Blendful. That process is then
     # replaced by one that has, publishing the same frame id, frame timestamp and curvature, whose first command
     # arrives with no statement of its own: nothing is added to any command of the second process.
+    assert os.environ.get("OPENPILOT_PREFIX"), "the sockets of this test are its own"
     controls, sm = make_controls(statements=False)
     sm.live = messaging.SubMaster(['modelV2'])
     processes = []
@@ -1205,6 +1206,14 @@ class TestCommandExclusion(OpenpilotTestCase):
         assert clean.poll() is None
         control_frame()
       assert sm['modelV2'].frameId == REUSED_FRAME and sm.live.recv_frame['modelV2'] > 0
+      # and it stays on, message after message, with not one control frame left out
+      sustained = []
+      deadline = time.monotonic() + 60
+      while len({log_time for log_time, _ in sustained}) < 40:
+        assert time.monotonic() < deadline and clean.poll() is None
+        sustained.append(control_frame())
+      assert all(correction > 0.0 for _, correction in sustained), "lane centering dropped out on a clean process's command"
+      assert len(sustained) > 100 and controls.lane_centering.active
       stop(clean)
       for _ in range(20):  # whatever it still had on the way
         control_frame()
@@ -1236,34 +1245,41 @@ class TestCommandExclusion(OpenpilotTestCase):
     assert not any(kept[0] == first for kept in held)
     assert any(kept[4] == int(LaneCorrection.blendful) for kept in controls.command_proofs._proofs), "its statements did arrive after"
 
-  def test_a_replay_that_gives_a_step_one_log_time_keeps_the_statement_naming_its_command(self):
-    from openpilot.selfdrive.test.process_replay.process_replay import retimed
-    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandProofs
-    sm = FakeSubMaster()
-    self.offset(sm)
-    command, said = sm.msgs['modelV2'].as_reader(), sm.msgs['modelDataV2SP'].as_reader()
-    other = messaging.new_message('drivingModelData').as_reader()
-    for blendful in (False, True):
-      about = said.as_builder()
-      about.modelDataV2SP.command.laneCorrection = "blendful" if blendful else "none"
-      out = retimed([about.as_reader(), command, other], 7_000_000_000)
-      assert [m.which() for m in out] == ['modelDataV2SP', 'modelV2', 'drivingModelData']
-      assert all(m.logMonoTime == 7_000_000_000 for m in out)
-      assert out[0].modelDataV2SP.command.logMonoTime == 7_000_000_000
-      proofs = CommandProofs()
-      proofs.add(out[0])
-      assert proofs.free_of_blendful(out[1].modelV2, out[1].logMonoTime) == (not blendful)
-    # one that named no message, or another one, is not made to name this one
-    for names in (0, command.logMonoTime - 1):
-      about = said.as_builder()
-      about.modelDataV2SP.command.logMonoTime = names
-      out = retimed([about.as_reader(), command], 7_000_000_000)
-      assert out[0].modelDataV2SP.command.logMonoTime == names
-      proofs = CommandProofs()
-      proofs.add(out[0])
-      assert not proofs.free_of_blendful(out[1].modelV2, out[1].logMonoTime)
-    # and a step with no command in it leaves its statement alone
-    assert retimed([said], 7_000_000_000)[0].modelDataV2SP.command.logMonoTime == command.logMonoTime
+  def test_a_long_replayed_run_from_each_runtime(self):
+    # What a chained replay feeds controlsd: each model frame's statement and command as the replay harness hands
+    # them on, both given the step's one log time (process_replay.StepTimes). Lane centering comes on and stays on,
+    # control frame after control frame, for a runtime that never ran Blendful, and adds nothing for one that has.
+    # A statement that was logged after its command is still not taken, on that frame only.
+    from openpilot.selfdrive.test.process_replay.process_replay import StepTimes
+    from openpilot.sunnypilot.modeld_v2.tests.test_command_statement import STOCK, TINYGRAD, ModelProcess, Settings
+    late_frame = 200
+    for runtime, blendful, corrected in ((STOCK, False, True), (TINYGRAD, False, True), (TINYGRAD, True, False)):
+      with self.subTest(runtime=runtime, blendful=blendful):
+        process = ModelProcess(runtime, settings=Settings(blendful=blendful, centering=not blendful))
+        controls, sm = make_controls(statements=False)
+        step_times = StepTimes()
+        on = 0
+        for frame in range(300):
+          set_model(sm, path_y=-0.3, stamped=False)
+          statement, published = process.frame(v_ego=V_EGO, center=0.3, command=0.0004,
+                                               model_v2_send=sm.msgs['modelV2'].as_reader().as_builder())
+          if frame == late_frame:
+            statement = statement.as_builder()
+            statement.logMonoTime = published.logMonoTime + 1
+            statement = statement.as_reader()
+          statement, published = step_times.retime([statement, published], 9_000_000_000 + frame * 50_000_000)
+          assert statement.logMonoTime == published.logMonoTime == 9_000_000_000 + frame * 50_000_000
+          controls.command_proofs.add(statement)
+          read(sm, published.as_builder())
+          for _ in range(5):
+            run(controls, 1)
+            if corrected and frame != late_frame:
+              assert controls.lane_centering.correction > 0.0, frame
+              on += 1
+            else:
+              assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active, frame
+        assert controls.lane_centering.active == corrected
+        assert on == (299 * 5 if corrected else 0)
 
 
 class TestThroughThePanda(OpenpilotTestCase):

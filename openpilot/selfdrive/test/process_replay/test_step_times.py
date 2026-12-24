@@ -1,0 +1,291 @@
+"""RivPilot: the replay harness gives every output of a step one log time. What the model process said about a
+command names the command by its log time, so the harness has to carry that over, and must not make a statement
+cover a command that controlsd would not have taken it for on the messages as they were published.
+
+Nothing here publishes anything: the messages are built and handed over directly."""
+import random
+import unittest
+from unittest import mock
+
+import openpilot.cereal.messaging as messaging
+from openpilot.selfdrive.test.process_replay.process_replay import StepTimes
+from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandHistory, CommandProofs, stamp_command
+
+NONE, BLENDFUL, UNKNOWN = "none", "blendful", "unknown"
+
+
+def command(log_time, frame=7, curvature=0.001):
+  msg = messaging.new_message('modelV2')
+  msg.logMonoTime = log_time
+  msg.modelV2.frameId = frame
+  msg.modelV2.timestampEof = frame * 50_000_000
+  msg.modelV2.action.desiredCurvature = curvature
+  return msg.as_reader()
+
+
+def statement(about, log_time=None, names=None, says=NONE, valid=True):
+  """What a model process says about that message: logged just before it and naming it, unless told otherwise."""
+  sp = messaging.new_message('modelDataV2SP')
+  sp.valid = valid
+  sp.logMonoTime = max(about.logMonoTime - 1, 0) if log_time is None else log_time
+  stamp_command(sp.modelDataV2SP, about.modelV2, about.logMonoTime if names is None else names, says == BLENDFUL, named=says != UNKNOWN)
+  return sp.as_reader()
+
+
+class Controls:
+  """controlsd's side: it takes in statements, and asks about the command it holds, which is the newest it read.
+  `forgets_nothing` is one that keeps every statement it ever read instead of the last few: what the statements
+  read so far say, with nothing lost to how many are kept."""
+  def __init__(self, forgets_nothing=False):
+    with mock.patch.object(lane_correction, "PROOFS_KEPT", 10**9 if forgets_nothing else lane_correction.PROOFS_KEPT):
+      self.proofs = CommandProofs()
+    self.holds, self.answers = None, []
+
+  def ask(self):
+    """One control frame. Before any command was read there is nothing to add to."""
+    self.answers.append(self.holds is not None and self.proofs.free_of_blendful(self.holds.modelV2, self.holds.logMonoTime))
+
+  def step(self, msgs, commands_first=False, lost=()):
+    """The outputs of one step, read in one of the orders controlsd can read them in. `lost` are statements it never
+    reads: it takes the newest one waiting each control frame."""
+    statements = [m for i, m in enumerate(msgs) if m.which() == 'modelDataV2SP' and i not in lost]
+    commands = [m for m in msgs if m.which() == 'modelV2']
+    if commands_first:
+      for m in commands:
+        self.holds = m
+        self.ask()
+    for m in statements:
+      self.proofs.add(m)
+    self.ask()
+    if not commands_first:
+      for m in commands:
+        self.holds = m
+        self.ask()
+    return self
+
+
+def accepted(*steps):
+  """What controlsd answers, ask by ask, for those steps as published."""
+  controls = Controls()
+  for msgs in steps:
+    controls.step(msgs)
+  return controls.answers
+
+
+def accepted_retimed(*steps, start=5_000_000_000, every=50_000_000, times=None):
+  """The same after the harness gave each step one log time."""
+  controls, step_times = Controls(), StepTimes()
+  for i, msgs in enumerate(steps):
+    controls.step(step_times.retime(msgs, times[i] if times else start + i * every))
+  return controls.answers
+
+
+class TestStepTimes(unittest.TestCase):
+  def test_a_step_keeps_the_statement_naming_its_command(self):
+    c = command(100)
+    other = messaging.new_message('drivingModelData').as_reader()
+    for says in (NONE, BLENDFUL, UNKNOWN):
+      out = StepTimes().retime([statement(c, says=says), c, other], 7_000_000_000)
+      assert [m.which() for m in out] == ['modelDataV2SP', 'modelV2', 'drivingModelData']
+      assert all(m.logMonoTime == 7_000_000_000 for m in out)
+      assert out[0].modelDataV2SP.command.logMonoTime == 7_000_000_000
+      assert out[0].modelDataV2SP.command.laneCorrection == says and out[0].valid
+      assert accepted(out) == [False, says == NONE] == accepted([statement(c, says=says), c])
+    assert accepted_retimed([statement(c, valid=False), c]) == [False, False], "what the statement's event says of itself is left alone"
+
+  def test_a_statement_logged_after_its_command_stays_late(self):
+    # statement at 101 about the command at 100: both get one log time, and it must not stop being late by that
+    c = command(100)
+    for log_time in (101, 100 + 10**9, 0):
+      with self.subTest(log_time=log_time):
+        step = [statement(c, log_time=log_time), c]
+        assert accepted(step) == [False, False]
+        out = StepTimes().retime(step, 200)
+        assert out[0].modelDataV2SP.command.logMonoTime == 0, "it names nothing afterwards"
+        assert accepted(out) == [False, False] == accepted_retimed(step)
+    # and beside one that was in time: on the messages as published the command is unknown, and it stays so
+    step = [statement(c), statement(c, log_time=101), c]
+    assert accepted(step) == [False, False] == accepted_retimed(step)
+    assert accepted([statement(c, log_time=100), c]) == [False, True] == accepted_retimed([statement(c, log_time=100), c]), "at the same time is in time"
+
+  def test_zero_log_times_name_nothing(self):
+    zero = command(0)
+    for step in ([statement(zero, log_time=5, names=0), zero],  # a command with no log time, a statement naming none
+                 [statement(zero, log_time=0, names=0), zero],
+                 [statement(command(100), names=0), command(100)],  # an older build's statement: it names no message
+                 [statement(command(100), log_time=0), command(100)]):  # a statement with no log time of its own
+      with self.subTest(step=[(m.which(), m.logMonoTime) for m in step]):
+        assert accepted(step) == [False, False]
+        out = StepTimes().retime(step, 200)
+        assert out[0].modelDataV2SP.command.logMonoTime == 0
+        assert accepted(out) == [False, False]
+    # the harness itself never gives a log time of zero: it refuses a step with outputs before any input was seen
+
+  def test_two_commands_in_one_step_are_never_told_apart_by_a_statement(self):
+    a, b = command(100), command(150)  # the same frame id, timestamp and curvature, published twice
+    for step, as_published in (([statement(a), a, b], [False, True, False]),  # nothing said about the second
+                               ([statement(a), a, statement(b, says=BLENDFUL), b], [False, True, False]),
+                               ([statement(a), statement(b), a, b], [False, True, True]),
+                               ([statement(a), a, command(150, frame=8)], [False, True, False])):
+      with self.subTest(step=[(m.which(), m.logMonoTime) for m in step]):
+        assert accepted(step) == as_published
+        out = StepTimes().retime(step, 200)
+        assert all(m.modelDataV2SP.command.logMonoTime == 0 for m in out if m.which() == 'modelDataV2SP')
+        assert accepted(out) == [False, False, False], "one log time for two commands: no statement says which it meant"
+    # two events with the very same log time: one message, as far as anything can tell, and still not kept
+    step = [statement(a), a, command(100)]
+    assert accepted_retimed(step) == [False, False, False]
+
+  def test_two_statements_about_one_command(self):
+    c = command(100)
+    for second, agree in ((statement(c), True), (statement(c, says=BLENDFUL), False), (statement(c, says=UNKNOWN), False),
+                          (statement(command(100, frame=8), names=100), False), (statement(c, valid=False), False)):
+      step = [statement(c), second, c]
+      assert accepted(step) == [False, agree] == accepted_retimed(step)
+
+  def test_a_command_that_reuses_a_log_time_or_goes_back_is_not_named(self):
+    a = command(100)
+    # an older log time: its statement names nothing afterwards, and the command is not covered
+    older = command(90, frame=8)
+    steps = ([statement(a), a], [statement(older), older])
+    assert accepted(*steps) == [False, True, True, False] == accepted_retimed(*steps)
+    # the same log time with other contents: as published its statement disagrees with the first one's, about the
+    # one message that log time names, and makes it unknown. It does the same afterwards, and covers neither
+    again = command(100, frame=8)
+    steps = ([statement(a), a], [statement(again), again])
+    assert accepted(*steps) == [False, True, False, False] == accepted_retimed(*steps)
+    # and with nothing said of its own it is simply not covered
+    steps = ([statement(a), a], [again])
+    assert accepted_retimed(*steps) == [False, True, True, False]
+
+  def test_a_statement_seen_before_its_command_is_not_taken_up_later(self):
+    # a first statement about a command arrives a step early and is dropped. A second one, with the command, must
+    # not stand alone for it: the two may have disagreed
+    c = command(100)
+    for early in (BLENDFUL, NONE):
+      steps = ([statement(c, says=early)], [statement(c), c])
+      assert accepted(*steps) == [False, False, early == NONE]
+      assert accepted_retimed(*steps) == [False, False, False]
+
+  def test_steps_given_one_log_time(self):
+    a, b = command(100), command(150)  # the same contents
+    first = [statement(a), a]
+    # a second command with the same contents in the same log time is the first one, as far as controlsd can tell,
+    # and the statement is already out: the replay stops
+    for second in ([b], [statement(b, says=BLENDFUL), b], [statement(b), b]):
+      with self.assertRaisesRegex(AssertionError, "log time and contents"):
+        accepted_retimed(first, second, times=[200, 200])
+    # with other contents it is simply not covered
+    other = command(150, frame=8)
+    assert accepted_retimed(first, [statement(other), other], times=[200, 200]) == [False, True, True, False]
+    # and in a later log time the same contents are another message
+    assert accepted_retimed(first, [b], times=[200, 201]) == [False, True, True, False]
+    assert accepted_retimed(first, [statement(b), b], times=[200, 201]) == [False, True, True, True]
+    assert accepted_retimed(first, [statement(b, says=BLENDFUL), b], times=[200, 201]) == [False, True, True, False]
+
+  def test_a_statement_that_arrives_a_step_after_its_command(self):
+    a = command(100)
+    first = [statement(a), a]
+    # on the messages as published it makes the command unknown: it was logged after it, or it disagrees
+    for late in (statement(a, log_time=101), statement(a, log_time=101, says=BLENDFUL), statement(a, says=BLENDFUL)):
+      assert accepted(first, [late]) == [False, True, False]
+      assert accepted_retimed(first, [late]) == [False, True, False]
+      step_times = StepTimes()
+      step_times.retime(first, 200)
+      out = step_times.retime([late], 300)
+      assert out[0].modelDataV2SP.command.logMonoTime == 200 and out[0].logMonoTime == 300, "still about that command, and late"
+    # in the same log time as its command it could not be kept late
+    with self.assertRaisesRegex(AssertionError, "logged after"):
+      accepted_retimed(first, [statement(a, log_time=101)], times=[200, 200])
+    # one that was in time is judged as published: the same again changes nothing, another makes it unknown
+    assert accepted_retimed(first, [statement(a)], times=[200, 200]) == [False, True, True] == accepted(first, [statement(a)])
+    assert accepted_retimed(first, [statement(a, says=BLENDFUL)], times=[200, 200]) == [False, True, False]
+    # and long after, it is about nothing that is still followed
+    steps = [first] + [[statement(command(100 + 10 * i, frame=7 + i)), command(100 + 10 * i, frame=7 + i)] for i in range(1, 8)]
+    step_times = StepTimes()
+    for i, step in enumerate(steps):
+      step_times.retime(step, 200 + i)
+    assert step_times.retime([statement(a, log_time=101)], 300)[0].modelDataV2SP.command.logMonoTime == 0
+
+  def test_a_step_with_no_command_names_nothing(self):
+    c = command(100)
+    out = StepTimes().retime([statement(c)], 200)
+    assert out[0].modelDataV2SP.command.logMonoTime == 0 and out[0].logMonoTime == 200
+    assert StepTimes().retime([], 200) == []
+    assert [m.logMonoTime for m in StepTimes().retime([messaging.new_message('drivingModelData').as_reader()], 200)] == [200]
+
+  def test_every_frame_of_a_long_run_is_carried_over(self):
+    # A model process as it publishes, frame after frame: every command is named by its own statement before and
+    # after, the Blendful ones are still Blendful, and nothing is said for a frame that said nothing
+    for blendful_from in (None, 0, 700):
+      history, step_times, controls, original = CommandHistory(), StepTimes(), Controls(), Controls()
+      expected = []
+      for frame in range(2000):
+        if blendful_from is not None and frame >= blendful_from:
+          history.note(True, 0.0)
+        c = command(1_000_000_000 + frame * 50_000_000, frame=frame, curvature=0.0001 * (frame % 50))
+        says = UNKNOWN if frame % 97 == 96 else BLENDFUL if history.blendful else NONE
+        step = [statement(c, says=says), c]
+        original.step(step)
+        controls.step(step_times.retime(step, 9_000_000_000 + frame * 50_000_000))
+        expected += [frame > 0 and says == NONE and (frame - 1) % 97 != 96 and (blendful_from is None or frame - 1 < blendful_from),
+                     says == NONE]
+      # the first answer of each pair is for the command before, asked again once this frame's statement was read
+      assert controls.answers == original.answers
+      assert controls.answers[1::2] == expected[1::2]
+      assert sum(controls.answers[1::2]) == (0 if blendful_from == 0 else len([f for f in range(blendful_from or 2000) if f % 97 != 96]))
+
+  def test_giving_steps_one_log_time_never_accepts_what_was_rejected_as_published(self):
+    # Anything a model process could send, and worse: late, early, doubled, disagreeing and misnamed statements,
+    # commands that repeat contents or log times, zero log times, several commands in a step, steps given the same
+    # log time, statements controlsd never reads, either reading order. Ask for ask, controlsd may only accept
+    # after the harness what the statements it had read by then said of that command as published. That side is
+    # one that forgets no statement: keeping only the last few can lose a good one, which proves nothing here.
+    asks = accepted_after = accepted_before = stopped = 0
+    for seed in range(600):
+      rng = random.Random(seed)
+      original, controls, step_times = Controls(forgets_nothing=True), Controls(), StepTimes()
+      clock, given, late = 1_000, 5_000_000_000, []
+      history = []  # commands so far
+      for _ in range(40):
+        given += rng.choice([0, 1] + [50_000_000] * 10)
+        statements, commands = late, []
+        late = []
+        for _ in range(rng.choice((1, 1, 1, 1, 1, 0, 2))):
+          clock += rng.randint(1, 60)
+          log_time = rng.choice([clock] * 12 + [0, history[-1].logMonoTime if history else clock, clock - rng.randint(1, 200)])
+          c = command(max(log_time, 0), frame=rng.choice((7, 8, len(history), len(history), len(history))), curvature=rng.choice((0.001, 0.001, 0.002)))
+          for _ in range(rng.choice((1, 1, 1, 1, 0, 2))):
+            about = c if rng.random() < 0.9 else command(c.logMonoTime, frame=9)
+            names = rng.choice([None] * 12 + [0, clock + 5, history[-1].logMonoTime if history else 0])
+            said = statement(about, log_time=rng.choice([max(c.logMonoTime - 1, 0)] * 10 + [c.logMonoTime, c.logMonoTime + 1, 0]), names=names,
+                             says=rng.choice((NONE, NONE, NONE, NONE, BLENDFUL, UNKNOWN)), valid=rng.random() < 0.95)
+            (late if rng.random() < 0.08 else statements).append(said)
+          if history and rng.random() < 0.05:  # one more about an earlier command
+            statements.append(statement(rng.choice(history[-3:]), log_time=rng.choice((None, clock)), says=rng.choice((NONE, BLENDFUL))))
+          commands.append(c)
+          history.append(c)
+        step = statements + commands
+        if rng.random() < 0.1:
+          rng.shuffle(step)
+        commands_first = rng.random() < 0.2
+        lost = {i for i in range(len(step)) if rng.random() < 0.05}
+        try:
+          retimed = step_times.retime(step, given)
+        except AssertionError:
+          stopped += 1
+          break
+        before, after = len(original.answers), len(controls.answers)
+        original.step(step, commands_first, lost)
+        controls.step(retimed, commands_first, lost)
+        assert before == after and len(original.answers) == len(controls.answers)
+        for was, now in zip(original.answers[before:], controls.answers[after:], strict=True):
+          assert was or not now, f"seed {seed}: accepted after the harness what was rejected as published"
+        assert all(m.logMonoTime == given for m in retimed)
+      asks += len(controls.answers)
+      accepted_after += sum(controls.answers)
+      accepted_before += sum(original.answers)
+    # the comparison is not an empty one: plenty is accepted on both sides, and some replays were stopped
+    counts = (asks, accepted_after, accepted_before, stopped)
+    assert asks > 30000 and accepted_after > 5000 and accepted_before >= accepted_after and 20 < stopped < 300, counts

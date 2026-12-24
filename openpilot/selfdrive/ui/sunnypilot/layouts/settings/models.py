@@ -106,6 +106,7 @@ class ModelsLayout(Widget):
     self._blendful_desc = tr("Adds a gentle nudge toward lane center on top of the model's own steering, stronger when lane lines are clear." +
                              " Yields around obstacles. Not available with the Default model.")
     self.blendful_toggle = toggle_item_sp(tr("Blendful (Alpha)"), self._blendful_desc, param="Blendful", callback=self._blendful_pressed)
+    lane_correction.only_through_press(self.blendful_toggle.action_item.toggle)
 
     self.camera_offset = option_item_sp(tr("Adjust Camera Offset"), "CameraOffset", -35, 35,
                                         tr("Virtually shift camera's perspective to move model's center to Left(+ values) or Right (- values)"),
@@ -117,8 +118,8 @@ class ModelsLayout(Widget):
                   self.camera_offset]
 
   def _blendful_pressed(self, state: bool):
-    # Called before the switch stores its value. On a Rivian a press that may not go through is taken back here,
-    # so what is stored is what was stored before
+    # On a Rivian this stores the value, and the switch's own write is dropped. A press that may not go through
+    # is taken back here, so what is stored is what was stored before
     shown = lane_correction.press("Blendful", state)
     if shown != state:
       self.blendful_toggle.action_item.set_state(shown)
