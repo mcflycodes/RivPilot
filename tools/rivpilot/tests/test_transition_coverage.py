@@ -72,12 +72,13 @@ class TestTransitionCoverage(unittest.TestCase):
           changed = deepcopy(workflow)
           del changed["jobs"][job]
           self.assertRejected(name, changed, "missing jobs")
-          changed = deepcopy(workflow)
-          changed["jobs"][job]["steps"][0]["with"] = {"ref": "main"}
-          self.assertRejected(name, changed, "check out the event revision")
           for key, value, reason in (
             ("name", "other", "must report"),
             ("if", False, "must not set if"),
+            ("needs", "some_other_job", "must not set needs"),
+            ("strategy", {"matrix": {"os": ["ubuntu-latest"]}}, "must not set strategy"),
+            ("uses", "./.github/workflows/docs.yaml", "must not set uses"),
+            ("concurrency", "shared", "must not set concurrency"),
             ("continue-on-error", True, "must not set continue-on-error"),
             ("permissions", "write-all", "must not set permissions"),
             ("steps", [{"run": "true"}], "must run"),
@@ -85,6 +86,78 @@ class TestTransitionCoverage(unittest.TestCase):
             changed = deepcopy(workflow)
             changed["jobs"][job][key] = value
             self.assertRejected(name, changed, reason)
+
+  def test_checkout_inputs_and_later_checkouts(self):
+    for name, workflow in self.workflows.items():
+      for job in cw.REQUIRED_JOBS[name]:
+        for inputs in ({"ref": "main"}, {"repository": "other/repo"}, {"path": "other"}, {"REF": "main"}, None, [], "ref: main", 1):
+          with self.subTest(name=name, job=job, inputs=inputs):
+            changed = deepcopy(workflow)
+            steps = changed["jobs"][job]["steps"]
+            steps[0]["with"] = inputs
+            self.assertRejected(name, changed, "check out the event revision")
+            steps[0] = workflow["jobs"][job]["steps"][0]
+            steps.insert(1, {"uses": "actions/checkout@v7", "with": inputs})
+            self.assertRejected(name, changed, "later checkout")
+        changed = deepcopy(workflow)
+        changed["jobs"][job]["steps"].append({"uses": "Actions/Checkout@v4", "with": {"ref": "main"}})
+        self.assertRejected(name, changed, "later checkout")
+
+  def test_only_exact_upstream_checkouts(self):
+    for name, job in (("docs.yaml", "docs"), ("tests.yaml", "process_replay")):
+      workflow = self.workflows[name]
+      for key, value in (("with", None), ("if", "always()"), ("if", "github.repository == 'sunnypilot/sunnypilot'"),
+                         ("repository", "other/repo"), ("path", "."), ("ref", "main"), ("ssh-key", "")):
+        with self.subTest(name=name, key=key, value=value):
+          changed = deepcopy(workflow)
+          steps = changed["jobs"][job]["steps"]
+          checkout = next(step for step in steps[1:] if step.get("uses") == "actions/checkout@v7")
+          target = checkout if key in ("if", "with") else checkout["with"]
+          target[key] = value
+          self.assertRejected(name, changed, "later checkout")
+      changed = deepcopy(workflow)
+      steps = changed["jobs"][job]["steps"]
+      steps.append(next(step for step in steps[1:] if step.get("uses") == "actions/checkout@v7"))
+      self.assertRejected(name, changed, "later checkout")
+
+  def test_execution_overrides(self):
+    for name, workflow in self.workflows.items():
+      for job in (None, *cw.REQUIRED_JOBS[name]):
+        changed = deepcopy(workflow)
+        target = changed if job is None else changed["jobs"][job]
+        target["defaults"] = {"run": {"shell": "true {0}"}}
+        self.assertRejected(name, changed, "defaults")
+    for key, value in (("shell", "true {0}"), ("working-directory", "elsewhere")):
+      changed = deepcopy(self.workflows["rivpilot.yaml"])
+      changed["jobs"]["rivian"]["steps"][-1][key] = value
+      self.assertRejected("rivpilot.yaml", changed, key)
+
+  def test_required_scripts(self):
+    for job, command in (("unit_tests", "tools/op.sh build"), ("build_release", "tools/release/check-dirty.sh")):
+      changed = deepcopy(self.workflows["tests.yaml"])
+      steps = changed["jobs"][job]["steps"]
+      step = next(step for step in steps if step.get("run") == command)
+      steps.remove(step)
+      self.assertRejected("tests.yaml", changed, f"must run {command!r}")
+    workflow = self.workflows["rivpilot.yaml"]
+    script = workflow["jobs"]["rivian"]["steps"][-1]["run"]
+    paths = [line for line in script.splitlines() if line.strip().startswith(("opendbc_repo/", "openpilot/"))]
+    self.assertEqual(len(paths), 5)
+    for line in paths:
+      with self.subTest(path=line):
+        changed = deepcopy(workflow)
+        changed["jobs"]["rivian"]["steps"][-1]["run"] = script.replace(line, "")
+        self.assertRejected("rivpilot.yaml", changed, "rivian must run")
+    workflow["jobs"]["rivian"]["steps"][-1]["run"] = "exit 0\n" + script
+    self.assertRejected("rivpilot.yaml", workflow, "rivian must run")
+
+  def test_concurrency_isolation(self):
+    for name, workflow in self.workflows.items():
+      for key, value in (("group", "shared"), ("group", workflow["concurrency"]["group"].replace("github.run_id", "github.ref")),
+                         ("cancel-in-progress", False)):
+        changed = deepcopy(workflow)
+        changed["concurrency"][key] = value
+        self.assertRejected(name, changed, "concurrency")
 
   def test_guarded_or_nonblocking_steps(self):
     workflow = self.workflows["tests.yaml"]
@@ -94,7 +167,7 @@ class TestTransitionCoverage(unittest.TestCase):
 
     workflow = self.workflows["rivpilot.yaml"]
     workflow["jobs"]["checks"]["steps"][-1]["if"] = "github.event_name == 'push'"
-    self.assertRejected("rivpilot.yaml", workflow, "must run 'python tools/test_runner.py tools/rivpilot'")
+    self.assertRejected("rivpilot.yaml", workflow, "python tools/test_runner.py tools/rivpilot")
 
   def test_permissions_and_upstream_push_guards(self):
     for name, workflow in self.workflows.items():
