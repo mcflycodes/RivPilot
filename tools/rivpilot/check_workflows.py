@@ -44,6 +44,25 @@ RIVIAN_TESTS = ACTIVATE + r"""python tools/test_runner.py -v \
   openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py \
   openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py"""
 
+RADAR_COMMAND = ACTIVATE + "python tools/rivpilot/radar_evidence.py"
+RADAR_VERIFY = {
+  "name": "Verify repeatable native radar reports",
+  "env": {"SOURCE_SHA": "${{ github.event.pull_request.head.sha || github.sha }}"},
+  "run": RADAR_COMMAND + "\n",
+}
+RADAR_FILES = ("manifest.json", "radar_fallback_short_gap_braking.json", "radar_fallback_short_gap_hard_braking.json",
+               "radar_fallback_stopped_40mph.json", "radar_fallback_optimistic_launch.json")
+RADAR_UPLOAD = {
+  "name": "Retain synthetic radar evidence",
+  "uses": "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9",
+  "with": {
+    "name": "radar-evidence-${{ github.run_id }}-${{ github.run_attempt }}",
+    "retention-days": 3,
+    "if-no-files-found": "error",
+    "path": "".join("${{ runner.temp }}/radar-evidence/" + name + "\n" for name in RADAR_FILES),
+  },
+}
+
 # Each job ID maps to its status name followed by the required scripts in execution order.
 REQUIRED_JOBS = {
   "tests.yaml": {
@@ -65,7 +84,7 @@ REQUIRED_JOBS = {
     "opendbc": ("opendbc ./test.sh", "./test.sh"),
     "safety": ("opendbc safety", "./opendbc/safety/tests/test.sh"),
     "mutation": ("opendbc safety mutation", "source setup.sh\npython opendbc/safety/tests/mutation.py"),
-    "rivian": ("rivian", "tools/op.sh build", RIVIAN_TESTS),
+    "rivian": ("rivian", "tools/op.sh build", RIVIAN_TESTS, RADAR_COMMAND),
   },
 }
 
@@ -286,7 +305,14 @@ def check_coverage(name: str, workflow: dict) -> list[str]:
     for key in ("if", "needs", "strategy", "continue-on-error", "permissions", "uses", "defaults", "concurrency"):
       if key in spec:
         problems.append(f"{name}: {job} must not set {key}")
-    problems += check_steps(name, job, spec.get("steps") or [], commands)
+    steps = spec.get("steps") or []
+    problems += check_steps(name, job, steps, commands)
+    if job == "rivian":
+      if spec.get("runs-on") != "ubuntu-24.04":
+        problems.append(f"{name}: rivian requires standard Linux x64")
+      uploads = [s for s in steps if str(s.get("uses", "")).strip().lower().startswith("actions/upload-artifact")]
+      if steps[-2:] != [RADAR_VERIFY, RADAR_UPLOAD] or uploads != [RADAR_UPLOAD]:
+        problems.append(f"{name}: rivian must verify and retain only the synthetic radar evidence")
   return problems
 
 

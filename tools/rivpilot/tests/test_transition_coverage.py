@@ -14,6 +14,10 @@ def load(name: str) -> dict:
   return workflow
 
 
+def rivian_tests(workflow):
+  return next(s for s in workflow["jobs"]["rivian"]["steps"] if s.get("run", "").rstrip() == cw.RIVIAN_TESTS)
+
+
 class TestTransitionCoverage(unittest.TestCase):
   def setUp(self):
     self.workflows = {name: load(name) for name in ("tests.yaml", "docs.yaml", "rivpilot.yaml")}
@@ -129,7 +133,7 @@ class TestTransitionCoverage(unittest.TestCase):
         self.assertRejected(name, changed, "defaults")
     for key, value in (("shell", "true {0}"), ("working-directory", "elsewhere")):
       changed = deepcopy(self.workflows["rivpilot.yaml"])
-      changed["jobs"]["rivian"]["steps"][-1][key] = value
+      rivian_tests(changed)[key] = value
       self.assertRejected("rivpilot.yaml", changed, key)
 
   def test_required_scripts(self):
@@ -140,15 +144,42 @@ class TestTransitionCoverage(unittest.TestCase):
       steps.remove(step)
       self.assertRejected("tests.yaml", changed, f"must run {command!r}")
     workflow = self.workflows["rivpilot.yaml"]
-    script = workflow["jobs"]["rivian"]["steps"][-1]["run"]
+    script = rivian_tests(workflow)["run"]
     paths = [line for line in script.splitlines() if line.strip().startswith(("opendbc_repo/", "openpilot/"))]
     self.assertEqual(len(paths), 5)
     for line in paths:
       with self.subTest(path=line):
         changed = deepcopy(workflow)
-        changed["jobs"]["rivian"]["steps"][-1]["run"] = script.replace(line, "")
+        rivian_tests(changed)["run"] = script.replace(line, "")
         self.assertRejected("rivpilot.yaml", changed, "rivian must run")
-    workflow["jobs"]["rivian"]["steps"][-1]["run"] = "exit 0\n" + script
+    rivian_tests(workflow)["run"] = "exit 0\n" + script
+    self.assertRejected("rivpilot.yaml", workflow, "rivian must run")
+
+  def test_radar_evidence(self):
+    workflow = self.workflows["rivpilot.yaml"]
+    for index, key, value, reason in (
+      (-2, "if", False, "propagate failures"),
+      (-2, "continue-on-error", True, "propagate failures"),
+      (-2, "env", {}, "synthetic radar evidence"),
+      (-1, "if", "always()", "synthetic radar evidence"),
+      (-1, "continue-on-error", True, "synthetic radar evidence"),
+      (-1, "uses", "actions/upload-artifact@main", "synthetic radar evidence"),
+    ):
+      with self.subTest(index=index, key=key):
+        changed = deepcopy(workflow)
+        changed["jobs"]["rivian"]["steps"][index][key] = value
+        self.assertRejected("rivpilot.yaml", changed, reason)
+    for key, value in (("path", "**/*.json"), ("retention-days", 90), ("if-no-files-found", "warn")):
+      changed = deepcopy(workflow)
+      changed["jobs"]["rivian"]["steps"][-1]["with"][key] = value
+      self.assertRejected("rivpilot.yaml", changed, "synthetic radar evidence")
+    changed = deepcopy(workflow)
+    changed["jobs"]["rivian"]["runs-on"] = "ubuntu-24.04-arm"
+    self.assertRejected("rivpilot.yaml", changed, "standard Linux x64")
+    changed = deepcopy(workflow)
+    changed["jobs"]["rivian"]["steps"].insert(1, {"uses": "actions/upload-artifact@v7", "with": {"path": "."}})
+    self.assertRejected("rivpilot.yaml", changed, "synthetic radar evidence")
+    del workflow["jobs"]["rivian"]["steps"][-2:]
     self.assertRejected("rivpilot.yaml", workflow, "rivian must run")
 
   def test_concurrency_isolation(self):

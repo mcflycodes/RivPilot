@@ -105,3 +105,21 @@ jobs:
           opendbc_repo/opendbc/sunnypilot/car/tests/test_has_bsm.py \
           openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py \
           openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py
+    - name: Verify repeatable native radar reports
+      env:
+        SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        source .venv/bin/activate
+        python tools/rivpilot/radar_evidence.py
+    - name: Retain synthetic radar evidence
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      with:
+        name: radar-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+        retention-days: 3
+        if-no-files-found: error
+        path: |
+          ${{ runner.temp }}/radar-evidence/manifest.json
+          ${{ runner.temp }}/radar-evidence/radar_fallback_short_gap_braking.json
+          ${{ runner.temp }}/radar-evidence/radar_fallback_short_gap_hard_braking.json
+          ${{ runner.temp }}/radar-evidence/radar_fallback_stopped_40mph.json
+          ${{ runner.temp }}/radar-evidence/radar_fallback_optimistic_launch.json
