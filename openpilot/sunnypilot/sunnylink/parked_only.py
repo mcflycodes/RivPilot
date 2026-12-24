@@ -67,6 +67,10 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
   "LateralManeuverMode": [_PARKED],
 }
 
+# Every writer of these settings needs its own fresh, valid device state that says parked. This includes both
+# switches as well as lane centering's seven tuning values, whether the write is remote or a backup restore.
+PARKED_EVIDENCE_KEYS = frozenset((*LANE_CENTERING_TUNING_KEYS, *LANE_CORRECTION_KEYS))
+
 
 class RemoteWriteRefused(Exception):
   pass
@@ -288,8 +292,8 @@ class DeviceStateSeen:
 
 
 def _device_parked(device: Callable[[], tuple[bool, float] | None] | None) -> bool:
-  """For lane centering's own settings: the writer's own device state is valid, no older than PARKED_FRESH and
-  says no drive has started. A writer with none to show, or whose look at it fails, has no such evidence."""
+  """For PARKED_EVIDENCE_KEYS: the writer's own device state is valid, no older than PARKED_FRESH and says no drive
+  has started. A writer with none to show, or whose look at it fails, has no such evidence."""
   try:
     return device is not None and parked_by_device(device())
   except Exception:
@@ -298,7 +302,7 @@ def _device_parked(device: Callable[[], tuple[bool, float] | None] | None) -> bo
 
 def _stopped(key: str, saved: str, params, rules: ParkedRules | None, started: Callable[[], bool | None]) -> RemoteWriteRefused:
   """What a request is told when it stops part way because the car is no longer known to be parked."""
-  if key in LANE_CENTERING_TUNING_KEYS and not _refused_now([key], params, rules, started):
+  if key in PARKED_EVIDENCE_KEYS and not _refused_now([key], params, rules, started):
     return RemoteWriteRefused(f"refused: no device state from the last {PARKED_FRESH:g} seconds says the car is still parked; " +
                               f"saved: {saved}; not saved from {key} on")
   return RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
@@ -359,22 +363,24 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   On any other car the request is written as it came, in its own order. A settings write asks for this. A backup
   restore does not: it puts back what the backup holds, and both on then runs neither.
 
-  Lane centering's own settings (LANE_CENTERING_TUNING_KEYS: everything it reads but its main switch) are stored
-  the same way by every caller and on every car: the drive state checked last of all and straight before the
-  write, and the setting counted as saved only once it has been read back from the store as the bytes written
-  (lane_correction.store_value). One that did not land, or that the store could not write at all, stops the
-  request there, with what was saved before it reported: it is never passed over in silence with the request
-  answered as saved. One that could not be read back is neither saved nor not saved, as above.
+  PARKED_EVIDENCE_KEYS (lane centering's seven own settings and both lane correction switches) are stored the same
+  way by every caller and on every car: the drive state checked last of all and straight before the write, and the
+  setting counted as saved only once it has been read back from the store as the bytes written. On a Rivian a
+  settings write of a switch keeps the one-at-a-time path above; every other protected write uses
+  lane_correction.store_value, including a backup that intentionally restores both switches on. One that did not
+  land, or that the store could not write at all, stops the request there, with what was saved before it reported:
+  it is never passed over in silence with the request answered as saved. One that could not be read back is
+  neither saved nor not saved, as above.
   They also need the parked evidence a settings screen needs: `device`, the writer's own device state, valid, no
   older than PARKED_FRESH and saying no drive has started (lane_correction.parked_by_device). The stored parked
   record still reads parked at the start of a drive, and `started` says nothing of how old or how valid what it
   goes by is. Without that evidence a request that names one of them is refused whole, and it is asked again
   last of all before each of them is written. A writer that passes no `device` stores none of them."""
   check_remote_write(items, params, rules, source, started)
-  tuning = [key for key in items if key in LANE_CENTERING_TUNING_KEYS]
-  if tuning and not _device_parked(device):
-    cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(tuning)}")
-    raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(tuning)} can only change while parked, and no device state " +
+  protected = [key for key in items if key in PARKED_EVIDENCE_KEYS]
+  if protected and not _device_parked(device):
+    cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(protected)}")
+    raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(protected)} can only change while parked, and no device state " +
                              f"from the last {PARKED_FRESH:g} seconds says the car is parked")
   # asked only of a request that names one of the two: any other is written as it always was, on every car
   inputs = DeviceRuleInputs(params)
@@ -389,7 +395,7 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   for key, value in items.items():
     def parked(key=key) -> bool:
       # the stored record and what the writer was told first, the writer's own device state last
-      return not _refused_now([key], params, rules, started) and (key not in LANE_CENTERING_TUNING_KEYS or _device_parked(device))
+      return not _refused_now([key], params, rules, started) and (key not in PARKED_EVIDENCE_KEYS or _device_parked(device))
 
     if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
@@ -410,15 +416,15 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
         _not_confirmed(source, key, saved, unconfirmed)
       if not parked():
         cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
-        raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+        raise _stopped(key, saved, params, rules, started)
       cloudlog.warning(f"{source}.parked_only: {other(key)} is on or being changed, or {key} was not stored, stopped before {key}")
       raise RemoteWriteRefused(f"refused: {other(key)} was turned on during the request, the settings were busy, or {key} " +
                                f"could not be stored; saved: {saved}; not saved from {key} on")
-    if (rivian and key in LANE_CORRECTION_KEYS) or key in LANE_CENTERING_TUNING_KEYS:
-      # turning one of the two off: an ordinary write, never refused for the other's sake, and counted as saved only
-      # once it is read back off. The store does not say when a write failed. One of lane centering's own settings:
-      # the same, with the value read back as the bytes written
-      outcome = turn_off(params, key, parked) if key in LANE_CORRECTION_KEYS else store_value(params, key, value, parked)
+    if (rivian and key in LANE_CORRECTION_KEYS) or key in PARKED_EVIDENCE_KEYS:
+      # A Rivian settings write turning a switch off keeps its ordinary write. Every other protected value,
+      # switches in a backup included, is written and read back as its own bytes. The store does not say when a
+      # write failed, so none is counted as saved until its actual value has been read back.
+      outcome = turn_off(params, key, parked) if rivian and key in LANE_CORRECTION_KEYS else store_value(params, key, value, parked)
       if outcome == CONFIRMED:
         written.append(key)
         continue

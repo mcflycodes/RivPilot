@@ -312,11 +312,12 @@ class TestOneLaneCorrection(OpenpilotTestCase):
     params.put_bool("IsOffroad", True, block=True)
     params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
     written: list[str] = []
-    parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, params, schema_rules(), "test", written)
+    parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, params, schema_rules(), "test", written,
+                              device=just_parked)
     assert written == ["Blendful", "LaneCenteringEnabled"]
     with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved"):
       parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, params, schema_rules(), "test", [],
-                                one_lane_correction=True)
+                                one_lane_correction=True, device=just_parked)
 
   def test_a_restored_backup_with_both_on_is_kept_as_it_is_and_selects_neither(self):
     from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
@@ -324,6 +325,9 @@ class TestOneLaneCorrection(OpenpilotTestCase):
     manager.params = Params()
     manager.params.put_bool("IsOffroad", True, block=True)
     manager.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    patcher = mock.patch.object(backup_manager, "DeviceStateSeen", device_seen_as(just_parked()))
+    patcher.start()
+    self.addCleanup(patcher.stop)
     manager._apply_config({"Blendful": _b64("1"), "LaneCenteringEnabled": _b64("1"), "LongitudinalPersonality": _b64("2")})
     assert manager.params.get("Blendful") is True and manager.params.get("LaneCenteringEnabled") is True
     assert manager.params.get("LongitudinalPersonality") == 2, "the rest of the backup is not held up"
@@ -464,6 +468,140 @@ class TestBackupRestore(OpenpilotTestCase):
     with mock.patch.object(backup_manager, "DeviceStateSeen", device_seen_as(None, made)):
       manager._apply_config({"LongitudinalPersonality": _b64("1"), "Mads": _b64("0")})
     assert made == [] and manager.params.get("LongitudinalPersonality") == 1 and manager.params.get("Mads") is False
+
+
+class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
+  """A switch restore uses the manager's real DeviceStateSeen and SubMaster path, with messages supplied here."""
+
+  def setup_method(self):
+    self.manager = BackupManagerSP.__new__(BackupManagerSP)
+    self.params = self.manager.params = Params()
+    self.params.put_bool("IsOffroad", True, block=True)  # as it still reads at the start of a drive
+    self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    self._sub_master = messaging.SubMaster
+    self._new_subscriber()
+    factory = mock.patch.object(parked_only.messaging, "SubMaster", return_value=self.sm)
+    self.sub_master = factory.start()
+    self.addCleanup(factory.stop)
+    wait = mock.patch.object(backup_manager, "DEVICE_STATE_WAIT", 0.0)
+    wait.start()
+    self.addCleanup(wait.stop)
+
+  def _new_subscriber(self):
+    self.sm = self._sub_master(["deviceState"])
+    update = mock.patch.object(self.sm, "update")  # only the messages below arrive
+    update.start()
+    self.addCleanup(update.stop)
+    if hasattr(self, "sub_master"):
+      self.sub_master.return_value = self.sm
+
+  def receive(self, started=False, valid=True, ago=0.0):
+    msg = messaging.new_message("deviceState")
+    msg.valid = valid
+    msg.deviceState.started = started
+    self.sm.update_msgs(time.monotonic() - ago, [msg.as_reader()])
+
+  def test_absent_invalid_stale_and_started_states_refuse_a_mixed_restore_whole(self):
+    fresh = lane_correction.PARKED_FRESH
+    for name, state in (("absent", None), ("invalid", (False, False, 0.0)), ("stale", (False, True, fresh + 0.5)),
+                        ("started", (True, True, 0.0))):
+      for key in lane_correction.KEYS:
+        with self.subTest(name=name, key=key):
+          self._new_subscriber()
+          if state is not None:
+            started, valid, ago = state
+            self.receive(started=started, valid=valid, ago=ago)
+          self.params.remove(key)
+          self.params.remove("LongitudinalPersonality")
+          with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {key} can only change while parked"):
+            self.manager._apply_config({"LongitudinalPersonality": _b64("2"), key: _b64("0")})
+          assert self.params.get(key) is None and self.params.get("LongitudinalPersonality") is None
+
+  def test_a_drive_started_during_a_mixed_restore_stops_before_the_next_switch(self):
+    real_put = Params.put
+    for first, second in (lane_correction.KEYS, tuple(reversed(lane_correction.KEYS))):
+      with self.subTest(first=first, second=second):
+        self._new_subscriber()
+        self.receive()
+        for key in (*lane_correction.KEYS, "LongitudinalPersonality", "Mads"):
+          self.params.remove(key)
+
+        def put_then_start(params, key, value, block=False, after=first):
+          real_put(params, key, value, block)
+          if key == after:
+            self.receive(started=True)
+
+        config = {"LongitudinalPersonality": _b64("2"), first: _b64("1"), second: _b64("1"), "Mads": _b64("0")}
+        with mock.patch.object(Params, "put", put_then_start), \
+             self.assertRaisesRegex(RemoteWriteRefused, f"saved: LongitudinalPersonality, {first}; not saved from {second} on"):
+          self.manager._apply_config(config)
+        assert self.params.get("LongitudinalPersonality") == 2
+        assert self.params.get(first) is True and self.params.get(second) is None
+        assert self.params.get("Mads") is None
+
+  def test_a_drive_started_while_preparing_a_switch_write_is_seen_before_the_store(self):
+    real_cast = Params.python2cpp
+    for key in lane_correction.KEYS:
+      with self.subTest(key=key):
+        self._new_subscriber()
+        self.receive()
+        self.params.remove(key)
+
+        def cast_then_start(params, *args, target=key):
+          made = real_cast(params, *args)
+          if args[-1] == target:
+            self.receive(started=True)
+          return made
+
+        with mock.patch.object(Params, "python2cpp", cast_then_start), mock.patch.object(Params, "put") as put, \
+             self.assertRaisesRegex(RemoteWriteRefused, f"says the car is still parked; saved: nothing; not saved from {key} on"):
+          self.manager._apply_config({key: _b64("1")})
+        put.assert_not_called()
+        assert self.params.get(key) is None
+
+  def test_a_dropped_switch_write_is_not_restored_and_stops_the_request(self):
+    real_put = Params.put
+    for key in lane_correction.KEYS:
+      for value in (True, False):
+        with self.subTest(key=key, value=value):
+          self.receive()
+          self.params.remove(key)
+          self.params.remove("Mads")
+
+          def dropping(params, name, new, block=False, dropped=key):
+            if name != dropped:
+              real_put(params, name, new, block)
+
+          encoded = _b64("1" if value else "0")
+          with mock.patch.object(Params, "put", dropping), \
+               self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
+            self.manager._apply_config({key: encoded, "Mads": _b64("0")})
+          assert self.params.get(key) is None and self.params.get("Mads") is None
+          self.manager._apply_config({key: encoded, "Mads": _b64("0")})
+          assert self.params.get(key) is value and self.params.get("Mads") is False
+
+  def test_valid_both_on_backup_is_read_back_and_kept_both_on(self):
+    self.receive(ago=lane_correction.PARKED_FRESH / 2)
+    read_back = lane_correction.read_back_value
+    confirmed = []
+
+    def reading(params, key, written, wait=lane_correction.WRITER_WAIT):
+      outcome = read_back(params, key, written, wait)
+      if key in lane_correction.KEYS:
+        confirmed.append((key, written, outcome))
+      return outcome
+
+    config = {"Blendful": _b64("1"), "LaneCenteringEnabled": _b64("1"), "LongitudinalPersonality": _b64("2")}
+    with mock.patch.object(lane_correction, "read_back_value", reading), \
+         mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("restore must not select")), \
+         mock.patch.object(parked_only, "turn_off", side_effect=AssertionError("restore must not select")):
+      self.manager._apply_config(config)
+    assert confirmed == [(key, b"1", lane_correction.CONFIRMED) for key in lane_correction.KEYS]
+    assert self.params.get("Blendful") is True and self.params.get("LaneCenteringEnabled") is True
+    assert self.params.get("LongitudinalPersonality") == 2
+    assert lane_correction.in_conflict(self.params)
+    assert not lane_correction.centering_selected(self.params)
+    assert not lane_correction.blendful_selected(self.params, "rivian")
 
 
 class TestLaneCenteringSettingsAreReadBack(OpenpilotTestCase):

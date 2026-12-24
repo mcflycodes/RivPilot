@@ -327,6 +327,10 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
   def setup_method(self):
     self.params = Params()
     self.params.put_bool("IsOffroad", True, block=True)
+    self.device: list = [(False, 0.0)]
+    patcher = mock.patch.object(sunnylinkd, "device_state", lambda: self.device[0])
+    patcher.start()
+    self.addCleanup(patcher.stop)
 
   def _car(self, brand, this_drive=False):
     self.params.put("CarParamsPersistent", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
@@ -404,6 +408,41 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
         self._save(**{key: False})
         expected = (False, stored[1]) if key == "Blendful" else (stored[0], False)
         assert self._stored() == expected
+
+  def test_switches_need_fresh_valid_parked_device_state(self):
+    self._car("rivian")
+    fresh = lane_correction.PARKED_FRESH
+    for name, state in (("none received or invalid", None), ("stale", (False, fresh + 0.5)), ("started", (True, 0.0)),
+                        ("from a clock ahead of this one", (False, -5.0))):
+      for key in lane_correction.KEYS:
+        with self.subTest(name=name, key=key):
+          self._store(True, True)
+          self.params.remove("LongitudinalPersonality")
+          self.device[0] = state
+          with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {key} can only change while parked"):
+            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), key: _b64("0")})
+          assert self._stored() == (True, True) and self.params.get("LongitudinalPersonality") is None
+
+  def test_a_mixed_remote_request_rechecks_parked_before_each_switch(self):
+    self._car("rivian")
+    real_put = Params.put
+    for key in lane_correction.KEYS:
+      with self.subTest(key=key):
+        self._store(True, True)
+        self.params.remove("LongitudinalPersonality")
+        self.params.remove("Mads")
+        self.device[0] = (False, 0.0)
+
+        def put_then_start(params, name, value, block=False):
+          real_put(params, name, value, block)
+          if name == "LongitudinalPersonality":
+            self.device[0] = (True, 0.0)
+
+        with mock.patch.object(Params, "put", put_then_start), \
+             self.assertRaisesRegex(RemoteWriteRefused, f"saved: LongitudinalPersonality; not saved from {key} on"):
+          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), key: _b64("0"), "Mads": _b64("0")})
+        assert self.params.get("LongitudinalPersonality") == 2 and self._stored() == (True, True)
+        assert self.params.get("Mads") is None
 
   def test_both_are_parked_only_on_a_rivian(self):
     self._car("rivian", this_drive=True)
@@ -777,9 +816,11 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turn_on")), \
          mock.patch.object(parked_only, "turn_off", side_effect=AssertionError("turn_off")), \
          mock.patch.object(lane_correction, "selection_lock", side_effect=AssertionError("locked")):
-      parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, self.params, parked_only.schema_rules(), "restore", written)
+      parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, self.params, parked_only.schema_rules(), "restore", written,
+                                device=lambda: (False, 0.0))
       assert written == ["Blendful", "LaneCenteringEnabled"] and self._stored() == (True, True)
-      parked_only.write_guarded({"LaneCenteringEnabled": False, "Blendful": False}, self.params, parked_only.schema_rules(), "restore", written)
+      parked_only.write_guarded({"LaneCenteringEnabled": False, "Blendful": False}, self.params, parked_only.schema_rules(), "restore", written,
+                                device=lambda: (False, 0.0))
       assert self._stored() == (False, False)
     for stored, request in (((False, True), {"Blendful": True, "LaneCenteringEnabled": False}),
                             ((True, False), {"LaneCenteringEnabled": True, "Blendful": False})):
@@ -1052,10 +1093,11 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
     with mock.patch.object(sunnylinkd, "device_state", fails), self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved"):
       sunnylinkd.saveParams({"LaneCenteringGain": _b64("0.2")})
     assert self.params.get("LaneCenteringGain") == 0.6
-    # any other setting, the main switch included, is written as it was: only the seven ask for more
+    # The main switch needs the same evidence, and a mixed request is refused whole without it.
     self.device[0] = None
-    sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0")})
-    assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("LaneCenteringEnabled") is False
+    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: LaneCenteringEnabled"):
+      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0")})
+    assert self.params.get("LongitudinalPersonality") is None and self.params.get("LaneCenteringEnabled") is None
     # as old as may be, and half that: saved
     for age in (fresh, fresh / 2):
       self.device[0] = (False, age)
