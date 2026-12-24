@@ -35,28 +35,56 @@ RUNS_HERE = {
 }
 OPENDBC_RUNS_HERE = {"tests.yml"}
 
-# The twelve unconditional checks. Keep the job IDs, status names and a real command from each
-# together so a renamed, skipped or empty replacement cannot silently take over a check.
+# Match complete run blocks so a truncated argument list or a successful early exit cannot pass.
+ACTIVATE = "source .venv/bin/activate\n"
+RIVIAN_TESTS = ACTIVATE + r"""python tools/test_runner.py -v \
+  opendbc_repo/opendbc/car/rivian/tests/test_rivian.py \
+  opendbc_repo/opendbc/safety/tests/test_rivian.py \
+  opendbc_repo/opendbc/sunnypilot/car/tests/test_has_bsm.py \
+  openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py \
+  openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py"""
+
+# Each job ID maps to its status name followed by the required scripts in execution order.
 REQUIRED_JOBS = {
   "tests.yaml": {
-    "build_release": ("build release", "python3 openpilot/system/manager/build.py"),
+    "build_release": ("build release", "TARGET_DIR=$STRIPPED_DIR tools/release/build_stripped.sh",
+                      "python3 openpilot/system/manager/build.py", "tools/release/check-dirty.sh"),
     "build_mac": ("build macOS", "tools/op.sh build"),
     "static_analysis": ("static analysis", "scripts/lint/lint.sh"),
-    "unit_tests": ("unit tests", "tools/op.sh test"),
-    "process_replay": ("process replay", "openpilot/selfdrive/test/process_replay/test_processes.py -j$(nproc)"),
-    "create_ui_report": ("Create UI Report", "python3 openpilot/selfdrive/ui/tests/diff/replay.py",
-                         "python3 openpilot/selfdrive/ui/tests/diff/replay.py --big"),
+    "unit_tests": ("unit tests", "tools/op.sh build", "tools/op.sh test"),
+    "process_replay": ("process replay", "scons", "openpilot/selfdrive/test/process_replay/test_processes.py -j$(nproc)"),
+    "create_ui_report": ("Create UI Report", "scons",
+                         "python3 openpilot/selfdrive/ui/tests/diff/replay.py\npython3 openpilot/selfdrive/ui/tests/diff/replay.py --big"),
   },
   "docs.yaml": {
     "docs": ("build docs", "./tools/op.sh docs --build"),
   },
   "rivpilot.yaml": {
-    "checks": ("workflows and lint", "python tools/rivpilot/check_workflows.py", "ruff check tools/rivpilot",
-               "ty check tools/rivpilot", "python tools/test_runner.py tools/rivpilot"),
+    "checks": ("workflows and lint", ACTIVATE + "python tools/rivpilot/check_workflows.py",
+               ACTIVATE + "ruff check tools/rivpilot\nty check tools/rivpilot", ACTIVATE + "python tools/test_runner.py tools/rivpilot"),
     "opendbc": ("opendbc ./test.sh", "./test.sh"),
     "safety": ("opendbc safety", "./opendbc/safety/tests/test.sh"),
-    "mutation": ("opendbc safety mutation", "python opendbc/safety/tests/mutation.py"),
-    "rivian": ("rivian", "python tools/test_runner.py -v \\", "  opendbc_repo/opendbc/car/rivian/tests/test_rivian.py \\"),
+    "mutation": ("opendbc safety mutation", "source setup.sh\npython opendbc/safety/tests/mutation.py"),
+    "rivian": ("rivian", "tools/op.sh build", RIVIAN_TESTS),
+  },
+}
+
+RUN_ID = "${{ github.event_name == 'push' && github.run_id || github.event.pull_request.number || github.ref }}"
+TEST_GROUP = "tests-ci-run-${{ inputs.run_number }}-" + RUN_ID + "-${{ github.workflow }}-${{ github.event_name }}"
+GROUPS = {"tests.yaml": TEST_GROUP, "docs.yaml": "docs-" + TEST_GROUP, "rivpilot.yaml": "rivpilot-" + RUN_ID + "-${{ github.event_name }}"}
+
+# Only these two jobs have a second checkout. Keep each upstream destination and guard together.
+UPSTREAM_CHECKOUTS = {
+  "docs": {
+    "uses": "actions/checkout@v7",
+    "if": "github.ref == 'refs/heads/master' && github.repository == 'sunnypilot/sunnypilot'",
+    "with": {"path": "openpilot-docs", "ssh-key": "${{ secrets.OPENPILOT_DOCS_KEY }}", "repository": "sunnypilot/sunnypilot-docs"},
+  },
+  "process_replay": {
+    "name": "Checkout ci-artifacts",
+    "uses": "actions/checkout@v7",
+    "if": "github.repository == 'sunnypilot/sunnypilot' && github.ref == 'refs/heads/master'",
+    "with": {"repository": "sunnypilot/ci-artifacts", "ssh-key": "${{ secrets.CI_ARTIFACTS_DEPLOY_KEY }}", "path": "${{ github.workspace }}/ci-artifacts"},
   },
 }
 
@@ -167,6 +195,52 @@ def check_workflow(name: str, workflow: dict, runs_here: set[str] = RUNS_HERE, u
   return problems
 
 
+def check_steps(name: str, job: str, steps: list[dict], commands: list[str]) -> list[str]:
+  problems = []
+  prefix = f"{name}: {job}"
+  checkout: dict = {"uses": "actions/checkout@v7"}
+  if job in {"build_release", "opendbc", "safety", "mutation"}:
+    checkout["with"] = {"submodules": True}
+  if not steps or steps[0] != checkout:
+    problems.append(f"{prefix} must check out the event revision")
+  later = [step for step in steps[1:] if str(step.get("uses", "")).strip().lower().startswith("actions/checkout")]
+  expected = [UPSTREAM_CHECKOUTS[job]] if job in UPSTREAM_CHECKOUTS else []
+  if later != expected:
+    problems.append(f"{prefix} has an unexpected or missing later checkout")
+
+  for step in steps:
+    if "shell" in step:
+      problems.append(f"{prefix} must not override the shell")
+    inputs = step.get("with", {})
+    if not isinstance(inputs, dict):
+      problems.append(f"{prefix} step inputs (with) must be a mapping")
+      continue
+    script = step.get("run") or inputs.get("command")
+    if isinstance(script, str) and "git push" in script and not guarded(step.get("if")):
+      problems.append(f"{prefix} must guard upstream pushes")
+
+  previous = -1
+  for command in commands:
+    matches = [i for i, step in enumerate(steps) if isinstance(step.get("run"), str) and step["run"].rstrip("\n") == command]
+    if len(matches) != 1 or matches[0] <= previous:
+      problems.append(f"{prefix} must run {command!r} exactly once in order")
+      continue
+    previous = matches[0]
+    step = steps[previous]
+    # Only the replay itself may tolerate differences on upstream master.
+    allowed = "${{ github.ref == 'refs/heads/master' }}" if job == "process_replay" and command != "scons" else False
+    if "if" in step or step.get("continue-on-error", False) not in (False, allowed):
+      problems.append(f"{prefix} must run {command!r} unconditionally and propagate failures")
+    directory = None
+    if job in {"opendbc", "safety", "mutation"}:
+      directory = "opendbc_repo"
+    elif job == "build_release" and command != commands[0]:
+      directory = "${{ env.STRIPPED_DIR }}"
+    if step.get("working-directory") != directory:
+      problems.append(f"{prefix} must preserve the working-directory for {command!r}")
+  return problems
+
+
 def check_coverage(name: str, workflow: dict) -> list[str]:
   """Check the workflow definition. Actual check runs and their revisions need separate verification."""
   problems = []
@@ -189,6 +263,10 @@ def check_coverage(name: str, workflow: dict) -> list[str]:
     problems.append(f"{name}: expected unfiltered pushes to {branches}")
   if workflow.get("permissions") != {"contents": "read"}:
     problems.append(f"{name}: require read-only contents permission")
+  if workflow.get("concurrency") != {"group": GROUPS[name], "cancel-in-progress": True}:
+    problems.append(f"{name}: preserve concurrency by push run and PR number")
+  if "defaults" in workflow:
+    problems.append(f"{name}: must not set workflow defaults")
 
   jobs = workflow.get("jobs") or {}
   required = REQUIRED_JOBS[name]
@@ -205,24 +283,10 @@ def check_coverage(name: str, workflow: dict) -> list[str]:
     spec = jobs[job]
     if spec.get("name") != context:
       problems.append(f"{name}: {job} must report {context!r}")
-    for key in ("if", "needs", "strategy", "continue-on-error", "permissions", "uses"):
+    for key in ("if", "needs", "strategy", "continue-on-error", "permissions", "uses", "defaults", "concurrency"):
       if key in spec:
         problems.append(f"{name}: {job} must not set {key}")
-    steps = spec.get("steps") or []
-    checkout = steps[0] if steps else {}
-    if (not checkout.get("uses", "").startswith("actions/checkout@") or "if" in checkout
-        or {"ref", "repository"} & checkout.get("with", {}).keys()):
-      problems.append(f"{name}: {job} must check out the event revision")
-    # Upstream tolerates replay differences only on master.
-    allowed = "${{ github.ref == 'refs/heads/master' }}" if job == "process_replay" else False
-    for command in commands:
-      matches = [step for step in steps if command in step.get("run", "").splitlines()]
-      if len(matches) != 1 or "if" in matches[0] or matches[0].get("continue-on-error", False) not in (False, allowed):
-        problems.append(f"{name}: {job} must run {command!r} unconditionally and propagate failures")
-    for step in steps:
-      script = step.get("run", "") or step.get("with", {}).get("command", "")
-      if "git push" in script and not guarded(step.get("if")):
-        problems.append(f"{name}: {job} must guard upstream pushes")
+    problems += check_steps(name, job, spec.get("steps") or [], commands)
   return problems
 
 
