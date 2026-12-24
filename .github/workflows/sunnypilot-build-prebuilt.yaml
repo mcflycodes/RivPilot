@@ -45,7 +45,7 @@ jobs:
         id: strategy
         run: |
           echo '::group::Strategy Extraction'
-          BRANCH="${{ github.head_ref || github.ref_name }}"
+          BRANCH="$SOURCE_BRANCH"
           echo "Current branch: $BRANCH"
 
           STRATEGY_JSON='${{ vars.DEPLOY_STRATEGY }}'
@@ -235,7 +235,7 @@ jobs:
       - name: Resolve tinygrad ref via API
         id: resolve
         run: |
-          REF="${{ github.head_ref || github.ref_name }}"
+          REF="$SOURCE_BRANCH"
 
           BLOB_SHA=$(gh api "repos/${GH_REPO}/contents/openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl?ref=${REF}" --jq '.sha')
           [ -n "$BLOB_SHA" ] || { echo "::error::Failed to resolve big_driving_tinygrad.pkl blob SHA"; exit 1; }
@@ -321,7 +321,7 @@ jobs:
       - name: Resolve tinygrad ref via API
         id: resolve
         run: |
-          REF="${{ github.head_ref || github.ref_name }}"
+          REF="$SOURCE_BRANCH"
 
           BLOB_SHA=$(gh api "repos/${GH_REPO}/contents/openpilot/selfdrive/modeld/models/driving_supercombo.onnx?ref=${REF}" --jq '.sha')
           DRIVING_HASH=$(gh api "repos/${GH_REPO}/git/blobs/${BLOB_SHA}" --jq '.content' | base64 -d | grep '^oid sha256:' | cut -d: -f2)
@@ -406,7 +406,7 @@ jobs:
       - name: Resolve tinygrad ref via API
         id: resolve
         run: |
-          REF="${{ github.head_ref || github.ref_name }}"
+          REF="$SOURCE_BRANCH"
 
           BLOB_SHA=$(gh api "repos/${GH_REPO}/contents/openpilot/selfdrive/modeld/models/dmonitoring_model.onnx?ref=${REF}" --jq '.sha')
           DM_HASH=$(gh api "repos/${GH_REPO}/git/blobs/${BLOB_SHA}" --jq '.content' | base64 -d | grep '^oid sha256:' | cut -d: -f2)
@@ -636,7 +636,7 @@ jobs:
         id: message
         run: |
           export VERSION="${{ needs.prepare_strategy.outputs.version }}"
-          export branch_name="${{ env.SOURCE_BRANCH }}"
+          export branch_name="$SOURCE_BRANCH"
           export new_branch="${{ needs.prepare_strategy.outputs.new_branch }}"
           export commit_sha="${{ github.sha }}"
           export commit_short_sha="${{ github.sha }}"

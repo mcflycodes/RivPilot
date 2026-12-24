@@ -208,7 +208,7 @@ jobs:
 
   upload_defaults:
     needs: [ resolve, build_small_model, build_big_model, build_dm_model ]
-    if: |
+    if: |-
       ${{ github.repository == 'sunnypilot/sunnypilot' &&
         !cancelled() &&
         (inputs.target == 'big' && needs.build_big_model.result == 'success' ||

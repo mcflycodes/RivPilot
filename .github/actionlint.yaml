@@ -1,0 +1,8 @@
+# Keep the inherited simulator and UI preview explicitly disabled.
+paths:
+  .github/workflows/tests.yaml:
+    ignore:
+      - '^constant expression "false" in condition\. remove the if: section$'
+  .github/workflows/ui_preview.yaml:
+    ignore:
+      - '^constant expression "false" in condition\. remove the if: section$'
