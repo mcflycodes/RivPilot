@@ -5,7 +5,6 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 from collections.abc import Callable
-import math
 import raylib_nb as rl
 
 from openpilot.selfdrive.ui.sunnypilot import lane_correction
@@ -190,11 +189,11 @@ class LaneCenteringSettingsLayout(Widget):
 
   @staticmethod
   def _stored_step(control) -> int:
-    """What an option control has to show: the stored value in its own steps, held to its range. Rounded, since a
-    stored 0.29 is a hair under 29 hundredths as a float. One that cannot be read as a number leaves it as it is."""
-    value = lane_correction.tuning_stored(control.params, control.param_key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-      return control.current_value
+    """What an option control has to show: what lane centering uses for the stored value (the default for one that
+    is no finite number, the end of its range for one outside it), in the control's own steps and held to the
+    control's range. Held to lane centering's range before it is scaled, so no stored value is too large to
+    scale. Rounded, since a stored 0.29 is a hair under 29 hundredths as a float."""
+    value = lane_correction.tuning_shown(control.params, control.param_key)
     return int(min(max(round(value * 100.0), control.min_value), control.max_value))
 
   def _update_state(self):

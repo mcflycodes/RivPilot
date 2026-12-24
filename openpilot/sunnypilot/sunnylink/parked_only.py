@@ -18,14 +18,17 @@ from __future__ import annotations
 import functools
 import json
 import operator
+import time
 from collections.abc import Callable, Iterable
 from typing import Any, Protocol
 
 from opendbc.car.structs import car
+import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CONFIRMED, KEYS as LANE_CORRECTION_KEYS, UNCONFIRMED, \
                                                                          WRITER_WAIT, other, read_switches, store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
@@ -257,6 +260,50 @@ def check_remote_write(keys: Iterable[str], params, rules: ParkedRules | None, s
     raise RemoteWriteRefused(f"refused while driving, nothing was saved: {', '.join(refused)} can only change while parked")
 
 
+def device_seen(sm) -> tuple[bool, float] | None:
+  """From a subscriber's own deviceState: whether a drive had started in the last one it received, and the
+  monotonic time that arrived. None when none was received yet or the last one is marked invalid."""
+  if not sm.seen["deviceState"] or not sm.valid["deviceState"]:
+    return None
+  return bool(sm["deviceState"].started), float(sm.recv_time["deviceState"])
+
+
+class DeviceStateSeen:
+  """The device state as a writer's own subscriber receives it, for a writer that has no loop of its own that
+  follows it (a backup being put back). Called, it takes in what has arrived, without waiting, and gives what
+  lane_correction.parked_by_device() judges: whether a drive had started and how many seconds ago that arrived."""
+  def __init__(self, sm=None):
+    self.sm = sm if sm is not None else messaging.SubMaster(["deviceState"])
+
+  def __call__(self) -> tuple[bool, float] | None:
+    self.sm.update(0)
+    seen = device_seen(self.sm)
+    return None if seen is None else (seen[0], time.monotonic() - seen[1])
+
+  def wait(self, seconds: float) -> None:
+    """Until a valid device state has arrived, or that long. A new subscriber has none until the next is sent."""
+    end = time.monotonic() + seconds
+    while self() is None and time.monotonic() < end:
+      self.sm.update(100)
+
+
+def _device_parked(device: Callable[[], tuple[bool, float] | None] | None) -> bool:
+  """For lane centering's own settings: the writer's own device state is valid, no older than PARKED_FRESH and
+  says no drive has started. A writer with none to show, or whose look at it fails, has no such evidence."""
+  try:
+    return device is not None and parked_by_device(device())
+  except Exception:
+    return False
+
+
+def _stopped(key: str, saved: str, params, rules: ParkedRules | None, started: Callable[[], bool | None]) -> RemoteWriteRefused:
+  """What a request is told when it stops part way because the car is no longer known to be parked."""
+  if key in LANE_CENTERING_TUNING_KEYS and not _refused_now([key], params, rules, started):
+    return RemoteWriteRefused(f"refused: no device state from the last {PARKED_FRESH:g} seconds says the car is still parked; " +
+                              f"saved: {saved}; not saved from {key} on")
+  return RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+
+
 def _is_rivian(inputs: RuleInputs) -> bool:
   """The car the Sunnylink page shows settings for, as the device's own screens tell it. A device that cannot
   read which car it has is taken as on a Rivian; one that has not met a car yet is not."""
@@ -293,7 +340,7 @@ def both_lane_corrections(items: dict[str, Any], params, inputs: RuleInputs) -> 
 
 def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
                   started: Callable[[], bool | None] = _no_started, one_lane_correction: bool = False,
-                  unconfirmed: list[str] | None = None) -> None:
+                  unconfirmed: list[str] | None = None, device: Callable[[], tuple[bool, float] | None] | None = None) -> None:
   """Write already decoded values. Check the whole request first, then for each key check the drive state and write
   straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
   writes. Keys written are appended to `written`. A drive that starts mid-request stops it there.
@@ -317,8 +364,18 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   write, and the setting counted as saved only once it has been read back from the store as the bytes written
   (lane_correction.store_value). One that did not land, or that the store could not write at all, stops the
   request there, with what was saved before it reported: it is never passed over in silence with the request
-  answered as saved. One that could not be read back is neither saved nor not saved, as above."""
+  answered as saved. One that could not be read back is neither saved nor not saved, as above.
+  They also need the parked evidence a settings screen needs: `device`, the writer's own device state, valid, no
+  older than PARKED_FRESH and saying no drive has started (lane_correction.parked_by_device). The stored parked
+  record still reads parked at the start of a drive, and `started` says nothing of how old or how valid what it
+  goes by is. Without that evidence a request that names one of them is refused whole, and it is asked again
+  last of all before each of them is written. A writer that passes no `device` stores none of them."""
   check_remote_write(items, params, rules, source, started)
+  tuning = [key for key in items if key in LANE_CENTERING_TUNING_KEYS]
+  if tuning and not _device_parked(device):
+    cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(tuning)}")
+    raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(tuning)} can only change while parked, and no device state " +
+                             f"from the last {PARKED_FRESH:g} seconds says the car is parked")
   # asked only of a request that names one of the two: any other is written as it always was, on every car
   inputs = DeviceRuleInputs(params)
   rivian = one_lane_correction and any(key in items for key in LANE_CORRECTION_KEYS) and _is_rivian(inputs)
@@ -331,12 +388,13 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
     items = {**{k: v for k, v in items.items() if k not in turned_on}, **{k: items[k] for k in turned_on}}
   for key, value in items.items():
     def parked(key=key) -> bool:
-      return not _refused_now([key], params, rules, started)
+      # the stored record and what the writer was told first, the writer's own device state last
+      return not _refused_now([key], params, rules, started) and (key not in LANE_CENTERING_TUNING_KEYS or _device_parked(device))
 
     if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
       saved = ", ".join(written) or "nothing"
-      raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+      raise _stopped(key, saved, params, rules, started)
     if rivian and key in LANE_CORRECTION_KEYS and value is not False:
       if value is not True:  # neither on nor off: not something to store in a switch
         cloudlog.error(f"{source}.exception {key}: not a boolean")
@@ -369,7 +427,7 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
         _not_confirmed(source, key, saved, unconfirmed)
       if not parked():
         cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
-        raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+        raise _stopped(key, saved, params, rules, started)
       cloudlog.error(f"{source}.parked_only: {key} was not stored, stopped before it")
       raise RemoteWriteRefused(f"not saved: {key} could not be stored; saved: {saved}; not saved from {key} on")
     try:

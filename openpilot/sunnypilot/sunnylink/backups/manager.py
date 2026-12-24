@@ -21,8 +21,12 @@ from openpilot.common.version import get_version
 from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
-from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS as LANE_CENTERING_TUNING_KEYS
+from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, decode_param_from_base64_encoded_string
+
+
+DEVICE_STATE_WAIT = 2.0  # s, the longest a restore waits for a first device state of its own. It is sent twice a second
 
 
 class OperationType(Enum):
@@ -212,7 +216,14 @@ class BackupManagerSP:
     # This process only runs offroad, but a restore that overlaps the start of a drive must not change parked-only
     # settings: refuse the whole restore before anything is written, and stop if a drive starts part way.
     restored: list[str] = []
-    write_guarded(to_restore, self.params, schema_rules(), "backup_manager.restore", restored)
+    # Lane centering's own settings are put back only on a device state of this restore's own that is valid, fresh
+    # and says no drive has started: the stored parked record still reads parked at the start of a drive. A new
+    # subscriber has none until the next one is sent, twice a second, so it is waited for first.
+    device = None
+    if any(key in LANE_CENTERING_TUNING_KEYS for key in to_restore):
+      device = DeviceStateSeen()
+      device.wait(DEVICE_STATE_WAIT)
+    write_guarded(to_restore, self.params, schema_rules(), "backup_manager.restore", restored, device=device)
 
     cloudlog.info(f"Restore complete: {len(restored)} params restored, {skipped_count} params skipped")
 

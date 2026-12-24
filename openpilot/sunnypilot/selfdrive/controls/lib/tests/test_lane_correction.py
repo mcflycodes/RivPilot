@@ -1450,6 +1450,48 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
     start = time.monotonic()
     assert store_value(self.params, "LaneCenteringGain", 0.2) == CONFIRMED and time.monotonic() - start < 5.0
 
+  def test_a_number_that_is_not_finite_is_not_written(self):
+    store = self.Dropped(self.params)
+    for value in (math.nan, math.inf, -math.inf):
+      for key in TUNING:
+        if key == "LaneCenteringSingleLine":
+          continue
+        with self.subTest(key=key, value=value):
+          asked: list[int] = []
+          assert store_value(store, key, value, lambda asked=asked: asked.append(1) or True) == REJECTED
+          assert store.asked == [] and asked == [], "not written, and the caller's check not even reached"
+          assert store_value(self.params, key, value) == REJECTED and self.held(key) not in (b"nan", b"inf", b"-inf")
+    # the largest numbers there are are numbers: stored as given, and held to the range where they are used
+    assert store_value(self.params, "LaneCenteringGain", 1e308) == CONFIRMED and store_value(self.params, "LaneCenteringGain", -1e308) == CONFIRMED
+
+  def test_parked_by_a_writers_own_device_state(self):
+    fresh = lane_correction.PARKED_FRESH
+    assert fresh == 2.0
+    for state, parked in (((False, 0.0), True), ((False, fresh), True), ((False, fresh / 2), True), ((False, fresh + 0.001), False),
+                          ((True, 0.0), False), ((False, -0.001), False), ((False, math.nan), False), ((False, math.inf), False),
+                          (None, False), ((), False), ((False, None), False), ("parked", False)):
+      with self.subTest(state=state):
+        assert lane_correction.parked_by_device(state) is parked
+
+  def test_what_lane_centering_uses_for_whatever_is_stored(self):
+    from types import SimpleNamespace
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, TUNING_RANGES, LaneCenteringController, tuning_value
+    assert set(TUNING_RANGES) == set(TUNING_KEYS) - {"LaneCenteringSingleLine"}
+    reader = SimpleNamespace(params=self.params)
+    for key, (default, low, high) in TUNING_RANGES.items():
+      assert self.params.get_default_value(key) == default and low <= default <= high
+      for contents, used in ((b"nan", default), (b"inf", default), (b"-inf", default), (b"", default), (None, default), (b"not a number", default),
+                             (b"1e308", high), (b"-1e308", low), (b"1e400", default), (str(low).encode(), low), (str(high).encode(), high)):
+        with self.subTest(key=key, contents=contents):
+          put_file(self.params, key, contents)
+          assert tuning_value(key, self.params.get(key, return_default=True)) == used
+          assert LaneCenteringController._float_param(reader, key) == used, "the controller reads it the same way"
+      put_folder(self.params, key)
+      assert LaneCenteringController._float_param(reader, key) == default
+      put_file(self.params, key, None)
+    for raw in (None, "x", [], object()):
+      assert tuning_value("LaneCenteringGain", raw) == 0.6
+
 
 class TestModelProcess(OpenpilotTestCase):
   def test_a_new_process_has_no_blendful_history(self):

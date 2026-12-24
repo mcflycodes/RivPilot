@@ -212,6 +212,13 @@ restore:
   stops the request there with `not saved: <key> could not be stored; saved: ...; not saved from <key> on`. It is
   not passed over with the request answered as saved. One that was written and could not be read back is reported
   as `not confirmed`, as for the two switches, and `ParamsVersion` is bumped so the page looks again.
+  They also need the writer's own device state (`write_guarded(..., device=...)`): valid, no older than
+  `lane_correction.PARKED_FRESH` and saying no drive has started, as on the device's screen. `IsOffroad` still
+  reads parked at the start of a drive. `sunnylinkd` keeps the last valid `deviceState` its long-poll loop received
+  with the time it arrived (`device_state()`); a backup restore subscribes for the length of the restore
+  (`DeviceStateSeen`) and waits up to two seconds for a first one. Without that evidence a request that names
+  one of them is refused whole, before anything is written, and it is asked again last of all before each write.
+  A number that is not finite is not stored.
 - While the device is onroad, such a write is allowed only if its rules pass without `offroad_only`, evaluated
   against current params and the capabilities `getParamsMetadata` sends. Example: the torque override values may
   change while driving when live torque override is on. A rule the device cannot evaluate (`not_engaged`, an unknown

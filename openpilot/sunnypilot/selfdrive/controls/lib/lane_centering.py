@@ -99,6 +99,30 @@ PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAu
 # Its own settings: every one of those but the main switch. A screen and a remote write store each of them through
 # lane_correction.store_value: parked asked last of all, and nothing counted as saved that was not read back.
 TUNING_KEYS = tuple(key for key in PARAM_KEYS if key != "LaneCenteringEnabled")
+# Each number among them: its default and the range it is held to
+TUNING_RANGES = {
+  "LaneCenteringOffset": (DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET),
+  "LaneCenteringE2EAuthority": (DEFAULT_E2E_AUTHORITY, 0.0, 1.0),
+  "LaneCenteringGain": (DEFAULT_GAIN, 0.0, MAX_GAIN),
+  "LaneCenteringDeadband": (CENTER_ERROR_DEADBAND, 0.0, MAX_CENTER_ERROR_DEADBAND),
+  "LaneCenteringSingleLineEdgeDist": (SINGLE_LINE_DEFAULT_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE),
+  "LaneCenteringSingleLineLaneDist": (SINGLE_LINE_DEFAULT_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE),
+}
+
+
+def tuning_value(key: str, stored) -> float:
+  """What lane centering uses for a tuning value as it is read from the store: held to its range, and one that is
+  missing or not a finite number read as the default. Clipping passes a NaN straight through, and turns an
+  infinity into the far end of the range. The controller and the screen that shows the setting both go by this,
+  so the screen never shows a value other than the one in use."""
+  default, low, high = TUNING_RANGES[key]
+  try:
+    value = float(stored)
+  except (TypeError, ValueError, OverflowError):
+    return default
+  if not math.isfinite(value):
+    return default
+  return float(np.clip(value, low, high))
 
 
 class LaneCenteringController:
@@ -142,16 +166,10 @@ class LaneCenteringController:
     self.single_line = False
     self.line_side = 0  # side of the car the One-Line Mode line is on, signed like the correction
 
-  def _float_param(self, key: str, default: float, low: float, high: float) -> float:
-    """A tuning value from the store, held to its range. One that is missing or not a finite number is read as
-    the default: clipping passes a NaN straight through, and turns an infinity into the far end of the range."""
-    try:
-      value = float(self.params.get(key, return_default=True))
-    except (TypeError, ValueError):
-      return default
-    if not math.isfinite(value):
-      return default
-    return float(np.clip(value, low, high))
+  def _float_param(self, key: str) -> float:
+    """A tuning value from the store, as tuning_value() makes it: held to its range, the default for one that is
+    missing or not a finite number."""
+    return tuning_value(key, self.params.get(key, return_default=True))
 
   def _now(self) -> float:
     return time.monotonic() if self.cycle_time is None else self.cycle_time
@@ -167,18 +185,16 @@ class LaneCenteringController:
       return
     self._selection.ask(self._now())
     self._follow_selection()
-    self.offset = self._float_param("LaneCenteringOffset", DEFAULT_OFFSET, -MAX_OFFSET, MAX_OFFSET)
-    self.e2e_authority = self._float_param("LaneCenteringE2EAuthority", DEFAULT_E2E_AUTHORITY, 0.0, 1.0)
+    self.offset = self._float_param("LaneCenteringOffset")
+    self.e2e_authority = self._float_param("LaneCenteringE2EAuthority")
     # Driver adjustable, and kept that way, for the same reason as the deadband below.
-    self.gain = self._float_param("LaneCenteringGain", DEFAULT_GAIN, 0.0, MAX_GAIN)
+    self.gain = self._float_param("LaneCenteringGain")
     # Driver adjustable, and kept that way: the tolerance that suits a road turns out to depend on
     # the road, and comparing values needs them changeable between legs of a single drive.
-    self.deadband = self._float_param("LaneCenteringDeadband", CENTER_ERROR_DEADBAND, 0.0, MAX_CENTER_ERROR_DEADBAND)
+    self.deadband = self._float_param("LaneCenteringDeadband")
     self.single_line_enabled = self.params.get_bool("LaneCenteringSingleLine")
-    self.edge_line_distance = self._float_param("LaneCenteringSingleLineEdgeDist", SINGLE_LINE_DEFAULT_DISTANCE,
-                                                SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE)
-    self.lane_line_distance = self._float_param("LaneCenteringSingleLineLaneDist", SINGLE_LINE_DEFAULT_DISTANCE,
-                                                SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE)
+    self.edge_line_distance = self._float_param("LaneCenteringSingleLineEdgeDist")
+    self.lane_line_distance = self._float_param("LaneCenteringSingleLineLaneDist")
 
   def reset(self) -> None:
     self.steer_hold_frames = 0

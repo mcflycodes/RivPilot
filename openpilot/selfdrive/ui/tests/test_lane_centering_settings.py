@@ -405,7 +405,7 @@ class TestCustomizeLaneCentering(TuningScreens):
     put_folder(self.params, "LaneCenteringGain")
     panel.frame()
     assert gain.current_value == 60
-    put_file(self.params, "LaneCenteringGain", b"nan")  # not a number at all: left as it was shown
+    put_file(self.params, "LaneCenteringGain", b"nan")  # not a number at all: the default, as lane centering reads it
     panel.frame()
     assert gain.current_value == 60
     # the switch among them, and the two rows it opens
@@ -448,6 +448,32 @@ class TestCustomizeLaneCentering(TuningScreens):
     assert [(key, value) for _, key, value, _ in writes.made] == [(key, turned_to[key]) for key in order]
     assert {thread for thread, *_ in writes.made} == {PRESSES}
     assert self.held() == {**turned_to, SINGLE_LINE: False}
+
+  def test_a_stored_value_that_is_no_number_or_far_out_of_range_shows_as_what_lane_centering_uses(self):
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_RANGES, LaneCenteringController
+    panel = Panel()
+    reader = SimpleNamespace(params=self.params)
+    for key, (default, low, high) in TUNING_RANGES.items():
+      control = panel.items[key].action_item
+      for was in (low, 0.0 if low <= 0.0 <= high else high):  # what the control showed before
+        for contents in (b"nan", b"inf", b"-inf", b"1e308", b"-1e308", b"1.7976931348623157e308", b"1e307", b"-1e307", b"1e400", b"5e-324"):
+          with self.subTest(key=key, was=was, contents=contents):
+            self.params.put(key, was, block=True)
+            panel.frame()
+            assert panel.shown(key) == was
+            put_file(self.params, key, contents)
+            panel.frame()  # no stored value is too large to scale
+            used = LaneCenteringController._float_param(reader, key)
+            assert math.isclose(panel.shown(key), used, abs_tol=1e-9), f"shows {panel.shown(key)} while lane centering uses {used}"
+            assert control.min_value <= control.current_value <= control.max_value
+      self.params.put(key, default, block=True)
+    # zero shown, then no number stored: the default lane centering then uses, and not the zero shown before
+    self.params.put("LaneCenteringGain", 0.0, block=True)
+    panel.frame()
+    assert panel.shown("LaneCenteringGain") == 0.0
+    put_file(self.params, "LaneCenteringGain", b"nan")
+    panel.frame()
+    assert panel.shown("LaneCenteringGain") == 0.6
 
 
 class TestCustomizeLaneCenteringOnTheScreensOwnLoop(TuningScreens):

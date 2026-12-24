@@ -124,6 +124,14 @@ same steering frame. On a Rivian that never happens:
   these settings as saved only once it has been read back: one that could not be stored stops
   the request there and is named, with what was saved before it, and one that could not be
   read back is called neither saved nor not saved. That holds on every car.
+- **The same parked evidence for every writer of them.** Sunnylink and a backup being put back
+  store these settings only on what the screen needs: a valid device state of their own, no
+  more than two seconds old, that says no drive has started. The stored parked flag still reads
+  parked at the start of a drive, so it is not enough on its own. Without that evidence a
+  request that names one of them is refused whole, and it is asked again right before each
+  write. A value that is not a finite number is stored by nobody. The screen shows the value
+  lane centering uses for what is stored: its default when that is no number, and the end of
+  its range when it lies outside it.
 - **Checked on every steering frame.** The two features run in different processes that read their
   settings at different moments, so the settings alone cannot keep one frame clean. The model's
   process says, with every steering request it publishes, whether it has ever run Blendful, and

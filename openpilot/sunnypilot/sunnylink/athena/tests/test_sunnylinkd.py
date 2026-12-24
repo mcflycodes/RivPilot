@@ -245,6 +245,9 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     assert self.params.get("RivPilotPersonalitySpeedOffset") is False
 
   def test_lane_centering_settings_parked_only(self):
+    patcher = mock.patch.object(sunnylinkd, "device_state", lambda: (False, 0.0))  # its own device state: just arrived, and parked
+    patcher.start()
+    self.addCleanup(patcher.stop)
     writes = {"LaneCenteringEnabled": _b64("0"), "LaneCenteringGain": _b64("1.0"), "LaneCenteringDeadband": _b64("0.1"),
               "LaneCenteringE2EAuthority": _b64("0.0"), "LaneCenteringOffset": _b64("0.3"), "LaneCenteringSingleLine": _b64("1"),
               "LaneCenteringSingleLineEdgeDist": _b64("1.8"), "LaneCenteringSingleLineLaneDist": _b64("1.8")}
@@ -843,6 +846,9 @@ TUNING = {"LaneCenteringOffset": "0.29", "LaneCenteringE2EAuthority": "0.3", "La
           "LaneCenteringSingleLine": "1", "LaneCenteringSingleLineEdgeDist": "1.7", "LaneCenteringSingleLineLaneDist": "1.3"}
 
 
+REAL_DEVICE_STATE = sunnylinkd.device_state
+
+
 class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
   """saveParams on the real store and save path: each of lane centering's own settings (everything it reads but its
   main switch) is reported saved only once it has been read back from the store, and a request that fails part
@@ -853,6 +859,11 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
     self.params.put_bool("IsOffroad", True, block=True)
     self.params.put("CarParamsPersistent", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
     self._defaults()
+    # the writer's own device state: valid, just arrived, and saying no drive has started
+    self.device: list = [(False, 0.0)]
+    patcher = mock.patch.object(sunnylinkd, "device_state", lambda: self.device[0])
+    patcher.start()
+    self.addCleanup(patcher.stop)
 
   def _defaults(self):
     for key in TUNING:
@@ -1020,3 +1031,95 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
       with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {key} can only change while parked"):
         sunnylinkd.saveParams({key: _b64(value)})
       assert self._held() == before
+
+  # --- review follow-up: the seven need the parked evidence a screen needs, and a value that is no number is not saved
+
+  def test_refused_whole_without_a_device_state_of_its_own_that_says_parked_now(self):
+    # A drive is starting: the device says so, and the manager has not turned the stored parked record off yet
+    def fails():
+      raise RuntimeError("no device state to be had")
+
+    fresh = lane_correction.PARKED_FRESH
+    for name, state in (("never received, or the last one invalid", None), ("old", (False, fresh + 0.5)), ("a drive has started", (True, 0.0)),
+                        ("from a clock ahead of this one", (False, -5.0)), ("no age", (False, float("nan")))):
+      for key, value in TUNING.items():
+        with self.subTest(name, key=key):
+          self.device[0] = state
+          before, version = self._held(), self._version()
+          with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {key} can only change while parked, and no device state from the last 2"):
+            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), key: _b64(value)})
+          assert self._held() == before and self._version() == version and self.params.get("LongitudinalPersonality") is None
+    with mock.patch.object(sunnylinkd, "device_state", fails), self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved"):
+      sunnylinkd.saveParams({"LaneCenteringGain": _b64("0.2")})
+    assert self.params.get("LaneCenteringGain") == 0.6
+    # any other setting, the main switch included, is written as it was: only the seven ask for more
+    self.device[0] = None
+    sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0")})
+    assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("LaneCenteringEnabled") is False
+    # as old as may be, and half that: saved
+    for age in (fresh, fresh / 2):
+      self.device[0] = (False, age)
+      self._defaults()
+      sunnylinkd.saveParams({key: _b64(value) for key, value in TUNING.items()})
+      assert {key: self._file(key) for key in TUNING} == {key: value.encode() for key, value in TUNING.items()}
+
+  def test_a_device_state_lost_during_the_request_stops_it_there(self):
+    real_put = Params.put
+    first, second = list(TUNING)[:2]
+    for name, state in (("old", (False, lane_correction.PARKED_FRESH + 0.5)), ("a drive has started", (True, 0.0)), ("none", None)):
+      with self.subTest(name):
+        self._defaults()
+        self.device[0] = (False, 0.0)
+        before, version = self._held(), self._version()
+
+        def put(params, key, value, block=False, state=state):
+          real_put(params, key, value, block)
+          if key == first:
+            self.device[0] = state
+
+        with mock.patch.object(Params, "put", put), \
+             self.assertRaisesRegex(RemoteWriteRefused, "no device state from the last 2 seconds says the car is still parked; " +
+                                                        f"saved: {first}; not saved from {second} on"):
+          sunnylinkd.saveParams({first: _b64(TUNING[first]), second: _b64(TUNING[second])})
+        assert self._file(first) == TUNING[first].encode() and self._held()[second] == before[second]
+        assert self._version() == version + 1, "what was saved before it is announced"
+
+  def test_a_device_state_lost_straight_before_the_write_is_seen(self):
+    real_cast = Params.python2cpp
+    for name, state in (("old", (False, lane_correction.PARKED_FRESH + 0.5)), ("a drive has started", (True, 0.0)), ("none", None)):
+      for key, value in TUNING.items():
+        with self.subTest(name, key=key):
+          self.device[0] = (False, 0.0)
+          before, version = self._held(), self._version()
+
+          def cast(params, *args, state=state):
+            made = real_cast(params, *args)  # the last thing done before the check: the bytes to be written
+            self.device[0] = state
+            return made
+
+          with mock.patch.object(Params, "python2cpp", cast), \
+               self.assertRaisesRegex(RemoteWriteRefused, f"says the car is still parked; saved: nothing; not saved from {key} on"):
+            sunnylinkd.saveParams({key: _b64(value)})
+          assert self._held() == before and self._version() == version
+
+  def test_a_value_that_is_no_number_is_not_saved(self):
+    for text in ("nan", "inf", "-inf", "NaN", "Infinity"):
+      for key in TUNING:
+        if key == "LaneCenteringSingleLine":
+          continue
+        with self.subTest(key=key, text=text):
+          before, version = self._held(), self._version()
+          with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
+            sunnylinkd.saveParams({key: _b64(text)})
+          assert self._held() == before and self._version() == version
+
+  def test_its_own_device_state_ages_on_its_own(self):
+    with mock.patch.object(sunnylinkd, "_device_seen", None):
+      assert REAL_DEVICE_STATE() is None
+    with mock.patch.object(sunnylinkd, "_device_seen", (False, time.monotonic() - 3.0)):
+      started, age = REAL_DEVICE_STATE()
+      assert started is False and 3.0 <= age < 60.0 and not lane_correction.parked_by_device(REAL_DEVICE_STATE())
+    with mock.patch.object(sunnylinkd, "_device_seen", (False, time.monotonic())):
+      assert lane_correction.parked_by_device(REAL_DEVICE_STATE())
+    with mock.patch.object(sunnylinkd, "_device_seen", (True, time.monotonic())):
+      assert REAL_DEVICE_STATE()[0] is True and not lane_correction.parked_by_device(REAL_DEVICE_STATE())

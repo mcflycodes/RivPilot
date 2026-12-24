@@ -37,7 +37,7 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, decode_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
-from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
+from openpilot.sunnypilot.sunnylink.parked_only import device_seen, schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -84,6 +84,9 @@ BLOCKED_PARAMS = {
 
 # deviceState.started as handle_long_poll last saw it, for the parked-only check; None until the first message
 _device_started: bool | None = None
+# the last valid deviceState it received: whether a drive had started, and the monotonic time it arrived. None
+# until the first, and while the last one received is marked invalid
+_device_seen: tuple[bool, float] | None = None
 _params_version_lock = threading.Lock()
 
 
@@ -91,9 +94,17 @@ def device_started() -> bool | None:
   return _device_started
 
 
+def device_state() -> tuple[bool, float] | None:
+  """Whether a drive had started in the last valid deviceState handle_long_poll received, and how many seconds
+  ago that arrived: the parked evidence lane centering's own settings are written on. It ages on its own when
+  that loop stops or the messages stop arriving."""
+  seen = _device_seen
+  return None if seen is None else (seen[0], time.monotonic() - seen[1])
+
+
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   cloudlog.info("sunnylinkd.handle_long_poll started")
-  global _device_started
+  global _device_started, _device_seen
   sm = messaging.SubMaster(['deviceState'])
   end_event = threading.Event()
   comma_prime_cellular_end_event = threading.Event()
@@ -122,6 +133,7 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
 
       sm.update(0)
       _device_started = bool(sm['deviceState'].started) if sm.recv_frame['deviceState'] > 0 else None
+      _device_seen = device_seen(sm)
       if exit_event is not None and exit_event.is_set():
         end_event.set()
         comma_prime_cellular_end_event.set()
@@ -290,7 +302,7 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   written: list[str] = []
   unconfirmed: list[str] = []  # written, and what the store holds could not be read back: it may have changed
   try:
-    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, one_lane_correction=True,
+    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, one_lane_correction=True, device=device_state,
                   unconfirmed=unconfirmed)
   finally:
     # Increment version counter for frontend change detection, also after a request stopped part way, and after a

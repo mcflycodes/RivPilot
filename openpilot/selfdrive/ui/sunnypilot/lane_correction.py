@@ -26,14 +26,14 @@ import time
 from typing import Any
 
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, tuning_value
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device  # noqa: F401
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS, UNCONFIRMED, Outcome, other, snapshot, \
                                                                          store_value, stored_now, turn_off, turn_on
 
 NAMES = {BLENDFUL_KEY: "Blendful", CENTERING_KEY: "Lane Centering"}
 CONFLICT = "Blendful and Lane Centering are both on, so neither is running. Turn one of them off."
 PARKED_ONLY = "On a Rivian only one of Blendful and Lane Centering can be on, and they can only be changed while parked."
-PARKED_FRESH = 2.0  # s, how old the device state a press is stored on may be. It is sent twice a second
 PARKED_KEY = "IsOffroad"  # the store's own record that no drive has started, which the manager keeps
 
 _shown: tuple[bool | None, bool | None] = (None, None)  # the pair last read, shown while the store is busy
@@ -111,8 +111,7 @@ def parked_shown() -> bool:
   parked until it has seen the ignition as well, so a drive the device has already started is told from the
   device state. None to go by is not parked."""
   try:
-    state = device()
-    return state is not None and not state[0] and 0.0 <= state[1] <= PARKED_FRESH and bool(ui_state.is_offroad())
+    return parked_by_device(device()) and bool(ui_state.is_offroad())
   except Exception:
     return False
 
@@ -251,6 +250,13 @@ def tuning_stored(params, key: str) -> Any:
     return params.get(key, return_default=True)
   except Exception:
     return None
+
+
+def tuning_shown(params, key: str) -> float:
+  """What a control for one of lane centering's numbers has to show: what lane centering uses for what is stored
+  (tuning_value), so a stored value that is no number shows as the default in use and not as what was shown
+  before, and one far outside the range shows as the end of the range it is held to."""
+  return tuning_value(key, tuning_stored(params, key))
 
 
 class ThroughPress:

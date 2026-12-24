@@ -8,13 +8,16 @@ import base64
 import json
 import os
 import tempfile
+import time
 from unittest import mock
 
 from opendbc.car.structs import car
 
+import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import SwitchFiles, put_file
+from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.sunnylink import parked_only
 from openpilot.sunnypilot.sunnylink.backups import manager as backup_manager
 from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
@@ -23,6 +26,28 @@ from openpilot.sunnypilot.sunnylink.parked_only import (RemoteWriteRefused, chec
 
 OFFROAD = {"type": "offroad_only"}
 LONG = {"type": "capability", "field": "has_longitudinal_control", "equals": True}
+
+
+def just_parked():
+  """A writer's own device state: valid, just arrived, and saying no drive has started."""
+  return False, 0.0
+
+
+def device_seen_as(state, made=None):
+  """What a backup restore takes for its own subscriber to the device state, giving `state`."""
+  class Seen:
+    waited = None
+
+    def __init__(self):
+      if made is not None:
+        made.append(self)
+
+    def wait(self, seconds):
+      self.waited = seconds
+
+    def __call__(self):
+      return state
+  return Seen
 
 
 def _param(key, equals=True):
@@ -397,6 +422,9 @@ class TestBackupRestore(OpenpilotTestCase):
     manager = self._manager()
     manager.params.put_bool("IsOffroad", True, block=True)
     config = {"LongitudinalPersonality": _b64("2"), "LaneCenteringGain": _b64("0.2"), "LaneCenteringSingleLine": _b64("1"), "Mads": _b64("0")}
+    patcher = mock.patch.object(backup_manager, "DeviceStateSeen", device_seen_as(just_parked()))
+    patcher.start()
+    self.addCleanup(patcher.stop)
     real_put = Params.put
 
     def dropping(params, key, value, block=False):
@@ -412,6 +440,30 @@ class TestBackupRestore(OpenpilotTestCase):
     manager._apply_config(config)
     assert manager.params.get("LaneCenteringGain") == 0.2 and manager.params.get("LaneCenteringSingleLine") is True
     assert manager.params.get("Mads") is False
+
+  def test_lane_centering_settings_are_restored_only_on_a_device_state_that_says_parked_now(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)  # as it still reads at the start of a drive
+    config = {"LongitudinalPersonality": _b64("2"), "LaneCenteringGain": _b64("0.2"), "LaneCenteringSingleLine": _b64("1")}
+    fresh = lane_correction.PARKED_FRESH
+    for name, state in (("never received, or the last one invalid", None), ("old", (False, fresh + 0.5)), ("a drive has started", (True, 0.0)),
+                        ("from a clock ahead of this one", (False, -5.0))):
+      with self.subTest(name), mock.patch.object(backup_manager, "DeviceStateSeen", device_seen_as(state)):
+        with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: LaneCenteringGain, LaneCenteringSingleLine can only change while parked, " +
+                                                        "and no device state from the last 2 seconds"):
+          manager._apply_config(config)
+        assert manager.params.get("LaneCenteringGain") is None and manager.params.get("LaneCenteringSingleLine") is None
+        assert manager.params.get("LongitudinalPersonality") is None, "refused whole"
+    made: list = []
+    with mock.patch.object(backup_manager, "DeviceStateSeen", device_seen_as((False, fresh / 2), made)):
+      manager._apply_config(config)
+    assert manager.params.get("LaneCenteringGain") == 0.2 and manager.params.get("LaneCenteringSingleLine") is True
+    assert len(made) == 1 and made[0].waited == backup_manager.DEVICE_STATE_WAIT, "its own subscriber, waited for before anything is written"
+    # a backup that holds none of them asks for no device state
+    del made[:]
+    with mock.patch.object(backup_manager, "DeviceStateSeen", device_seen_as(None, made)):
+      manager._apply_config({"LongitudinalPersonality": _b64("1"), "Mads": _b64("0")})
+    assert made == [] and manager.params.get("LongitudinalPersonality") == 1 and manager.params.get("Mads") is False
 
 
 class TestLaneCenteringSettingsAreReadBack(OpenpilotTestCase):
@@ -429,7 +481,7 @@ class TestLaneCenteringSettingsAreReadBack(OpenpilotTestCase):
           written: list[str] = []
           with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: IsMetric; not saved from {key} on"):
             parked_only.write_guarded({"IsMetric": True, key: value, "LongitudinalPersonality": 1}, self.params, schema_rules(), "test", written,
-                                      one_lane_correction=one_lane_correction)
+                                      one_lane_correction=one_lane_correction, device=just_parked)
           assert written == ["IsMetric"] and self.params.get(key) is None and self.params.get("LongitudinalPersonality") is None
 
   def test_the_outcome_decides_what_the_caller_is_told(self):
@@ -447,12 +499,55 @@ class TestLaneCenteringSettingsAreReadBack(OpenpilotTestCase):
         request = {"LaneCenteringGain": 0.2, "LaneCenteringDeadband": 0.1}
         with mock.patch.object(parked_only, "store_value", store_value):
           if outcome == CONFIRMED:
-            parked_only.write_guarded(request, self.params, schema_rules(), "test", written, unconfirmed=unconfirmed)
+            parked_only.write_guarded(request, self.params, schema_rules(), "test", written, unconfirmed=unconfirmed, device=just_parked)
             assert written == list(request) and unconfirmed == [] and asked == [(key, value, True) for key, value in request.items()]
             continue
           told = "not confirmed: LaneCenteringGain was written and could not be read back" if outcome == UNCONFIRMED else \
                  "not saved: LaneCenteringGain could not be stored"
           with self.assertRaisesRegex(RemoteWriteRefused, told):
-            parked_only.write_guarded(request, self.params, schema_rules(), "test", written, unconfirmed=unconfirmed)
+            parked_only.write_guarded(request, self.params, schema_rules(), "test", written, unconfirmed=unconfirmed, device=just_parked)
         assert written == [] and asked == [("LaneCenteringGain", 0.2, True)], "the request stopped at the first of them"
         assert unconfirmed == (["LaneCenteringGain"] if outcome == UNCONFIRMED else [])
+
+  def test_none_is_stored_without_the_writers_own_fresh_device_state(self):
+    fresh = lane_correction.PARKED_FRESH
+
+    def fails():
+      raise RuntimeError("no device state to be had")
+
+    for name, device in (("no device state passed", None), ("none received", lambda: None), ("old", lambda: (False, fresh + 0.5)),
+                         ("a drive has started", lambda: (True, 0.0)), ("from a clock ahead of this one", lambda: (False, -5.0)), ("fails", fails)):
+      with self.subTest(name):
+        written: list[str] = []
+        with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: LaneCenteringGain can only change while parked, and no device state " +
+                                                        "from the last 2 seconds says the car is parked"):
+          parked_only.write_guarded({"IsMetric": True, "LaneCenteringGain": 0.2}, self.params, schema_rules(), "test", written, device=device)
+        assert written == [] and self.params.get("LaneCenteringGain") is None and self.params.get("IsMetric") is None
+    # any other setting is written as it was, with no device state asked for
+    written = []
+    parked_only.write_guarded({"IsMetric": True, "LongitudinalPersonality": 1}, self.params, schema_rules(), "test", written, device=fails)
+    assert written == ["IsMetric", "LongitudinalPersonality"]
+
+  def test_a_subscribers_own_device_state(self):
+    sm = messaging.SubMaster(["deviceState"])
+    seen = parked_only.DeviceStateSeen(sm)
+
+    def receive(started, valid=True, ago=0.0):
+      msg = messaging.new_message("deviceState")
+      msg.valid = valid
+      msg.deviceState.started = started
+      sm.update_msgs(time.monotonic() - ago, [msg.as_reader()])
+
+    with mock.patch.object(sm, "update"):  # nothing arrives on its own here
+      assert parked_only.device_seen(sm) is None and seen() is None, "none received"
+      seen.wait(0.0)
+      receive(False)
+      started, age = seen()
+      assert started is False and 0.0 <= age < 1.0 and lane_correction.parked_by_device(seen())
+      receive(False, valid=False)
+      assert seen() is None, "the last one received is marked invalid"
+      receive(True)
+      assert seen()[0] is True and not lane_correction.parked_by_device(seen())
+      receive(False, ago=lane_correction.PARKED_FRESH + 1.0)
+      assert seen()[1] > lane_correction.PARKED_FRESH and not lane_correction.parked_by_device(seen())
+      seen.wait(5.0)  # one is there: nothing to wait for

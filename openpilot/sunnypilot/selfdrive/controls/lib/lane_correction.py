@@ -70,6 +70,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import fcntl
+import math
 import os
 import stat
 import struct
@@ -96,6 +97,7 @@ LOCK_TIMEOUT = 1.0  # s, the longest a writer waits for another to finish. One h
 STORE_LOCK_NAME = ".lock"  # the store's own: Params::put, remove and clearAll hold it while they change a value
 SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait does so for a write in progress to finish
 WRITER_WAIT = 0.25  # s, the same for a writer, which reads right before and right after its own write
+PARKED_FRESH = 2.0  # s, how old the device state a parked-only write is made on may be. It is sent twice a second
 VALUE_MOST = 64  # bytes, the longest value store_value() writes and reads back: a number or a switch is far shorter
 SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one while the store is busy
 REPLAY = "REPLAY" in os.environ  # set by the replay harness for the processes it runs
@@ -425,6 +427,19 @@ def stored_now(params, key: str) -> bool | None:
   return held if isinstance(held, bool) else None
 
 
+def parked_by_device(state: tuple[bool, float] | None) -> bool:
+  """Whether a writer's own device state says the car is parked now. `state` is whether a drive had started in the
+  last valid deviceState the writer received and how many seconds ago that arrived, or None when it has none:
+  never received, or the last one marked invalid. Parked only when it says no drive has started and is no older
+  than PARKED_FRESH. The stored parked record alone is not enough: the manager turns it off only after it has
+  seen the device state change, so at the start of a drive it still reads parked. The same for every writer of
+  lane centering's own settings: a screen, a remote write and a backup being put back."""
+  try:
+    return state is not None and not state[0] and 0.0 <= state[1] <= PARKED_FRESH
+  except Exception:
+    return False
+
+
 def _held(values: int, key: str) -> bytes | str:
   """What one value's own file holds, in the opened folder of values: its bytes, for a regular file, and
   otherwise which of the other things it is. No more is read than a value stored through store_value() can be
@@ -462,8 +477,8 @@ def store_value(params, key: str, value: Any, still_allowed: Callable[[], bool] 
   one of lane centering's own settings, which select nothing together and need no other setting read first. In
   this order, each step only after the one before:
 
-  - the bytes the store will write for `value`, as the store itself makes them. A value the store has no bytes
-    for (not of the setting's type, say), or more of them than are read back, is not written at all;
+  - the bytes the store will write for `value`, as the store itself makes them. A number that is not finite, a
+    value the store has no bytes for (not of the setting's type, say), or more of them than are read back, is not written at all;
   - `still_allowed`, the caller's own check, which must wait for nothing (that no drive has started, say). It
     comes last of all and straight before the write, and nothing before it waits;
   - the write, and the bytes read back from the value's own file (read_back_value).
@@ -473,6 +488,8 @@ def store_value(params, key: str, value: Any, still_allowed: Callable[[], bool] 
   attempted = False
   written = b""
   try:
+    if isinstance(value, float) and not math.isfinite(value):
+      return REJECTED  # no number: lane centering would read it as the declared default, whatever was meant
     made = params.python2cpp(type(value), params.get_type(key), value, key)
     written = made.encode() if isinstance(made, str) else bytes(made)
     if not 0 < len(written) <= VALUE_MOST:
