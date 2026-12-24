@@ -20,6 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
+from openpilot.selfdrive.car.rivian_admission import RivianAdmission, fresh_messages
 from openpilot.selfdrive.car.rivian_ext import RivianHarness, check_angle_memory
 from openpilot.selfdrive.car.helpers import convert_to_capnp
 
@@ -76,6 +77,7 @@ class Car:
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
 
     self.can_rcv_cum_timeout_counter = 0
+    self.can_log_mono_time = 0
 
     self.CC_prev = car.CarControl.new_message()
     self.CS_prev = car.CarState.new_message()
@@ -185,6 +187,7 @@ class Car:
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
     self.rivian = RivianHarness.create(self.CI, self.params)
+    self.admission = RivianAdmission(self.CI) if self.CP.brand == "rivian" and not self.CP.passive else None
     self.stream_stopped = False
 
     # card is driven by can recv, expected at 100Hz
@@ -220,6 +223,12 @@ class Car:
 
     if can_rcv_valid and REPLAY:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
+
+    if self.admission is not None:
+      now = self.can_log_mono_time if REPLAY else time.monotonic_ns()
+      ready = (bool(can_list) and self.initialized_prev and fresh_messages(self.sm, ("carControl", "carControlSP"), now) and
+               self.sm.all_alive(["onroadEvents"]) and self.sm.valid["onroadEvents"] and not any(e.noEntry for e in self.sm["onroadEvents"]))
+      self.admission.update(CS, now, ready)
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)
@@ -292,6 +301,8 @@ class Car:
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
       if self.rivian is not None:
         self.rivian.update_controls(self.sm['onroadEvents'])
+      if self.admission is not None:
+        CC = self.admission.controls(CC, CC_SP, self.sm, now_nanos)
       self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 

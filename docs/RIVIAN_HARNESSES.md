@@ -19,7 +19,7 @@ Bit 0 of safetyParam selects longitudinal control and bit 2 selects the angle TX
 
 ## Output and transport
 
-Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller and MADS logic. The kit is required for alpha longitudinal on angle hardware.
+Only the angle path uses the external controller. The torque path retains sunnypilot’s native controller. Both paths use the host engagement checks below. The kit is required for alpha longitudinal on angle hardware.
 
 The angle harness arms the brake hold only when longitudinal control requests a stop at zero ESP speed. A momentary zero reading during PID crawling does not arm it. While armed, the controller keeps at least the configured stop braking and passes stronger braking through immediately. Release requires a PID request of at least 0.25 m/s² for 20 consecutive control cycles (0.2 s) with fresh radar. A dip resets the count before release. After release, only another stop request at standstill can rearm the hold.
 
@@ -29,6 +29,14 @@ Pandad starts filling after 25 ms of silence. It advances counters and recompute
 
 The controller and host hooks derive from mcflycodes’ RivPilot trials [7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc/car/rivian) and [caa4164f74](https://github.com/mcflycodes/RivPilot/tree/caa4164f74/openpilot/selfdrive). Synthetic tests in test_output_scenarios.py draw on AdventurePilot e056f4d3a5, specifically rawsignal’s test_torque_equivalence.py and test_harness_configs.py and Geomglot’s test_standstill_hold.py. Torque reference hashes cover all reported actuators and CAN frames from sunnypilot bce48b3348.
 
+## Host engagement
+
+A new session requires a fresh stalk gesture in Drive, from neutral, at or above 5 mph. Measured ESP and VDM speeds and the filtered speed must agree that the vehicle is moving. Stricter engagement checks still apply. A down press must be followed by a new stock ACC edge within half a second. Holding the stalk cannot renew the request. A stopped press, even when already in Drive, cannot engage on roll-away. Release the stalk and make a new request while moving.
+
+Leaving Drive ends steering and cruise. Returning to Drive, a retained stock ACC status and restarting a process do not authorize engagement. An uninterrupted session can still slow to a stop and hold. The admission checks do not decide when to leave an engaged stop.
+
+These checks apply to host requests only. The pinned Panda can still grant permission on a stock ACC rising edge independently of the gesture. Hold integration pending native resolution and joint validation. Synthetic tests do not verify physical stalk and ACM timing, stock ACC cancellation on each hardware configuration, real process scheduling, brake and heartbeat timing or vehicle behavior at stop signs.
+
 ## Steering without cruise
 
 `Mads` lets RivPilot steer independently of cruise. Pressing down requests stock ACC. When `MadsUnifiedEngagementMode` is on, successful ACC engagement also enables steering. If cruise ends while steering stays active, a chime and a three-second reminder prompt you to control speed manually. Rivian has no main cruise button, so `MadsMainCruiseAllowed` cannot start steering.
@@ -36,7 +44,7 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 | MadsSteeringMode | Brake behavior | MADS bits in alternativeExperience |
 | --- | --- | ---: |
 | 0 | Keep steering | 1024 |
-| 1 | Pause until release and fresh permission | 5120 |
+| 1 | Pause while braking, then require fresh permission and a new gesture | 5120 |
 | 2 | Disengage until a new request | 3072 |
 
 MADS off contributes zero bits. Torque owners retain sunnypilot’s limited settings. The angle configuration uses neither RivianEnhancedMads nor MadsMinEngageSpeed. The gear-selector filter still rejects a new steering gesture at low speed.
@@ -49,11 +57,11 @@ After canceling, leave the stalk centered for **0.75 seconds** before tapping up
 
 With both off, tap up lightly in Drive at or above 5 mph and release in under one second for steering alone. A full pull up never engages steering. Below 5 mph, pressing down with cruise off leaves steering unchanged.
 
-Shifting out of Drive at a stop silently pauses steering-only assistance. Returning to Drive can resume it once Panda confirms permission and other engagement conditions allow. To keep steering off, click up before shifting. The brake setting still controls what happens when you press the pedal.
+With pause selected, release the brake and make a new gesture while moving in Drive. A new Panda permission report is also required. With keep steering selected, pressing the brake can continue an existing steering session in Drive.
 
 The controller stops requesting steering on cancellation. Panda grants permission on a light upward edge without cruise, even if already permitted. It clears unused lateral permission after three disengaged heartbeat checks. A new light click starts that count over. RivPilot waits for neutral before accepting a tap so moving through the first detent cannot engage steering on a full pull.
 
-A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. A missing or restarted Panda also ends engagement. Two consecutive new reports denying permission end control with ACC on or off. Pause release requires an engaged MADS heartbeat and fresh permission. Monitoring remains engaged during pauses, including when no actuation is requested.
+A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. A missing or restarted Panda also ends engagement. Two consecutive new reports denying permission end control with ACC on or off. A heartbeat or a permission report alone cannot restart steering. Monitoring remains engaged during pauses, including when no actuation is requested.
 
 ## Startup and recovery
 

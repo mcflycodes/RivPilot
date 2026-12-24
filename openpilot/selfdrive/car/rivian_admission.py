@@ -1,0 +1,212 @@
+"""Rivian host engagement. A stock ACM status or a retained permission is not a driver request."""
+import math
+
+from opendbc.car import Bus, DT_CTRL, structs
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.rivian.harness_carstate import SPEED_MISMATCH
+from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
+from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
+from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
+
+Button = structs.CarState.ButtonEvent
+DRIVE = structs.CarState.GearShifter.drive
+CAN_AGE_NS = 50_000_000
+CONTROL_AGE_NS = 100_000_000
+ACM_TIMEOUT_NS = int(ACM_ENGAGE_TIMEOUT_FRAMES * DT_CTRL * 1e9)
+
+
+def moving_in_drive(CS, CP) -> bool:
+  minimum = max(STALK_MIN_REQUEST_SPEED, CP.minEnableSpeed)
+  return (CS.canValid and not CS.canTimeout and CS.gearShifter == DRIVE and not CS.standstill and
+          all(math.isfinite(speed) and speed >= minimum for speed in (CS.vEgoRaw, CS.vEgo)))
+
+
+def fresh_messages(sm, services, now: int, max_age: int = CONTROL_AGE_NS) -> bool:
+  return all(sm.valid[s] and 0 < sm.logMonoTime[s] <= now and now - sm.logMonoTime[s] < max_age for s in services)
+
+
+class AxisRequest:
+  """Allow for the card -> selfdrived -> controlsd round trip, only while still eligible."""
+  def __init__(self):
+    self.pending = 0
+    self.active = False
+
+  def clear(self):
+    self.pending = 0
+    self.active = False
+
+  def update(self, now, command_time, enabled, moving):
+    if self.pending:
+      if not moving or not 0 <= now - self.pending < CONTROL_AGE_NS:
+        self.pending = 0
+      elif enabled and command_time > self.pending:
+        self.active = True
+        self.pending = 0
+    if not enabled:
+      self.active = False
+    return self.active
+
+
+class RivianAdmission:
+  """Run in card, where both physical stalk frames and the final requests are available."""
+  def __init__(self, CI):
+    self.CI = CI
+    self.long = AxisRequest()
+    self.lat = AxisRequest()
+    self.last_stalk = 0
+    self.counter = -1
+    self.neutral = False
+    self.light_up = False
+    self.down = 0
+    self.cruise = False
+    self.moving = False
+    self.denied = False
+
+  def update(self, CS, now: int, ready: bool):
+    pt = self.CI.can_parsers[Bus.pt]
+    cam = self.CI.can_parsers[Bus.cam]
+    prop = pt.vl["VDM_PropStatus"]
+    stalk = pt.vl_all["VDM_AdasSts"]["VDM_UserAdasRequest"]
+    stamp = pt.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
+    counter = int(pt.vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
+
+    # A drained batch can end in Drive at speed even when a press started in another gear or at rest.
+    # Do not infer a new edge from ambiguous batches or the parser's retained values.
+    statuses = cam.vl_all["ACM_Status"]["ACM_FeatureStatus"]
+    drive = (CS.gearShifter == DRIVE and prop["VDM_Prndl_Request"] in (0, 4) and
+             all(g == 4 for g in pt.vl_all["VDM_PropStatus"]["VDM_Prndl_Status"]) and
+             all(g in (0, 4) for g in pt.vl_all["VDM_PropStatus"]["VDM_Prndl_Request"]))
+    fresh = all(t > 0 and 0 <= now - t < CAN_AGE_NS for t in (
+      stamp, pt.ts_nanos["VDM_PropStatus"]["VDM_VehicleSpeed"], pt.ts_nanos["ESP_Status"]["ESP_Vehicle_Speed"],
+      pt.ts_nanos["iBESP2"]["iBESP2_BrakePedalApplied"], cam.ts_nanos["ACM_Status"]["ACM_FeatureStatus"]))
+    speed = prop["VDM_VehicleSpeed"] * CV.KPH_TO_MS
+    harness = self.CI.CS.harness
+    lost = harness is not None and harness.permission_lost
+    cruise = CS.cruiseState.enabled
+    brake = CS.brakePressed or CS.regenBraking or any(pt.vl_all["iBESP2"]["iBESP2_BrakePedalApplied"])
+    cancel = any(b.type == Button.Type.cancel for b in CS.buttonEvents)
+    up = any(s in (1, 2) for s in stalk)
+    # Repeat an off request if a process missed a cancellation or asked after its entry expired.
+    if self.denied or (up and (self.cruise or cruise or self.lat.active or self.long.pending or self.lat.pending)):
+      if not cancel:
+        CS.buttonEvents = [*CS.buttonEvents, Button(type="cancel", pressed=True)]
+      cancel = True
+
+    self.moving = (ready and drive and fresh and not lost and not brake and
+                   moving_in_drive(CS, self.CI.CP) and speed >= STALK_MIN_REQUEST_SPEED and
+                   abs(speed - CS.vEgoRaw) <= SPEED_MISMATCH and prop["VDM_VehicleSpeedQ"] == 1 and
+                   pt.vl["ESP_Status"]["ESP_Vehicle_Speed_Q"] == 1 and pt.vl["iBESP2"]["iBESP2_BrakePedalApplied_Q"] == 1 and
+                   len(pt.vl_all["ESP_Status"]["ESP_Vehicle_Speed"]) <= 1 and len(pt.vl_all["VDM_PropStatus"]["VDM_VehicleSpeed"]) <= 1 and
+                   len(statuses) <= 1)
+    if not drive or lost or cancel or not CS.canValid or CS.canTimeout:
+      self.long.clear()
+      self.lat.clear()
+    if brake or not cruise or any(s != 1 for s in statuses):
+      self.long.clear()
+      if not self.CI.CP.alternativeExperience & Experience.ENABLE_MADS:
+        self.lat.clear()
+    if brake and self.CI.CP.alternativeExperience & (Experience.MADS_PAUSE_LATERAL_ON_BRAKE | Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE):
+      self.lat.clear()
+
+    radar_blocked = harness is not None and harness.angle and self.CI.CP.openpilotLongitudinalControl and not harness.radar_ready
+    self.update_stalk(CS, now, stalk, stamp, counter, cancel, radar_blocked)
+
+  def update_stalk(self, CS, now, stalk, stamp, counter, cancel, radar_blocked):
+    cruise = CS.cruiseState.enabled
+    request = stalk[0] if len(stalk) == 1 else None
+    contiguous = (request is not None and 0 < stamp - self.last_stalk <= CAN_AGE_NS and
+                  counter == (self.counter + 1) % 15)
+    if stalk:
+      self.last_stalk, self.counter = stamp, counter
+
+    # Only a neutral-to-down edge can authorize the next stock ACC rising edge. The response can
+    # follow release. Neither holding the stalk nor a second report of ACC extends the deadline.
+    can_request = self.moving and not cancel and not radar_blocked and not CS.blockPcmEnable
+    if not can_request or (stalk and not contiguous) or any(s not in (0, 3, 4) for s in stalk) or not 0 <= now - self.down < ACM_TIMEOUT_NS:
+      self.down = 0
+    if can_request and contiguous and self.neutral and request in (3, 4) and not self.cruise:
+      self.down = stamp
+    admit = cruise and not self.cruise and bool(self.down)
+    CS.blockPcmEnable = not admit
+    CS.buttonEnable = False
+    if admit:
+      self.long.pending = now
+
+    # Preserve the port's light-tap, cancellation and neutral timing checks. Recheck motion from
+    # contact through release even if the original gear filter treated stock ACC as a session.
+    tap = self.moving and not cancel and contiguous and self.light_up and request == 0 and not cruise
+    if not self.moving or cruise or stalk:
+      self.light_up = self.moving and not cancel and not cruise and contiguous and request == 1 and (self.neutral or self.light_up)
+    if not self.moving or stalk:
+      self.neutral = self.moving and request == 0 and not cruise
+    if any(b.type == Button.Type.lkas and b.pressed for b in CS.buttonEvents):
+      if tap:
+        self.lat.pending = now
+      else:
+        CS.buttonEvents = [e for e in CS.buttonEvents if e.type != Button.Type.lkas or not e.pressed]
+    if admit and not self.lat.active:
+      self.lat.pending = now
+
+    # The torque controller can relay the unfiltered stalk. Check every outgoing copy on both
+    # paths, including the case where the ACM already says ACC is on but the host never entered.
+    if not (self.down or self.long.active or (can_request and self.long.pending)):
+      for msg in self.CI.CS.vdm_adas_status:
+        if msg["VDM_UserAdasRequest"] in (3, 4):
+          msg["VDM_UserAdasRequest"] = 0
+    if cruise:
+      self.down = 0
+    self.cruise = cruise
+
+  def controls(self, CC, CC_SP, sm, now):
+    if not fresh_messages(sm, ("carControl", "carControlSP"), now):
+      self.long.clear()
+      self.lat.clear()
+    enabled = self.long.update(now, sm.logMonoTime["carControl"], CC.enabled, self.moving)
+    mads = CC_SP.mads
+    lateral = self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
+                              mads.active if mads.available else enabled, self.moving)
+    CS = self.CI.CS.out
+    self.denied = (not CS.brakePressed and not CS.regenBraking and
+                   ((CC.enabled and self.cruise and not enabled and not self.long.pending) or
+                    (CC.latActive and not lateral and not self.lat.pending and (mads.active or self.cruise))))
+    if ((CC.latActive and not lateral) or
+        (not enabled and (CC.enabled or CC.longActive or CC.actuators.accel or CC.cruiseControl.resume))):
+      cc = CC.as_builder()
+      if not enabled:
+        cc.enabled = cc.longActive = cc.cruiseControl.resume = False
+        cc.actuators.accel = 0.
+        cc.cruiseControl.cancel = cc.cruiseControl.cancel or self.cruise
+      if not lateral:
+        cc.latActive = False
+      return cc.as_reader()
+    return CC
+
+
+class RivianControlSession:
+  """A new controlsd must see each channel off before accepting a fresh engagement."""
+  def __init__(self):
+    self.cruise_ready = self.steering_ready = False
+    self.cruise = self.steering = False
+
+  def update(self, CP, sm, now):
+    CS = sm["carState"]
+    ss = sm["selfdriveState"]
+    mads = sm["selfdriveStateSP"].mads
+    if (not fresh_messages(sm, ("carState", "selfdriveState", "selfdriveStateSP"), now) or
+        not CS.canValid or CS.canTimeout or CS.gearShifter != DRIVE or any(b.type == Button.Type.cancel for b in CS.buttonEvents)):
+      self.cruise_ready = self.steering_ready = False
+      self.cruise = self.steering = False
+      return
+
+    moving = moving_in_drive(CS, CP) and not CS.brakePressed and not CS.regenBraking
+    self.cruise = (ss.enabled and CS.cruiseState.enabled and not CS.brakePressed and not CS.regenBraking and
+                   (self.cruise or (self.cruise_ready and moving)))
+    self.cruise_ready = not ss.enabled
+    if mads.available:
+      pause = (CS.brakePressed or CS.regenBraking) and CP.alternativeExperience & (
+        Experience.MADS_PAUSE_LATERAL_ON_BRAKE | Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE)
+      self.steering = not pause and mads.enabled and mads.active and (self.steering or (self.steering_ready and moving))
+      self.steering_ready = not mads.enabled
+    else:
+      self.steering = self.cruise
+      self.steering_ready = False

@@ -17,6 +17,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.rivian_admission import CONTROL_AGE_NS, fresh_messages
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
@@ -178,6 +179,7 @@ class SelfdriveD:
     self.events_sp = EventsSP()
     self.events_sp_prev = []
 
+    self.last_car_state_time = 0
     self.mads = ModularAssistiveDrivingSystem(self)
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
 
@@ -537,8 +539,14 @@ class SelfdriveD:
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
     CS = _car_state.carState if _car_state else self.CS_prev
-
     self.sm.update(0)
+
+    if self.CP.brand == "rivian":
+      stamp = _car_state.logMonoTime if _car_state else 0
+      now = stamp if REPLAY else time.monotonic_ns()
+      fresh = bool(_car_state and _car_state.valid and stamp > self.last_car_state_time and 0 <= now - stamp < CONTROL_AGE_NS)
+      self.last_car_state_time = max(self.last_car_state_time, stamp)
+      self.mads.car_state_fresh = fresh and fresh_messages(self.sm, ("pandaStates",), now, 250_000_000)
 
     if not self.initialized:
       all_valid = CS.canValid and self.sm.all_checks()
@@ -552,7 +560,7 @@ class SelfdriveD:
           self.sm.ignore_alive.append('wideRoadCameraState')
           self.sm.ignore_valid.append('wideRoadCameraState')
 
-        if REPLAY and any(ps.controlsAllowed for ps in self.sm['pandaStates']):
+        if REPLAY and self.CP.brand != "rivian" and any(ps.controlsAllowed for ps in self.sm['pandaStates']):
           self.state_machine.state = State.enabled
 
         self.initialized = True

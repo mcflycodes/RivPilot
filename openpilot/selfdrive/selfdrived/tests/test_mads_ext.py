@@ -5,9 +5,10 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from opendbc.car import structs
-from opendbc.car.rivian.tests.harness_sim import Truck
+from opendbc.car.rivian.tests.harness_sim import DT_NS, Truck
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.rivian_admission import RivianAdmission
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.sunnypilot.mads.helpers import get_mads_limited_brands, set_alternative_experience, set_car_specific_params
@@ -44,15 +45,44 @@ class Rig:
     self.CS_prev = structs.CarState()
     self.state_machine = StateMachine()
     self.mads = ModularAssistiveDrivingSystem(self)
-    self.truck.run(20)
+    self.admission = RivianAdmission(self.truck.CI)
+    self.ready = True
+    self.command_age = DT_NS
+    self.long_state = "off"
+    # Insert card's two hooks in Truck.step, retaining real CAN packing, the port and safety hooks.
+    update, apply = self.truck.CI.update, self.truck.CI.apply
 
-  def step(self, *events, allowed=None, fresh=True, loss=False, expect_torque_brake_refusal=False):
+    def read(can_packets):
+      cs, sp = update(can_packets)
+      self.admission.update(cs, can_packets[-1][0], self.ready)
+      return cs, sp
+
+    def send(c, c_sp, now_nanos=None):
+      assert now_nanos is not None
+      now = now_nanos
+      c_sp.mads.active = self.mads.active
+      sm = SimpleNamespace(valid={"carControl": True, "carControlSP": True},
+                           logMonoTime={"carControl": now - self.command_age, "carControlSP": now - self.command_age})
+      return apply(self.admission.controls(c, c_sp, sm, now), c_sp, now)
+
+    self.truck.CI.update = read
+    self.truck.CI.apply = send
+    self.truck.run(20)
+    self.CS_prev = self.truck.car_state
+    self.mads.car_state_fresh = True
+
+  def cruise(self):
+    self.truck.stalk = 3
+    self.step()
+    self.truck.stalk = 0
+    self.truck.acc = True
+    self.step()
+
+  def step(self, *events, allowed=None, fresh=True, loss=False):
     t = self.truck
-    t.step(mads_enabled=self.mads.enabled, enabled=self.enabled, lat_active=self.mads.active, mads_available=self.mads.enabled_toggle,
-           long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25, allow_refused=expect_torque_brake_refusal)
-    if expect_torque_brake_refusal:
-      # The unchanged torque controller sends the previous nonzero request on this edge.
-      assert t.refused == [(0x160, 0)]
+    lateral = self.mads.active if self.mads.enabled_toggle else self.enabled
+    t.step(mads_enabled=self.mads.enabled, enabled=self.enabled, lat_active=lateral, mads_available=self.mads.enabled_toggle,
+           long_active=self.enabled and self.CP.openpilotLongitudinalControl, accel=.25, long_state=self.long_state)
     cs = t.car_state
     if loss:
       cs.buttonEvents = [structs.CarState.ButtonEvent(type="lkas", pressed=False)]
@@ -102,8 +132,7 @@ class TestMads(unittest.TestCase):
   def test_torque_retains_native_mismatch_handling(self):
     for kit in (False, True):
       r = Rig(angle=False, kit=kit)
-      r.truck.acc = True
-      r.step()
+      r.cruise()
       self.assertTrue(r.enabled and r.mads.active)
       for _ in range(3):
         r.step(allowed=False)
@@ -111,13 +140,14 @@ class TestMads(unittest.TestCase):
       self.assertEqual(r.mads.lateral_mismatch_counter, 0)
       r.truck.acc = False
       r.truck.brake = True
-      r.step(expect_torque_brake_refusal=kit)
+      r.step()
+      if kit:
+        self.assertEqual(r.truck.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
       self.assertFalse(r.enabled or r.mads.enabled)
 
   def test_angle_mismatch_even_with_mads_disabled(self):
     r = Rig(enabled=False)
-    r.truck.acc = True
-    r.step()
+    r.cruise()
     r.step(allowed=False)
     self.assertTrue(r.enabled)
     r.step(allowed=False)
@@ -187,8 +217,7 @@ class TestMads(unittest.TestCase):
     for enabled in (True, False):
       r = Rig(enabled=enabled)
       t = r.truck
-      t.acc = True
-      r.step()
+      r.cruise()
       for t.stalk, t.acc in ((1, True), (0, False), (0, True), (0, False)):
         r.step()
         self.assertFalse(r.enabled or r.mads.enabled)
@@ -229,6 +258,9 @@ class TestMads(unittest.TestCase):
       for up in (1, 2):
         r = Rig()
         r.tap()
+        for _ in range(3):
+          r.step()
+        self.assertTrue(r.truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
         r.truck.speed = speed
         for r.truck.stalk in (0, 3, 0, 4, 0):
           r.step()
@@ -260,7 +292,7 @@ class TestMads(unittest.TestCase):
       self.assertTrue(r.mads.active)
       self.assertFalse(r.enabled)
 
-  def test_gear_pause_and_first_cruise_after_park(self):
+  def test_gear_exit_and_first_cruise_after_park(self):
     for steering in (True, False):
       r = Rig()
       t = r.truck
@@ -270,15 +302,14 @@ class TestMads(unittest.TestCase):
       r.step()
       t.gear = t.gear_request = 1
       r.step()
-      self.assertEqual(r.mads.state_machine.state, State.paused if steering else State.disabled)
+      self.assertEqual(r.mads.state_machine.state, State.disabled)
       self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
-      alerts = r.events_sp.create_alerts(r.state_machine.current_alert_types)
-      self.assertFalse(any(a.alert_text_1 or a.audible_alert for a in alerts))
+      self.assertFalse(r.mads.enabled)
       t.gear = t.gear_request = 4
       r.step(fresh=False)
       self.assertFalse(r.mads.active)
       r.step()
-      self.assertEqual(r.mads.active, steering)
+      self.assertFalse(r.mads.active)
       t.speed = 15.
       for _ in range(30):
         r.step()
@@ -295,9 +326,8 @@ class TestMads(unittest.TestCase):
       for cruise in (True, False):
         r = Rig(mode)
         self.assertEqual(r.CP.alternativeExperience, (1024, 5120, 3072)[mode])
-        r.truck.acc = cruise
         if cruise:
-          r.step()
+          r.cruise()
         else:
           r.tap()
         r.truck.brake = True
@@ -307,15 +337,17 @@ class TestMads(unittest.TestCase):
           self.assertEqual((r.mads.enabled, r.mads.active), (mode != 2, mode == 0))
         r.truck.brake = False
         r.step()
-        self.assertEqual(r.mads.active, mode != 2)
+        self.assertEqual(r.mads.active, mode == 0)
 
   def test_fault_precedence_and_reentry(self):
     for cruise in (True, False):
       for fault in (E.accFaulted, E.controlsMismatch, E.steerUnavailable, E.canError):
         r = Rig(1)
         r.tap()
-        r.truck.acc = cruise
-        r.step()
+        if cruise:
+          r.cruise()
+        else:
+          r.step()
         r.truck.brake = True
         r.step(fault)
         self.assertFalse(r.enabled or r.mads.enabled)
@@ -328,6 +360,8 @@ class TestMads(unittest.TestCase):
     r = Rig()
     r.tap(E.accFaulted)
     self.assertFalse(r.mads.enabled)
+    for _ in range(10):
+      r.step()
     r.tap()
     r.step(E.steerOverride)
     self.assertEqual(r.mads.state_machine.state, State.overriding)
@@ -360,8 +394,10 @@ class TestMads(unittest.TestCase):
       for loss in ("denied", "missing", "timeout", "restart", "echo"):
         r = Rig()
         r.tap()
-        r.truck.acc = cruise
-        r.step()
+        if cruise:
+          r.cruise()
+        else:
+          r.step()
         if loss == "denied":
           r.step(allowed=False)
           for _ in range(10):
@@ -389,10 +425,14 @@ class TestMads(unittest.TestCase):
       for refusal_first in (True, False):
         r = Rig(1)
         t = r.truck
-        t.acc = not paused
         if paused:
           r.tap()
-          t.brake = True
+        else:
+          r.cruise()
+        for _ in range(3):
+          r.step()
+        self.assertTrue(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+        t.brake = paused
         t.speed = 0.
         r.step()
         self.assertTrue(r.mads.enabled)
@@ -477,13 +517,13 @@ class TestMads(unittest.TestCase):
       r.tap()
       r.truck.speed = 0.
       r.step(event)
-      self.assertEqual(r.mads.state_machine.state, State.paused)
+      self.assertEqual(r.mads.state_machine.state, State.paused if event in (E.doorOpen, E.seatbeltNotLatched) else State.disabled)
       r.step()
-      self.assertTrue(r.mads.active)
+      self.assertFalse(r.mads.enabled)
     r = Rig()
     r.tap()
     r.step(E.wrongGear)
-    self.assertEqual(r.mads.state_machine.state, State.softDisabling)
+    self.assertEqual(r.mads.state_machine.state, State.disabled)
     r.step(E.parkBrake)
     self.assertFalse(r.mads.enabled)
 
@@ -523,9 +563,9 @@ class TestMads(unittest.TestCase):
       r.step(fresh=False)
       self.assertFalse(r.mads.active)
       r.step()
-      self.assertEqual(r.mads.active, engaged)
-      r.step()
-      self.assertEqual(r.mads.enabled, engaged)
+      self.assertFalse(r.mads.active or r.mads.enabled)
+      r.tap()
+      self.assertTrue(r.mads.active)
 
   def test_random_agreement(self):
     rng = random.Random(110)
@@ -541,6 +581,7 @@ class TestMads(unittest.TestCase):
           elif rng.random() < .02:
             t.acc = not t.acc
           t.stalk = 1 if rng.random() < .03 else (3 if t.acc and not r.enabled else 0)
+          was_enabled = r.enabled
           r.step(fresh=i % 10 == 0)
           if i % 100 == 0:
             t.safety.safety_heartbeat_check()
@@ -548,7 +589,8 @@ class TestMads(unittest.TestCase):
             self.assertFalse(r.enabled or r.mads.enabled)
             t.acc = False
           else:
-            self.assertEqual(r.enabled, t.acc)
+            expected = t.acc and (was_enabled or (not r.CS_prev.blockPcmEnable and r.mads.rivian_entry))
+            self.assertEqual(r.enabled, expected, (mode, kit, i))
           if r.mads.active:
             self.assertTrue(r.mads.enabled)
             self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral(), (mode, kit, i))

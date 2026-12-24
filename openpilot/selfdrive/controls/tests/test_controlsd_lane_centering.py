@@ -167,10 +167,22 @@ def make_controls(rivian=True, angle=True, statements=True, started=True, **sett
   step = controls.state_control
 
   def state_control():
-    controls.command_proofs.add(sm.msgs['modelDataV2SP'])  # what Controls.update receives, once per control frame
+    if statements:  # otherwise the test uses the socket Controls.update reads
+      controls.command_proofs.add(sm.msgs['modelDataV2SP'])
+    now = sm.logMonoTime["selfdriveState"] if lane_correction.on_recorded_time() else time.monotonic_ns()
+    sm.logMonoTime.update(carState=now, selfdriveState=now, selfdriveStateSP=now)
     return step()
-  if statements:  # without: the test sends them itself, through the socket Controls.update reads
-    controls.state_control = state_control  # type: ignore[method-assign]
+  controls.state_control = state_control  # type: ignore[method-assign]
+  if controls.rivian_session is not None:
+    # These scenarios begin inside a session already engaged while moving in Drive.
+    now = time.monotonic_ns()
+    sm.logMonoTime.update(carState=now, selfdriveState=now, selfdriveStateSP=now)
+    cs = sm['carState']
+    cs.canValid, cs.gearShifter = True, 'drive'
+    cs.vEgo = cs.vEgoRaw = V_EGO
+    controls.rivian_session.update(CP, sm, now)
+    cs.cruiseState.enabled = sm['selfdriveState'].enabled = True
+    controls.rivian_session.update(CP, sm, now)
   sm['selfdriveState'].active = True
   sm['selfdriveState'].enabled = True
   sm['vehicleParameters'].stiffnessFactor = 1.0
