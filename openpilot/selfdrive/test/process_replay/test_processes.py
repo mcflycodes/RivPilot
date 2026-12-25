@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+import copy
 import os
 import sys
 import traceback
 from collections import defaultdict
+from itertools import groupby
 from tqdm import tqdm
 from typing import Any
 from opendbc.car.car_helpers import interface_names, interfaces
@@ -13,7 +15,7 @@ from openpilot.tools.lib.openpilotci import get_url
 from openpilot.selfdrive.test.process_replay.compare_logs import compare_logs, format_diff
 from openpilot.selfdrive.test.process_replay.diff_report import diff_process, diff_report
 from openpilot.selfdrive.test.process_replay.process_replay import CONFIGS, PROC_REPLAY_DIR, FAKEDATA, replay_process, \
-                                                                   check_most_messages_valid
+                                                                   MessageBasedRcvCallback, check_most_messages_valid, get_process_config
 from openpilot.tools.lib.filereader import FileReader
 from openpilot.tools.lib.logreader import LogReader, save_log
 from openpilot.tools.lib.url_file import URLFile
@@ -70,6 +72,89 @@ excluded_interfaces = {brand for brand, platforms in interface_names.items()
 BASE_URL = "https://raw.githubusercontent.com/sunnypilot/ci-artifacts/refs/heads/process-replay/"
 REF_COMMIT_FN = os.path.join(PROC_REPLAY_DIR, "ref_commit")
 EXCLUDED_PROCS = {"modeld", "dmonitoringmodeld"}
+RIVIAN_SEGMENT = dict(segments)["RIVIAN"]
+
+
+def rivian_controls_inputs(messages, produced):
+  """Keep the legacy controlsd trigger schedule, using selfdrived's own state, events and SP together."""
+  cars = [m for m in messages if m.which() == "carState"]
+  triggers = [m for m in messages if m.which() == "selfdriveState"]
+  if any(m.which() == "selfdriveStateSP" for m in messages):
+    raise ValueError("unexpected recorded selfdriveStateSP")
+  if not cars or len(triggers) != len(cars) + 1:
+    raise ValueError("incomplete Rivian comparison fixture")
+
+  # Regeneration ran an extra initialization callback before the second carState. Both startup
+  # triggers are identical and CAN is still invalid. Keep both polls at that instant, with ONE
+  # SP publication for the single carState. Never duplicate a producer step or carry SP forward.
+  startup, echo = triggers[:2]
+  if (startup.to_dict() != echo.to_dict() or cars[0].valid or cars[0].carState.canValid or
+      startup.selfdriveState.state != "disabled" or startup.selfdriveState.enabled or startup.selfdriveState.active):
+    raise ValueError("unexpected Rivian startup triggers")
+
+  batches = groupby(produced, key=lambda m: m.logMonoTime)
+  previous = 0
+  replacements = []
+  for i, (car, trigger, (stamp, batch)) in enumerate(zip(cars, triggers[1:], batches, strict=True)):
+    if previous >= car.logMonoTime or stamp != car.logMonoTime + 4_000_000 or stamp != trigger.logMonoTime:
+      raise ValueError(f"misaligned Rivian selfdrived step {i}")
+    previous = stamp
+    outputs = list(batch)
+    names = [m.which() for m in outputs]
+    if names not in (["selfdriveState", "selfdriveStateSP"], ["selfdriveState", "onroadEvents", "selfdriveStateSP"]):
+      raise ValueError(f"missing or duplicate Rivian selfdrived output at {i}: {names}")
+    if not trigger.valid or not all(m.valid for m in outputs):
+      raise ValueError(f"invalid Rivian selfdrived output at {i}")
+    state, *events, sp = outputs
+    payload = sp.selfdriveStateSP
+    if not payload._has("mads") or not payload._has("intelligentCruiseButtonManagement"):
+      raise ValueError(f"incomplete Rivian selfdriveStateSP at {i}")
+    mads = payload.mads
+    icbm = payload.intelligentCruiseButtonManagement
+    if (mads.available or mads.enabled or mads.active or mads.state != "disabled" or
+        icbm.state != "inactive" or icbm.sendButton != "none" or icbm.vTarget != 0 or payload.buttonsPressed or payload.buttonsReleaseToggle):
+      raise ValueError(f"unexpected Rivian SP authority at {i}")
+
+    # The historical REPLAY shortcut enabled on retained Panda permission. The current producer
+    # must stay disabled for exactly that interval and agree on every subsequent transition.
+    old, new = trigger.selfdriveState, state.selfdriveState
+    if 99 <= i < 648:
+      if not (old.enabled and old.active and old.state == "enabled" and
+              not new.enabled and not new.active and new.state == "disabled"):
+        raise ValueError(f"unexpected Rivian startup engagement at {i}")
+    elif (old.enabled, old.active, old.state) != (new.enabled, new.active, new.state):
+      raise ValueError(f"Rivian engagement disagreement at {i}")
+    if old.personality != new.personality or old.alertHudVisual != new.alertHudVisual:
+      raise ValueError(f"Rivian control input disagreement at {i}")
+    # Publish SP before the poll. Retain selfdrived's usual state -> onroadEvents ordering.
+    replacements.append([sp, state, *events])
+    if i == 0:
+      if state.to_dict() != echo.to_dict():
+        raise ValueError("Rivian startup echo differs from selfdrived")
+      replacements.append([echo])
+
+  steps = iter(replacements)
+  inputs = []
+  for m in messages:
+    if m.which() == "selfdriveState":
+      inputs.extend(next(steps))
+    elif m.which() != "onroadEvents":
+      inputs.append(m)
+  return inputs
+
+
+def replay_rivian_controls(cfg, lr):
+  messages = list(lr)
+  if sum(m.which() == "carState" for m in messages) != 6000:
+    raise ValueError("expected 6000 Rivian carState samples")
+  producer = get_process_config("selfdrived")
+  producer.should_recv_callback = MessageBasedRcvCallback("carState")
+  producer.subs.append("selfdriveStateSP")
+  produced = replay_process(producer, messages, disable_progress=True)
+  inputs = rivian_controls_inputs(messages, produced)
+  controls = copy.deepcopy(cfg)
+  controls.pubs.append("selfdriveStateSP")
+  return replay_process(controls, inputs, disable_progress=True)
 
 
 def run_test_process(data):
@@ -82,7 +167,14 @@ def run_test_process(data):
     ref_log_msgs = []
     ref_error = f"Failed to load reference {ref_log_path}:\n{traceback.format_exc()}"
   lr = LogReader.from_bytes(lr_dat)
-  res, log_msgs = test_process(cfg, lr, segment, ref_log_msgs, cur_log_fn, args.ignore_fields, args.ignore_msgs)
+  try:
+    res, log_msgs = test_process(cfg, lr, segment, ref_log_msgs, cur_log_fn, args.ignore_fields, args.ignore_msgs)
+  except Exception:
+    if args.update_refs or cfg.proc_name != "controlsd" or segment != RIVIAN_SEGMENT:
+      raise
+    # Keep the rest of the comparisons and the full failure in both reports. Never save a partial replay.
+    error = (ref_error or "") + traceback.format_exc()
+    return (segment, cfg.proc_name, error, error)
   # save logs so we can update refs
   save_log(cur_log_fn, log_msgs)
   if ref_error is not None:
@@ -107,7 +199,10 @@ def test_process(cfg, lr, segment, ref_log_msgs, new_log_path, ignore_fields=Non
     ignore_msgs = []
 
   try:
-    log_msgs = replay_process(cfg, lr, disable_progress=True)
+    if cfg.proc_name == "controlsd" and segment == RIVIAN_SEGMENT:
+      log_msgs = replay_rivian_controls(cfg, lr)
+    else:
+      log_msgs = replay_process(cfg, lr, disable_progress=True)
   except Exception as e:
     raise Exception("failed on segment: " + segment) from e
 
