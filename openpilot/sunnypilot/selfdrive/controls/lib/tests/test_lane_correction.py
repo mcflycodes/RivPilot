@@ -647,7 +647,9 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
     self._store(False, True)
     chosen = lane_correction.Selection(params, 5, 0.0)
     assert chosen.pair == (False, True) and chosen.owed == 0
-    with mock.patch.object(lane_correction, "snapshot", side_effect=AssertionError("the store was asked")):
+    asked = AssertionError("the store was asked")
+    with mock.patch.object(lane_correction, "snapshot", side_effect=asked), mock.patch.object(lane_correction, "steering", side_effect=asked), \
+         mock.patch.object(lane_correction, "configuration", side_effect=asked), mock.patch.object(lane_correction, "_read", side_effect=asked):
       for _ in range(10):
         chosen.frame(0.0)  # with nothing owed a frame does not go to the store at all
     self._store(True, True)
@@ -1118,9 +1120,13 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
         assert lane_correction.parked_by_device(invalid) is False
 
   def test_what_lane_centering_uses_for_whatever_is_stored(self):
-    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, TUNING_RANGES, LaneCenteringController, tuning_value
+    # tuning_value: what a stored value is held to, for showing it. The controller steers with one only where it is
+    # a value of the setting's own range beside six more that are (tuning_usable), and then as tuning_value holds
+    # it; beside one that is not, with nothing: no default and no end of a range is steered with in its place
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, TUNING_RANGES, LaneCenteringController, tuning_usable, tuning_value
     assert set(TUNING_RANGES) == set(TUNING_KEYS) - {"LaneCenteringSingleLine"}
-    reader = LaneCenteringController(self.params, available=False)
+    declared = {key: self.params.get_default_value(key) for key in TUNING_KEYS}
+    assert LaneCenteringController._steered_with(declared) == declared
     for key, (default, low, high) in TUNING_RANGES.items():
       assert self.params.get_default_value(key) == default and low <= default <= high
       for contents, used in ((b"nan", default), (b"inf", default), (b"-inf", default), (b"", default), (None, default), (b"not a number", default),
@@ -1128,10 +1134,18 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
         with self.subTest(key=key, contents=contents):
           put_file(self.params, key, contents)
           assert tuning_value(key, self.params.get(key, return_default=True)) == used
-          assert reader._float_param(key) == used, "the controller reads it the same way"
+          stored = self.params.get(key)
+          of_its_range = contents in (str(low).encode(), str(high).encode())
+          assert tuning_usable(key, stored) is of_its_range
+          steered_with = LaneCenteringController._steered_with({**declared, key: stored})
+          assert steered_with == ({**declared, key: used} if of_its_range else None), "the controller steers with it as stored, or not at all"
       put_folder(self.params, key)
-      assert reader._float_param(key) == default
+      assert tuning_value(key, self.params.get(key, return_default=True)) == default
+      assert LaneCenteringController._steered_with({**declared, key: self.params.get(key)}) is None
       put_file(self.params, key, None)
+    for without in TUNING_KEYS:
+      assert LaneCenteringController._steered_with({key: value for key, value in declared.items() if key != without}) is None
+    assert LaneCenteringController._steered_with(None) is None and LaneCenteringController._steered_with({**declared, "LaneCenteringSingleLine": 1}) is None
     for given in (None, "x", [], object()):
       assert tuning_value("LaneCenteringGain", given) == 0.6
 

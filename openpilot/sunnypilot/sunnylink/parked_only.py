@@ -582,7 +582,13 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   device that loses power, leaves it off and not on beside some of them, and turn_on is told the values, turns
   it on only where each is stored as that value, and keeps it on only where all seven still read as they did
   (`intended`). Where the request turns it off, that is stored before the first of its own settings, for the
-  same reason. A request that holds settings of its own and not the switch stores them one after the other
+  same reason, and before any turn is waited for: off is the first thing the request stores of lane centering,
+  in a turn only where one is free that instant. Where another writer has the turn, a backup being put back
+  that is about to turn lane centering on, say, off is stored all the same and that writer is told
+  (lane_correction.turn_off). Waiting for its turn first would leave that writer the time to turn lane centering
+  on, and a drive the time to start, before an off that was asked for while parked was even tried. Only what
+  the request holds beside off, settings of lane centering's own, then waits for a turn. A request that holds
+  settings of its own and not the switch stores them one after the other
   beside a switch it leaves alone. Where no turn can be had, another writer keeping it for longer than a
   writer waits, nothing of them is stored but off, which waits for no turn. turn_on is handed this function's own
   parked check, which it asks straight before each of its two writes, and it stores the record of the parked
@@ -629,6 +635,15 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   intended = {key: items[key] for key in own} if turning_on else None  # what it comes on with, or not at all
   with contextlib.ExitStack() as turns:
     turn: Turn | None = None  # the one turn everything the request holds of lane centering is stored in
+    waited = False  # whether a turn was waited for: once for a request, by the first thing it holds that needs one
+
+    def a_turn(timeout: float | None) -> Turn | None:
+      """A writers' turn, waited for no longer than `timeout` (LOCK_TIMEOUT where None, and not at all for 0)."""
+      try:
+        return turns.enter_context(selection_lock(params, timeout))
+      except Exception:
+        return None  # another writer has it, for longer than that
+
     for key, value in items.items():
       def parked(key=key) -> bool:
         # the stored record and what the writer was told first, the writer's own device state last
@@ -642,23 +657,26 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
         # The store does not say when a write failed, so none is counted as saved until its actual value has been
         # read back. The switch goes on through turn_on and off through turn_off: nothing else stores it
         stored_off = CONFIRMED
-        if key == lane[0]:
-          try:
-            turn = turns.enter_context(selection_lock(params))
-          except Exception:
-            turn = None  # another writer has it, for longer than a writer waits
-          if turn is not None and turning_on:
+        off = key == CENTERING_KEY and value is False
+        if off and turn is None:
+          # Off waits for nothing, a turn included: it is stored in one only where one is free this instant.
+          # Where another writer has it, turn_off stores off all the same and tells that writer
+          turn = a_turn(0.0)
+        elif turn is None and not waited:
+          waited = True
+          turn = a_turn(None)
+          if turn is not None and turning_on and key == lane[0]:
             stored_off = _off_before_its_settings(params, parked, turn)
         if stored_off != CONFIRMED:
           outcome, failed = stored_off, CENTERING_KEY
-        elif turn is None and not (key == CENTERING_KEY and value is False):
+        elif off:
+          outcome, failed = turn_off(params, parked, within=turn), key
+        elif turn is None:
           outcome, failed = REJECTED, key
         elif key != CENTERING_KEY:
           outcome, failed = store_value(params, key, value, parked, within=turn), key
         elif value is True:
           outcome, failed = turn_on(params, parked, intended, within=turn), key
-        elif value is False:
-          outcome, failed = turn_off(params, parked, within=turn), key
         else:  # neither on nor off: not something to store in a switch
           outcome, failed = REJECTED, key
         if key == lane[-1]:

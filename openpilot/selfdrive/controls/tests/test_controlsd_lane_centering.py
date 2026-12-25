@@ -857,9 +857,9 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
       assert 0.0 <= controls.lane_centering.correction <= cap
 
   def test_settings_that_are_not_finite_numbers_read_as_the_defaults(self):
-    # The store keeps a NaN or an infinity as written. The controller reads each as the setting's default. Stored
-    # like that, a setting is no value that can be used, and lane centering is not selected beside it: it steers
-    # exactly as it does with lane centering off, and not on a default in that setting's place.
+    # The store keeps a NaN or an infinity as written. Stored like that, a setting is no value that can be used,
+    # and lane centering is not selected beside it: it steers exactly as it does with lane centering off, and not
+    # on a default in that setting's place. The controller takes none of it: it is left on its declared defaults.
     floats = [key for key in PARAM_KEYS if isinstance(Params().get_default_value(key), float)]
     assert len(floats) == 6
     defaults = tuple(Params().get_default_value(key) for key in ("LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
@@ -893,31 +893,82 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
           assert all(math.isfinite(c) for c in out)
           assert out == uncorrected and lc.correction == 0.0
 
-    # One that reaches the controller's own read all the same, changed after the selection was read beside all
-    # seven, reads as the setting's default, and lane centering steers exactly as it does on the defaults.
-    class ReadAs:
-      """The store, with each of `values` read through it as that value."""
-      def __init__(self, params, values):
-        self.params, self.values = params, values
+  def test_a_setting_stored_after_the_selection_was_read_is_not_steered_with(self):
+    # review finding: all seven settings were judged in the reading that selected lane centering, and the
+    # controller then read each of them again, on its own. One stored in between, as no number or outside its
+    # range, was steered with all the same, as its default or as the end of its range, with lane centering on:
+    # values no reading had judged together. What it steers with is now what that one reading held
+    floats = [key for key in PARAM_KEYS if isinstance(Params().get_default_value(key), float)]
+    chosen = {"LaneCenteringOffset": 0.05, "LaneCenteringE2EAuthority": 0.9, "LaneCenteringGain": 0.5, "LaneCenteringDeadband": 0.03,
+              "LaneCenteringSingleLineEdgeDist": 1.6, "LaneCenteringSingleLineLaneDist": 1.4}
+    assert sorted(chosen) == sorted(floats) and not [key for key in floats if chosen[key] == Params().get_default_value(key)]
+
+    def tuning(lc):
+      return {"LaneCenteringOffset": lc.offset, "LaneCenteringE2EAuthority": lc.e2e_authority, "LaneCenteringGain": lc.gain,
+              "LaneCenteringDeadband": lc.deadband, "LaneCenteringSingleLineEdgeDist": lc.edge_line_distance,
+              "LaneCenteringSingleLineLaneDist": lc.lane_line_distance}
+
+    reference, sm = make_controls(LaneCenteringEnabled=True, **chosen)
+    assert reference.lane_centering.enabled and tuning(reference.lane_centering) == chosen
+    set_model(sm, path_y=-0.3, command=0.0002)
+    expected = run(reference)
+    on_defaults, sm = make_controls(LaneCenteringEnabled=True, **{key: Params().get_default_value(key) for key in floats})
+    set_model(sm, path_y=-0.3, command=0.0002)
+    assert tuning(on_defaults.lane_centering) != chosen
+    assert expected[-1] > 0.0002 and expected != run(on_defaults), "what was chosen steers otherwise than the defaults do"
+
+    class Asked:
+      """The store, with every value asked of it through this handle noted by name."""
+      def __init__(self, params):
+        self.params, self.asked = params, []
 
       def get(self, key, *args, **kwargs):
-        return self.values[key] if key in self.values else self.params.get(key, *args, **kwargs)
+        self.asked.append(key)
+        return self.params.get(key, *args, **kwargs)
+
+      def get_bool(self, key, *args, **kwargs):
+        self.asked.append(key)
+        return self.params.get_bool(key, *args, **kwargs)
 
       def __getattr__(self, name):
         return getattr(self.params, name)
 
-    for value in (math.nan, math.inf, -math.inf):
-      with self.subTest(read_as=value):
-        controls, sm = make_controls(LaneCenteringEnabled=True, **declared)
+    # all of them stored as each thing that is no usable value, and each one alone as no number and as one out of its range
+    cases = [(value, floats) for value in (math.nan, math.inf, -math.inf, 99.0, -99.0)] + \
+            [(value, [key]) for value in (math.nan, 99.0) for key in floats]
+    for value, spoiled in cases:
+      with self.subTest(stored_after=value, spoiled=spoiled):
+        controls, sm = make_controls(LaneCenteringEnabled=True, **chosen)
         lc = controls.lane_centering
-        assert lc.enabled
-        lc.params = ReadAs(lc.params, dict.fromkeys(floats, value))
-        lc.get_params()
-        assert lc.enabled and (lc.offset, lc.e2e_authority, lc.gain, lc.deadband, lc.edge_line_distance, lc.lane_line_distance) == defaults
+        lc.params = store = Asked(lc.params)
+        real, landed = lane_correction._read, []
+
+        def read(params, keys, wait, one, real=real, landed=landed, spoiled=spoiled, value=value):
+          held = real(params, keys, wait, one)
+          if not landed:  # straight after the reading that selects lane centering, before anything is made of it
+            landed.append(held)
+            for key in spoiled:
+              Params().put(key, value, block=True)
+          return held
+
+        with mock.patch.object(lane_correction, "_read", read):
+          lc.get_params()  # the settings refresh
+        assert len(landed) == 1 and isinstance(landed[0], tuple), "the store was read, once"
+        for key in spoiled:
+          stored = Params().get(key)
+          assert stored == value or (math.isnan(stored) and math.isnan(value)), "the store really holds it"
+        # on, and with exactly the seven that reading held: none of them is asked of the store again
+        assert lc.enabled and tuning(lc) == chosen and lc.single_line_enabled is False
+        assert [key for key in store.asked if key in PARAM_KEYS] == []
         set_model(sm, path_y=-0.3, command=0.0002)
         out = run(controls)
-        assert all(math.isfinite(c) for c in out)
-        assert out == expected
+        assert all(math.isfinite(c) for c in out) and out == expected
+        # the next refresh reads them with the switch: not the whole configuration, so nothing is selected, and what
+        # lane centering was adding is taken out at once. The spoiled values never reach the controller
+        lc.get_params()
+        assert not lc.enabled and lc.no_fade and tuning(lc) == chosen
+        run(controls, 1)
+        assert lc.correction == 0.0 and [key for key in store.asked if key in PARAM_KEYS] == []
 
   def test_lateral_maneuver_is_not_corrected(self):
     controls, sm = make_controls(LaneCenteringEnabled=True)

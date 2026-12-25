@@ -450,9 +450,10 @@ class TestCustomizeLaneCentering(TuningScreens):
     assert self.held() == {**turned_to, SINGLE_LINE: False}
 
   def test_a_stored_value_that_is_no_number_or_far_out_of_range_shows_as_what_lane_centering_uses(self):
-    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_RANGES, LaneCenteringController
+    # What is shown for a stored value: its default where it is no number, and the end of its range where it lies
+    # outside it (tuning_value). Lane centering itself steers with no such value: beside one it is not selected
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_RANGES, tuning_value
     panel = Panel()
-    reader = LaneCenteringController(self.params, available=False)
     for key, (default, low, high) in TUNING_RANGES.items():
       control = panel.items[key].action_item
       for was in (low, 0.0 if low <= 0.0 <= high else high):  # what the control showed before
@@ -463,8 +464,9 @@ class TestCustomizeLaneCentering(TuningScreens):
             assert panel.shown(key) == was
             put_file(self.params, key, contents)
             panel.frame()  # no stored value is too large to scale
-            used = reader._float_param(key)
-            assert math.isclose(panel.shown(key), used, abs_tol=1e-9), f"shows {panel.shown(key)} while lane centering uses {used}"
+            held_to = tuning_value(key, self.params.get(key, return_default=True))
+            assert held_to in (default, low, high) or contents == b"5e-324", "its default, or an end of its range"
+            assert math.isclose(panel.shown(key), held_to, abs_tol=1e-9), f"shows {panel.shown(key)} for what is held to {held_to}"
             assert control.min_value <= control.current_value <= control.max_value
       self.params.put(key, default, block=True)
     # zero shown, then no number stored: the default lane centering then uses, and not the zero shown before

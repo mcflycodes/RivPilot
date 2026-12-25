@@ -26,7 +26,10 @@ turn, and a record stored again after it had read could put back what turn_off()
 Selected only as that whole configuration, too. Everything that acts on the switch reads the seven settings with
 it, at the same moment: the steering process, when it refreshes its settings (Selection), and the screens. A
 switch that is on beside its record with a setting of its own missing, unreadable or out of range selects
-nothing, from then until it is turned on again as a whole.
+nothing, from then until it is turned on again as a whole. And what the steering process steers with is those
+seven as that one reading held them (steering(), Selection.own): the values that made the configuration whole,
+handed on with the pair. It reads none of them a second time. Read again, one could have been stored in between
+as something that selects nothing, and be steered with all the same, as its default or as the end of its range.
 
 One writer at a time (Turn). Whoever stores the switch, its record or one of the seven does so in a turn, held
 from before anything it goes by is read until its last write was read back, across every process that uses the
@@ -34,9 +37,10 @@ store: a screen, a remote write, a backup being put back. A request or a backup 
 stores them all in one turn (sunnylink/parked_only.py), and names to turn_on() the settings lane centering is
 to come on with: it comes on only with exactly those stored, and stays on only where all seven still read as
 they did before anything was stored. turn_off() alone never waits for a turn. Where one is free it takes it.
-Where another writer has the turn it stores off all the same and tells that writer, which asks before it
-reports lane centering as on and stores it off again: turning it off is not undone by a writer that was already
-on its way to turning it on. Where that writer cannot be told, lane centering is held off instead.
+Where another writer has the turn it stores off all the same and tells that writer, which asks before each of
+its own writes and again once its switch has landed, whether or not it could read that switch back, and stores
+it off again: turning it off is not undone by a writer that was already on its way to turning it on. Where that
+writer cannot be told, lane centering is held off instead.
 
 The record of the choice. A switch that is stored on does not say who stored it. A build that declared lane
 centering on by default stored on wherever it found no value, and every start stores the declared default of each
@@ -457,13 +461,38 @@ def configuration(params, wait: float = 0.0) -> Configuration | None:
   return Configuration(_NOTHING_KNOWN, None) if isinstance(held, str) else held
 
 
+class Steering(NamedTuple):
+  """What a steering process acts on, all of it from one reading of the store (configuration)."""
+  pair: tuple[bool | None, bool | None]  # (what an earlier build left, lane centering): Configuration.pair
+  own: dict[str, Any] | None  # lane centering's seven own settings, by name, as that same reading held them: where the
+                              # pair selects lane centering, and only there. None wherever it selects nothing
+
+
+def steering(params, wait: float = 0.0) -> Steering | None:
+  """The pair a steering process acts on and, where that pair selects lane centering, the seven own settings it
+  is to steer with: the very values that were read with the switch and its record, at that one moment, and
+  found usable there (Configuration.own). They are what made the configuration whole, so they are what is
+  steered with, and nothing read at another moment is: a setting read again afterwards could have been stored
+  since, by any writer, as something that would have selected nothing. Where the pair selects nothing there are
+  none. None only when a write was in progress for all of `wait`, and with no `wait` nothing is waited for."""
+  held = configuration(params, wait)
+  if held is None:
+    return None
+  retired, centering = held.pair
+  if selected(retired, centering) != CENTERING:
+    return Steering((retired, centering), None)
+  if not held.whole or held.own is None:
+    return Steering((retired, None), None)  # on without the seven: Configuration.pair gives no such pair. Nothing is selected
+  return Steering((retired, centering), dict(held.own))
+
+
 def snapshot(params, wait: float = 0.0) -> tuple[bool | None, bool | None] | None:
   """The pair (what an earlier build left, lane centering) as the store held it at one moment, with lane
   centering on only as the whole configuration that was chosen: Configuration.pair. Its seven own settings are
   read at that same moment, under the same lock and with the same wait, so a switch that is on beside its record
   with one of them missing or not usable selects nothing: what a start would store off is not steered with
   until then. None only when a write was in progress."""
-  held = configuration(params, wait)
+  held = steering(params, wait)
   return None if held is None else held.pair
 
 
@@ -516,7 +545,10 @@ def on_recorded_time() -> bool:
 
 class Selection:
   """The pair the steering process acts on: the last one it read as the store held it at one moment, lane
-  centering's seven own settings with it (snapshot). It is read when the process refreshes its settings, and
+  centering's seven own settings with it (steering). Where that pair selects lane centering, `own` holds those
+  seven as that same reading held them, and they are what the process steers with: it reads none of them
+  anywhere else. They stand and fall with the pair: kept while it stands in for a newer one, gone when it is.
+  It is read when the process refreshes its settings, and
   on the frames after only while one is owed, never on every frame. That
   process runs a loop that must not wait, so it never waits for the store. When a new
   reading is asked for while a write is in progress, the pair read last goes on standing and the store is asked
@@ -535,6 +567,7 @@ class Selection:
     self._frames = max(int(frames), 0)
     self._seconds = seconds
     self.pair: tuple[bool | None, bool | None] = (None, None)
+    self.own: dict[str, Any] | None = None  # the seven the pair was read with, where it selects lane centering
     self.owed = 0  # how many times in a row the store has been asked for a newer pair and was busy. 0: none is owed
     self._missed_at = 0.0  # the caller's clock the first of those times
     self.ask(now)
@@ -549,15 +582,15 @@ class Selection:
       self._take(now)
 
   def _take(self, now: float) -> None:
-    pair = snapshot(self._params)
-    if pair is not None:
-      self.pair, self.owed = pair, 0
+    held = steering(self._params)
+    if held is not None:
+      self.pair, self.own, self.owed = held.pair, held.own, 0
       return
     if not self.owed:
       self._missed_at = now
     self.owed += 1
     if self.owed > self._frames or not 0.0 <= now - self._missed_at < self._seconds:
-      self.pair = (None, None)
+      self.pair, self.own = (None, None), None
 
 
 def _lock_path(params) -> str:
@@ -980,16 +1013,28 @@ def _turn_on(params, parked: Callable[[], bool], turn: Turn, intended: Any = Non
     record would select lane centering the moment it landed: before the last parked check, and for good if this
     stopped there or the record could not be taken away again. Storing it off selects nothing less: it selected
     nothing as it was. Where it cannot be made to read as not on, nothing else is written;
-  - the record of the parked choice stored on, and read back. It is stored before the switch so that the switch
-    is never on without it, and beside a switch that reads as not on it selects nothing yet;
-  - `parked` again, last of all and straight before the switch, so that nothing any write before it waited for
-    can have gone by since. Then the switch stored on, and read back;
-  - everything at one moment once more, and then whether a writer without a turn has turned lane centering off
-    since this turn began (Turn.turned_off_since). It is confirmed only where that reads as the whole parked
-    choice, with its seven own settings exactly as they were read at the first step, and nobody has turned it
-    off: the switch on beside its record, nothing holding it off, the leftover out of the way and all seven
-    settings the ones it was turned on with. Where it reads as anything else, or it was turned off, the switch
-    is stored off again and the record taken away.
+  - whether lane centering was turned off since this turn began, once more, and then the record of the parked
+    choice stored on, and read back. It is stored before the switch so that the switch is never on without it,
+    and beside a switch that reads as not on it selects nothing yet;
+  - whether it was turned off, a third time, now that the record is stored: where it was, the record is taken
+    away again and the switch is not written. Then `parked` again, last of all and straight before the switch,
+    so that nothing any write before it waited for can have gone by since. Then the switch stored on, and read
+    back;
+  - whether it was turned off, whatever became of reading the switch back, and where it was read back,
+    everything at one moment once more before that is asked. It is confirmed only where that reads as the whole
+    parked choice, with its seven own settings exactly as they were read at the first step, and nobody has
+    turned it off: the switch on beside its record, nothing holding it off, the leftover out of the way and all
+    seven settings the ones it was turned on with. Where it reads as anything else, or it was turned off, the
+    switch is stored off again and the record taken away.
+
+  Turning it off is asked about after every write of this turn, and before it answers anything about a switch
+  it wrote. A writer turning lane centering off waits for no turn, says so once its own write of the switch is
+  behind it, and takes the record away after that (_turn_off). So one that had said so before this turn's
+  record was read back is seen before the switch is written, and nothing is stored on. One that says so later
+  takes the record away after this turn stored it, and is seen once the switch has landed, also where the
+  switch could not be read back: a switch that may have landed on is not left beside its record because the
+  store was too busy to read. It is stored off, and where neither that nor taking the record away can be read,
+  lane centering is held off (HOLD_KEY) until a start settles it.
 
   So lane centering comes on with the last write, the switch, and with nothing before it, and stays on only as
   the configuration that was read before anything was stored. What stops before that, a parked check that
@@ -1024,6 +1069,8 @@ def _turn_on(params, parked: Callable[[], bool], turn: Turn, intended: Any = Non
         return REJECTED
     except Exception:
       return REJECTED
+  if turn.turned_off_since():
+    return REJECTED  # turned off while this turn read and waited: nothing of a choice is stored after that
   try:
     params.put_bool(CHOICE_KEY, True, block=True)
   except Exception:
@@ -1035,6 +1082,12 @@ def _turn_on(params, parked: Callable[[], bool], turn: Turn, intended: Any = Non
   if recorded is not CONFIRMED:
     # The switch is not written without its record. Beside a switch that is not on nothing is on, whatever became
     # of the record
+    _revoke_choice(params)
+    return REJECTED
+  # Asked with the record stored and the switch not yet written. Whoever turned lane centering off and said so
+  # before this point is seen here, and the switch is not written. Whoever says so after it takes the record away
+  # after it was stored here, since that is the last thing such a writer does
+  if turn.turned_off_since():
     _revoke_choice(params)
     return REJECTED
   try:
@@ -1052,30 +1105,45 @@ def _turn_on(params, parked: Callable[[], bool], turn: Turn, intended: Any = Non
     outcome = read_back(params, CENTERING_KEY, True)
   except Exception:
     outcome = UNCONFIRMED
-  if outcome is REJECTED:
-    _revoke_choice(params)
-  if outcome is not CONFIRMED:
-    return outcome
-  # All of it once more, at one moment: a setting of its own may have been stored since the first reading, by
-  # something that takes no turn. And only after that, whether a writer turned it off without waiting for this
-  # turn: it says so once its own write of the switch is behind it, so one that has not said so by now reads this
-  # turn's switch back afterwards, and one that has is not overruled by a switch that landed after its own
-  try:
-    held = configuration(params, WRITER_WAIT)
-  except Exception:
-    held = None
+  # Whether a writer turned it off without waiting for this turn is asked after the switch, whatever became of
+  # reading it back: a switch that could not be read back may have landed, on, beside the record. Such a writer
+  # says so once its own write of the switch is behind it, so one that has not said so by now reads this turn's
+  # switch back afterwards, and one that has is not overruled by a switch that landed after its own
   turned_off = turn.turned_off_since()
-  if held is None and not turned_off:
-    return UNCONFIRMED
-  if held is not None and held.chosen and held.own == own and not turned_off:
-    return CONFIRMED
+  if not turned_off and outcome is not CONFIRMED:
+    if outcome is REJECTED:
+      _revoke_choice(params)
+    return outcome
+  if not turned_off:
+    # All of it once more, at one moment: a setting of its own may have been stored since the first reading, by
+    # something that takes no turn. And only after that, once more, whether it was turned off
+    try:
+      held = configuration(params, WRITER_WAIT)
+    except Exception:
+      held = None
+    turned_off = turn.turned_off_since()
+    if held is None and not turned_off:
+      return UNCONFIRMED
+    if held is not None and held.chosen and held.own == own and not turned_off:
+      return CONFIRMED
   off = gone = False
   try:
     off = _store_off(params)
+  except Exception:
+    pass
+  try:
     gone = _revoke_choice(params)
   except Exception:
     pass
-  return REJECTED if off or gone else UNCONFIRMED  # read as not on, or with no record: nothing is selected. Else not known
+  if off or gone:
+    return REJECTED  # read as not on, or with no record: nothing is selected
+  if turned_off:
+    try:
+      if _latch_hold(params):
+        return REJECTED  # turned off, and what this turn stored could not be taken back: held off until a start settles it
+    except Exception:
+      pass
+  return UNCONFIRMED  # not known
 
 
 def turn_on(params, parked: Callable[[], bool], intended: Any = None, within: Turn | None = None) -> Outcome:

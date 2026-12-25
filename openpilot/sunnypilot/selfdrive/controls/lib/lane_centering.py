@@ -12,7 +12,9 @@ than the mode asks for on that frame: never toward the line, never past what the
 nothing on a frame it asks for nothing, whatever was built up before. What the mode adds is never faded out: it
 is gone on the first frame the mode is not acting, its line still trusted or not. And two-line centering taking
 over from it keeps no more of it than two-line centering itself asks for on that frame, and none of it the
-other way. A setting that is not a finite number is read as its default. And a frame whose path uncertainty is
+other way. Its seven own settings are steered with only as the one reading of the store held them that selected
+lane centering: a setting that is missing, no finite number or out of its range selects nothing, and none of
+them is read a second time on the way to the controller. And a frame whose path uncertainty is
 not usable is not acted on, in either mode, rather than read as a model with no confidence.
 
 The correction is a signed curvature added to the selected lateral command before the curvature limits, so
@@ -164,8 +166,10 @@ class LaneCenteringController:
     # it runs on (lane_correction.cycle_time: recorded time in a replay). Left None, the monotonic clock is read
     self.cycle_time = cycle_time
     self.enabled, self.no_fade = False, False
-    self._selection = Selection(params, round(SELECTION_PATIENCE / DT_CTRL), self._now()) if available else None
-    self._follow_selection()
+    # Its seven own settings. They are only ever the ones the pair that selects lane centering was read with, at
+    # one moment, each a value of its own type within its own range (Selection.own): never one read on its own,
+    # at another moment. Until a pair selects it they are the declared defaults, and once it is no longer
+    # selected they stay what it last steered with, which only the easing out of a plain off still goes by
     self.offset = DEFAULT_OFFSET
     self.e2e_authority = DEFAULT_E2E_AUTHORITY
     self.gain = DEFAULT_GAIN
@@ -173,6 +177,8 @@ class LaneCenteringController:
     self.single_line_enabled = False
     self.edge_line_distance = SINGLE_LINE_DEFAULT_DISTANCE
     self.lane_line_distance = SINGLE_LINE_DEFAULT_DISTANCE
+    self._selection = Selection(params, round(SELECTION_PATIENCE / DT_CTRL), self._now()) if available else None
+    self._follow_selection()
     self.correction = 0.0
     self.curved = False  # both lines trusted and the lane bends tighter than CURVE_MIN_CURVATURE
     self.straight = False  # both lines trusted and the lane measured as not a curve: the only time the curve cap lifts
@@ -189,35 +195,51 @@ class LaneCenteringController:
     self.single_line = False
     self.line_side = 0  # side of the car the One-Line Mode line is on, signed like the correction
 
-  def _float_param(self, key: str) -> float:
-    """A tuning value from the store, as tuning_value() makes it: held to its range, the default for one that is
-    missing or not a finite number."""
-    return tuning_value(key, self.params.get(key, return_default=True))
-
   def _now(self) -> float:
     return time.monotonic() if self.cycle_time is None else self.cycle_time
 
+  @staticmethod
+  def _steered_with(own) -> dict | None:
+    """Lane centering's seven own settings as the reading that selected it held them (Selection.own), by name,
+    each number held to its range as tuning_value() holds it. None where that is not all seven, each a value of
+    its own type within its own range (tuning_usable): lane centering is then not steered with at all. Nothing
+    is put in a setting's place here: no default, and no end of a range for a value outside it."""
+    try:
+      if not isinstance(own, dict) or not all(key in own and tuning_usable(key, own[key]) is True for key in TUNING_KEYS):
+        return None
+      return {key: tuning_value(key, own[key]) if key in TUNING_RANGES else own[key] for key in TUNING_KEYS}
+    except Exception:
+      return None
+
   def _follow_selection(self) -> None:
-    if self._selection is not None:
-      self.enabled, plainly_off = centering_choice(self._selection.pair)
-      self.no_fade = not self.enabled and not plainly_off
+    """What the pair read last selects, and with it the seven settings that pair was read with. Lane centering
+    is on only with both: the settings it steers with are the ones that selected it, from the same moment, and a
+    pair that says on without them selects nothing, and is no plain off either."""
+    if self._selection is None:
+      return
+    selected, plainly_off = centering_choice(self._selection.pair)
+    own = self._steered_with(self._selection.own) if selected else None
+    self.enabled = selected and own is not None
+    self.no_fade = not self.enabled and not plainly_off
+    if own is not None:
+      self.offset = own["LaneCenteringOffset"]
+      self.e2e_authority = own["LaneCenteringE2EAuthority"]
+      # Driver adjustable, and kept that way, for the same reason as the deadband below.
+      self.gain = own["LaneCenteringGain"]
+      # Driver adjustable, and kept that way: the tolerance that suits a road turns out to depend on
+      # the road, and comparing values needs them changeable between legs of a single drive.
+      self.deadband = own["LaneCenteringDeadband"]
+      self.single_line_enabled = own["LaneCenteringSingleLine"]
+      self.edge_line_distance = own["LaneCenteringSingleLineEdgeDist"]
+      self.lane_line_distance = own["LaneCenteringSingleLineLaneDist"]
 
   def get_params(self) -> None:
-    # On a car it is not offered on nothing here is used, so nothing is read
+    # On a car it is not offered on nothing here is used, so nothing is read. Everywhere else the pair and the
+    # seven settings come from the one reading (Selection): the store is asked for none of them here
     if self._selection is None:
       return
     self._selection.ask(self._now())
     self._follow_selection()
-    self.offset = self._float_param("LaneCenteringOffset")
-    self.e2e_authority = self._float_param("LaneCenteringE2EAuthority")
-    # Driver adjustable, and kept that way, for the same reason as the deadband below.
-    self.gain = self._float_param("LaneCenteringGain")
-    # Driver adjustable, and kept that way: the tolerance that suits a road turns out to depend on
-    # the road, and comparing values needs them changeable between legs of a single drive.
-    self.deadband = self._float_param("LaneCenteringDeadband")
-    self.single_line_enabled = self.params.get_bool("LaneCenteringSingleLine")
-    self.edge_line_distance = self._float_param("LaneCenteringSingleLineEdgeDist")
-    self.lane_line_distance = self._float_param("LaneCenteringSingleLineLaneDist")
 
   def reset(self) -> None:
     self.steer_hold_frames = 0

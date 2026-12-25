@@ -239,10 +239,13 @@ restore:
   and `turn_on` is told their values (`intended`): it stores nothing unless each is stored as that value, and
   leaves lane centering on only if all seven still read as they did once the switch has landed. A request that
   stops part way therefore leaves the switch off. Where the request turns the switch off, that is stored before
-  the first setting. With no turn to be had within a second, nothing of them is stored but off.
+  the first setting, and before any turn is waited for: `write_guarded` takes a turn for it only where one is
+  free that instant, and otherwise lets `turn_off` tell the writer that has it. Only the settings the request
+  holds beside off wait for a turn. With no turn to be had within a second, nothing of them is stored but off.
 - `turn_off` waits for no turn. Where another writer has it, the switch is stored off and one byte is added to
-  the lock file; the writer whose turn it is reads the file's length when its turn begins and again before it
-  reports lane centering as on (`Turn.turned_off_since`), stores the switch off again and answers `not saved`.
+  the lock file; the writer whose turn it is reads the file's length when its turn begins, again before it
+  stores the record and before it stores the switch, and again once the switch is stored, whether or not it
+  could be read back (`Turn.turned_off_since`), stores the switch off again and answers `not saved`.
   Where the byte cannot be added, `LaneCenteringHeldOff` is stored instead, and where neither can be done the
   off is answered `not confirmed`.
 - A backup restore never puts `Blendful` back. It turns `LaneCenteringEnabled` on only as a chosen, whole

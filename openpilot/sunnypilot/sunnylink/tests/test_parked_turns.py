@@ -12,6 +12,8 @@ writer is stopped at one named step, the other runs to its end, and the first go
 import base64
 import contextlib
 import os
+import threading
+import time
 from typing import Any
 from unittest import mock
 
@@ -69,9 +71,36 @@ class Ended(BaseException):
 
 @contextlib.contextmanager
 def no_patience():
-  """A writer that waits next to no time for another's turn: what it does when it cannot have one, without the wait."""
+  """A writer that waits next to no time for another's turn: what it does when it cannot have one, without the wait.
+  Not for a request that turns lane centering off: what that does must be seen with the wait a writer really has."""
   with mock.patch.object(lane_correction, "LOCK_TIMEOUT", 0.02):
     yield
+
+
+@contextlib.contextmanager
+def waits_noted(at_first=None):
+  """While this lasts, every time the thread that asked for this waits for something another writer has, a turn
+  or the store, is counted in what this gives, a list, before it waits. `at_first` runs the first time, before
+  that wait: all that goes on elsewhere while this thread waits. A writer waits by sleeping between tries."""
+  asking, real, waits = threading.current_thread(), time.sleep, []
+
+  def sleep(seconds):
+    if threading.current_thread() is asking:
+      waits.append(seconds)
+      if len(waits) == 1 and at_first is not None:
+        at_first()
+    real(seconds)
+
+  with mock.patch.object(lane_correction.time, "sleep", sleep):
+    yield waits
+
+
+def turned_off_said(params) -> int:
+  """How many times a writer without a turn has said that it turned lane centering off (the lock file's length)."""
+  try:
+    return os.path.getsize(lane_correction._lock_path(params))
+  except FileNotFoundError:
+    return 0
 
 
 class Device(OpenpilotTestCase):
@@ -183,18 +212,23 @@ class TestABackupPutBackBesideAnotherWriter(Device):
 
   def test_a_remote_request_does_the_same(self):
     # the other writer as the remote settings service is: one request that holds the setting and the switch as off.
-    # Off is stored first and waits for no turn. The setting has none, and the request says which of the two it saved
+    # Off is stored first and waits for no turn. The setting has none, and the request says which of the two it saved.
+    # With the wait a writer really has: off is stored, reported and said to the other writer before the first wait
     self.device(False)
     written: list[str] = []
     unconfirmed: list[str] = []
+    said, before_the_wait = turned_off_said(self.params), []
 
     def another_writer():
-      with no_patience(), self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {GAIN} could not be stored; saved: {CENTERING_KEY}; " +
-                                                                    f"not saved from {GAIN} on"):
+      with waits_noted(lambda: before_the_wait.append((list(written), turned_off_said(self.params)))) as waits, \
+           self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {GAIN} could not be stored; saved: {CENTERING_KEY}; " +
+                                                      f"not saved from {GAIN} on"):
         parked_only.write_guarded({GAIN: 0.8, CENTERING_KEY: False}, Params(), schema_rules(), "test", written, unconfirmed=unconfirmed,
                                   device=just_parked)
+      assert waits, "its setting did wait for a turn, as long as a writer waits"
 
     self.restore_stopped_before_the_switch(another_writer, self.NOT_ON_AGAIN)
+    assert before_the_wait == [([CENTERING_KEY], said + 1)], "off waited for nothing"
     assert written == [CENTERING_KEY] and unconfirmed == []
     assert self.held() == {CENTERING_KEY: False, **BACKUPS}
     self.off_and_stays_off()
@@ -364,11 +398,135 @@ class TestARequestThatTurnsItOnWithSettings(Device):
                                       ({GAIN: 0.8, CENTERING_KEY: False}, GAIN, [CENTERING_KEY])):
         with self.subTest(request=request):
           written: list[str] = []
-          with no_patience(), self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {refused} could not be stored"):
+          before_the_wait: list[Any] = []
+          # the request that turns it off is run with the wait a writer really has: off is stored before any of it
+          patience = contextlib.nullcontext() if CENTERING_KEY in saved else no_patience()
+
+          def at_the_first_wait(written=written, noted=before_the_wait):
+            noted.append((list(written), self.params.get(CENTERING_KEY)))
+
+          with patience, waits_noted(at_the_first_wait) as waits, \
+               self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {refused} could not be stored"):
             parked_only.write_guarded(dict(request), Params(), schema_rules(), "test", written, device=just_parked)
+          assert waits and before_the_wait == [(saved, CENTERING_KEY not in saved)], "what it stored, it stored before it waited"
           assert written == saved and self.params.get(GAIN) == OWN[GAIN]
           assert self.params.get(CENTERING_KEY) is (CENTERING_KEY not in saved)
       assert turn.turned_off_since(), "the writer whose turn it was is told of the off"
+    self.off_and_stays_off()
+    # the switch as off and nothing else: stored at once, with nothing waited for at all
+    self.device(True)
+    with selection_lock(self.params) as turn, waits_noted() as waits:
+      written = []
+      parked_only.write_guarded({CENTERING_KEY: False}, Params(), schema_rules(), "test", written, device=just_parked)
+      assert written == [CENTERING_KEY] and waits == [] and turn.turned_off_since() and self.params.get(CENTERING_KEY) is False
+    self.off_and_stays_off()
+    # and with no other writer about it is stored in a turn of its own, which says nothing to anybody
+    self.device(True)
+    said = turned_off_said(self.params)
+    with waits_noted() as waits, mock.patch.object(parked_only, "turn_off", wraps=parked_only.turn_off) as turned_off:
+      parked_only.write_guarded({CENTERING_KEY: False, GAIN: 0.8}, self.params, schema_rules(), "test", [], device=just_parked)
+    assert waits == [] and turned_off_said(self.params) == said and isinstance(turned_off.call_args.kwargs["within"], lane_correction.Turn)
+    assert self.held() == {CENTERING_KEY: False, **OWN, GAIN: 0.8}
+    self.off_and_stays_off()
+
+
+class TestARemoteOffWhileABackupIsBeingPutBack(Device):
+  NOT_ON_AGAIN = TestABackupPutBackBesideAnotherWriter.NOT_ON_AGAIN
+
+  @contextlib.contextmanager
+  def a_backup_being_put_back(self):
+    """The chosen backup being put back by another writer, on a thread of its own: stopped, with its turn, once
+    everything but the switch is stored and straight before it turns lane centering on. What this gives lets it
+    run to its end, once, and gives what it raised, or None where it raised nothing."""
+    real = parked_only.turn_on
+    reached, released, ended = threading.Event(), threading.Event(), []
+
+    def restore():
+      try:
+        self.manager._apply_config(dict(CHOSEN_BACKUP))
+        ended.append(None)
+      except BaseException as e:
+        ended.append(e)
+
+    restoring = threading.Thread(target=restore, daemon=True)
+
+    def turn_on_once_let(*args, **kwargs):
+      if threading.current_thread() is restoring:
+        assert {key: self.params.get(key) for key in TUNING_KEYS} == BACKUPS and self.params.get(CENTERING_KEY) is False
+        reached.set()
+        assert released.wait(60)
+      return real(*args, **kwargs)
+
+    def go_on():
+      released.set()
+      restoring.join(60)
+      assert not restoring.is_alive() and len(ended) == 1
+      return ended[0]
+
+    with mock.patch.object(parked_only, "turn_on", turn_on_once_let):
+      restoring.start()
+      try:
+        assert reached.wait(60), ended
+        yield go_on
+      finally:
+        go_on()
+
+  def test_an_off_asked_for_while_parked_is_stored_before_a_drive_can_start(self):
+    # review finding: a remote request that turns lane centering off waited for its turn first, up to a second,
+    # behind a backup being put back. In that second the backup turned lane centering on, a drive started, and
+    # the off, asked for while parked, failed its own parked check: lane centering was on for that drive
+    for was_on in (False, True):
+      with self.subTest(was_on=was_on):
+        self.device(was_on)
+        driving: list[int] = []
+        restored: list[Any] = []
+        written: list[str] = []
+        unconfirmed: list[str] = []
+        refused: list[str] = []
+        with self.a_backup_being_put_back() as go_on:
+          def meanwhile(go_on=go_on, restored=restored, driving=driving):
+            # all a second leaves time for: the backup turns lane centering on, and then the drive starts
+            restored.append(go_on())
+            driving.append(1)
+            self.params.put_bool("IsOffroad", False, block=True)
+
+          with waits_noted(meanwhile) as waits:
+            try:
+              parked_only.write_guarded({CENTERING_KEY: False}, Params(), schema_rules(), "test", written, unconfirmed=unconfirmed,
+                                        device=lambda driving=driving: (bool(driving), 0.0))
+            except RemoteWriteRefused as e:
+              refused.append(str(e))
+          selected_then = centering_selected(self.params)
+          if not restored:
+            meanwhile()
+        try:
+          assert waits == [], "off waited for the other writer's turn"
+          assert refused == [] and written == [CENTERING_KEY] and unconfirmed == [], "asked for while parked, it is stored"
+          assert not selected_then and not centering_selected(self.params), "and lane centering is not on in the drive that follows"
+          # the backup was told, turned nothing on, and says so
+          assert isinstance(restored[0], RemoteWriteRefused) and self.NOT_ON_AGAIN in str(restored[0])
+          assert self.held() == {CENTERING_KEY: False, **BACKUPS}
+          self.off_and_stays_off()
+        finally:
+          self.params.put_bool("IsOffroad", True, block=True)
+
+  def test_what_it_holds_beside_off_waits_for_its_turn_after_off_is_stored(self):
+    # the same request with a setting of lane centering's own: off first and at once, said to the writer that has
+    # the turn, and only then the wait for a turn for the setting, which it gets once the backup has stopped
+    self.device(True)
+    said = turned_off_said(self.params)
+    written: list[str] = []
+    seen: list[Any] = []
+    with self.a_backup_being_put_back() as go_on:
+      def meanwhile():
+        seen.append((list(written), turned_off_said(self.params), self.params.get(CENTERING_KEY)))
+        seen.append(go_on())
+
+      with waits_noted(meanwhile) as waits:
+        parked_only.write_guarded({GAIN: 0.8, CENTERING_KEY: False}, Params(), schema_rules(), "test", written, device=just_parked)
+    assert waits and seen[0] == ([CENTERING_KEY], said + 1, False), "off was stored, reported and said before anything was waited for"
+    assert isinstance(seen[1], RemoteWriteRefused) and self.NOT_ON_AGAIN in str(seen[1]), "the backup turned nothing on"
+    assert written == [CENTERING_KEY, GAIN] and self.held() == {CENTERING_KEY: False, **BACKUPS, GAIN: 0.8}
     self.off_and_stays_off()
 
 

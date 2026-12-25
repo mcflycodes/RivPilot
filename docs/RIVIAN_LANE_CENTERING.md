@@ -96,7 +96,11 @@ Lane centering is the only optional feature that adds anything to the model's st
   time it reads its settings. Where the switch is on beside its record and one of the seven is
   missing or stored as a value that cannot be used, lane centering does not run, and both
   screens show it off: it is not steered with on a default in that setting's place, which nobody
-  chose it with. The next start stores such a switch off. Nothing RivPilot stores leaves the
+  chose it with. And the seven values steering uses are the ones from that very reading, the ones
+  that made the configuration whole. It reads none of them a second time, so a value stored
+  between two reads cannot be steered with as its default or as the end of its range. While the
+  store is busy the settings read last stay in use together with the switch read last, and go
+  with it. The next start stores such a switch off. Nothing RivPilot stores leaves the
   seven in that state. It takes a value lost from the store or written into it by something
   else.
 - **Turning it on again stores nothing.** Where lane centering is already on as that whole parked
@@ -159,8 +163,12 @@ Lane centering is the only optional feature that adds anything to the model's st
   to a second for its turn. If it does not get one, it stores nothing of them and says so.
 - **Turning it off is never held up, and stands.** Off waits for no turn. Where another writer is
   in the middle of turning lane centering on at that moment, that writer is told, checks before
-  it reports anything, and stores lane centering off again: off wins over every turn that began
-  before it, and that writer reports its own change as not saved. Something that turns lane
+  each thing it stores and again once its switch is stored, also where it could not read that
+  switch back, and stores lane centering off again: off wins over every turn that began
+  before it, and that writer reports its own change as not saved. A Sunnylink request that turns
+  lane centering off stores that first of all it holds of lane centering, before it waits for a
+  turn for anything else, so a backup being put back at that moment cannot turn lane centering on
+  ahead of it. Something that turns lane
   centering on afterwards is a later choice. Once off was asked for while parked, lane centering
   is off even if the switch itself could not be stored: the record of the choice is taken away,
   so the switch selects nothing and the next start stores it off. Where the other writer could
@@ -199,9 +207,9 @@ Lane centering is the only optional feature that adds anything to the model's st
   more than two seconds old, that says no drive has started. The stored parked flag still reads
   parked at the start of a drive, so it is not enough on its own. Without that evidence a
   request that names one of them is refused whole, and it is asked again right before each
-  write. A value that is not a finite number is stored by nobody. The screen shows the value
-  lane centering uses for what is stored: its default when that is no number, and the end of
-  its range when it lies outside it.
+  write. A value that is not a finite number is stored by nobody. The screen shows a stored
+  value as its default when that is no number, and as the end of its range when it lies outside
+  it. Lane centering does not run beside such a value.
 - **What Sunnylink and a backup send is judged as it was sent.** For the switch and its seven
   settings, a value counts only as exactly what that setting can hold: a switch spelled as on or
   as off and nothing else, a number written as a plain number that is finite and inside that
@@ -390,7 +398,9 @@ through Sunnylink.
 
 The tuning defaults match what RivPilot's earlier builds ran. The switch does not: those builds
 ran lane centering unless it was turned off, and here it is off until it is turned on. A stored
-tuning value that is not a finite number is read as the setting's default.
+tuning value that is not a finite number, or lies outside its range, is not steered with: lane
+centering does not run beside it. The screen shows such a value as the setting's default, or as
+the end of its range.
 
 What carries over from an earlier build depends on which build the truck ran last:
 

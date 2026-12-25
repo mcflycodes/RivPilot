@@ -27,6 +27,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
                                                                           MIN_V_EGO, PARAM_KEYS, RELEASE_TAU, SINGLE_LINE_DEFAULT_DISTANCE,
                                                                           SINGLE_LINE_MAX_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_NEAR_X,
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
+from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import SELECTION_PATIENCE
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import SwitchFiles, put_file, put_folder, store_busy as _store_busy
 
@@ -71,11 +72,31 @@ class FakeParams(SwitchFiles):
     return self.values[key]
 
 
-def _read_as(params, key, value):
-  """That setting as the controller's own read of it meets it, with the file the store holds left as it is: one
-  that changed after the selection was read beside all seven. A setting stored as a value that cannot be used is
-  another matter: with it lane centering is not selected at all."""
-  dict.__setitem__(params.values, key, value)
+class ReadsOtherwise(FakeParams):
+  """A stand-in store whose own reads give `read`, whatever its files hold, and note what was asked: what a read
+  of a setting made at another moment than the reading that selected lane centering could meet. The files are
+  what that reading reads, with the switch."""
+  def __init__(self, read, **stored):
+    super().__init__(**stored)
+    self.read, self.asked = read, []
+
+  def get_bool(self, key):
+    self.asked.append(key)
+    return bool(self.read)
+
+  def get(self, key, return_default=False):
+    self.asked.append(key)
+    return self.read
+
+
+# every setting of lane centering's own at a value of its range that is not its default, as FakeParams takes them
+CHOSEN = {"offset": 0.05, "authority": 0.9, "gain": 0.5, "deadband": 0.03, "single_line": True, "edge_dist": 1.6, "lane_dist": 1.4}
+
+
+def _tuning(controller):
+  """The seven settings the controller steers with, under the names FakeParams takes them by."""
+  return {"offset": controller.offset, "authority": controller.e2e_authority, "gain": controller.gain, "deadband": controller.deadband,
+          "single_line": controller.single_line_enabled, "edge_dist": controller.edge_line_distance, "lane_dist": controller.lane_line_distance}
 
 
 def _path(y, y_std=0.1):
@@ -600,23 +621,23 @@ class TestLaneCentering(unittest.TestCase):
   def test_gain_is_clamped_to_the_ceiling(self):
     # An out of range value must not let the nudge exceed MAX_RAW_CORRECTION
     controller = _controller(gain=99.0)
-    assert controller.gain == MAX_GAIN
-    # stored like that, lane centering is not selected in the first place: nothing is added at all
-    assert not controller.enabled
+    # stored like that, lane centering is not selected in the first place: nothing is added at all. And the value
+    # does not reach the controller, as itself or as the ceiling in its place: it steers with nothing no reading chose
+    assert not controller.enabled and controller.gain == DEFAULT_GAIN
     _, output = _converge(_model(left=-1.0, right=2.6, path_std=0.9), gain=99.0, frames=600, speed=6.0)
     assert output == 0.0
-    # and one that reaches the controller's own read all the same is held to the ceiling, and steers as the ceiling does
+    # nor does it by any read of the controller's own: there is none. With every read through the store giving it,
+    # beside a gain stored at the ceiling, the controller asks the store nothing and steers as the ceiling does
     outputs = []
-    for gain in (99.0, MAX_GAIN):
-      params = FakeParams()
-      _read_as(params, "LaneCenteringGain", gain)
+    for params in (ReadsOtherwise(99.0, gain=MAX_GAIN), FakeParams(gain=MAX_GAIN), FakeParams(gain=MAX_GAIN + 5e-7)):
       controller = LaneCenteringController(params)
       controller.get_params()
-      assert controller.enabled and controller.gain == MAX_GAIN
+      assert controller.enabled and controller.gain == MAX_GAIN, "a hair past the ceiling, as a control that steps to it stores it, is the ceiling"
       for _ in range(600):
         output = _update(controller, _model(left=-1.0, right=2.6, path_std=0.9), speed=6.0)
       outputs.append(output)
-    assert outputs[0] == outputs[1] != 0.0 and abs(outputs[0]) <= MAX_RAW_CORRECTION + 1e-12
+      assert getattr(params, "asked", []) == []
+    assert outputs[0] == outputs[1] == outputs[2] != 0.0 and abs(outputs[0]) <= MAX_RAW_CORRECTION + 1e-12
 
   def test_deadband_sets_how_much_of_the_error_is_acted_on(self):
     # 20 cm off the middle. A 4 cm deadband leaves 16 cm to act on, a 10 cm one leaves 10 cm.
@@ -627,8 +648,14 @@ class TestLaneCentering(unittest.TestCase):
     assert narrow == approx(1.6 * wide, rel=1e-3)
 
   def test_deadband_is_clamped_to_its_range(self):
-    assert _controller(deadband=-1.0).deadband == 0.0
-    assert _controller(deadband=99.0).deadband == MAX_CENTER_ERROR_DEADBAND
+    # out of its range it selects nothing, and is not steered with as the end of the range either
+    for deadband in (-1.0, 99.0):
+      controller = _controller(deadband=deadband)
+      assert not controller.enabled and controller.deadband == CENTER_ERROR_DEADBAND
+    # a hair past either end, as a control that steps to that end stores it, is that end
+    for deadband, held_to in ((-5e-7, 0.0), (MAX_CENTER_ERROR_DEADBAND + 5e-7, MAX_CENTER_ERROR_DEADBAND)):
+      controller = _controller(deadband=deadband)
+      assert controller.enabled and controller.deadband == held_to
 
   def test_zero_deadband_leaves_no_holding_zone(self):
     # 2 mm off the middle, which any ordinary deadband would swallow
@@ -782,7 +809,13 @@ class TestLaneCentering(unittest.TestCase):
     assert output == 0.0 and unclear.holding
 
   def test_single_line_distances_are_clamped(self):
-    controller, _ = _single(frames=1, model=_one_line(1), edge_dist=0.0, lane_dist=9.0)
+    # out of their range they select nothing, and are not steered with as the ends of the range either
+    controller, output = _single(frames=1, model=_one_line(1), edge_dist=0.0, lane_dist=9.0)
+    assert not controller.enabled and output == 0.0
+    assert controller.edge_line_distance == controller.lane_line_distance == SINGLE_LINE_DEFAULT_DISTANCE
+    # a hair past either end, as a control that steps to that end stores it, is that end
+    controller, _ = _single(frames=1, model=_one_line(1), edge_dist=SINGLE_LINE_MIN_DISTANCE - 5e-7, lane_dist=SINGLE_LINE_MAX_DISTANCE + 5e-7)
+    assert controller.enabled
     assert controller.edge_line_distance == SINGLE_LINE_MIN_DISTANCE
     assert controller.lane_line_distance == SINGLE_LINE_MAX_DISTANCE
 
@@ -1420,23 +1453,27 @@ class TestLaneCentering(unittest.TestCase):
       for _ in range(50):
         assert _update(controller, model) == 0.0 and controller.correction == 0.0 and not controller.active
       controller.reset()
-    # One that reaches the controller's own read all the same reads as its default
-    params = FakeParams(single_line=True)
-    _read_as(params, key, value)
+    # review finding: it reached the controller all the same where the controller's own read of the setting met
+    # it, a moment after the reading that selected lane centering beside seven usable values, and was steered
+    # with as its default. The controller has no read of its own now. With every read through the store giving
+    # that value, it asks the store nothing and steers on the seven that were read with the switch
+    params = ReadsOtherwise(value, **CHOSEN)
     controller = LaneCenteringController(params)
     controller.get_params()
-    assert getattr(controller, attribute) == default and controller.enabled
-    # and it steers exactly as it does on the defaults, in both modes
+    assert controller.enabled and _tuning(controller) == CHOSEN and getattr(controller, attribute) != default
+    # exactly as a controller does whose store holds those seven and reads as it holds, in both modes
     for model in (_model(**OFF_CENTER), _model(model_y=0.4), _one_line(1, near=1.0), _one_line(2, near=1.0)):
-      reference = LaneCenteringController(FakeParams(single_line=True))
+      reference = LaneCenteringController(FakeParams(**CHOSEN))
       reference.get_params()
       steered = False
       for _ in range(50):
         out = _update(controller, model)
         assert math.isfinite(out) and out == _update(reference, model)
         steered = steered or out != 0.0
-      assert steered, "the defaults add something here: what is compared is not nothing with nothing"
+      assert steered, "what was chosen adds something here: what is compared is not nothing with nothing"
       controller.reset()
+    controller.get_params()
+    assert params.asked == [] and controller.enabled and _tuning(controller) == CHOSEN
 
   @parameterized.expand(itertools.product(FLOAT_SETTINGS, [None, "junk", b"", [1.0]]))
   def test_unreadable_setting_reads_as_its_default(self, key, value):
@@ -1713,15 +1750,84 @@ class TestLaneCentering(unittest.TestCase):
       controller.get_params()
     assert params.reads == [] and not controller.enabled and controller._selection is None
     assert _update(controller, _model(**OFF_CENTER)) == 0.0 and controller.correction == 0.0
-    # where it is offered, a refresh reads each of its tuning values through the store. The two switches that say
-    # which correction is selected are read from their own files, together (lane_correction.read_switches)
+    # where it is offered, a refresh reads none of its tuning values through the store either. They are read from
+    # their own files with the switches that say which correction is selected, all at one moment, and what is
+    # steered with is what that one reading held (lane_correction.steering)
     params = Counting()
-    controller = LaneCenteringController(params)
-    controller.get_params()
-    assert set(params.reads) == set(PARAM_KEYS) - {"LaneCenteringEnabled"} and controller.enabled
+    readings = []
+    real = lane_correction.steering
+    with mock.patch.object(lane_correction, "steering", lambda *args, **kwargs: readings.append(real(*args, **kwargs)) or readings[-1]):
+      controller = LaneCenteringController(params)
+      controller.get_params()
+    assert params.reads == [] and controller.enabled and len(readings) == 2 and set(readings[-1].own) == set(PARAM_KEYS) - {"LaneCenteringEnabled"}
     params.values["Blendful"] = True
     controller.get_params()
-    assert not controller.enabled
+    assert not controller.enabled and params.reads == []
+
+  # --- review follow-up: what lane centering steers with is what the reading that selected it held
+
+  def test_a_setting_stored_right_after_the_selection_was_read_is_not_steered_with(self):
+    # review finding: a setting stored between the reading that selected lane centering and the controller's own
+    # read of that setting, as no number or outside its range, was steered with as its default or as the end of
+    # its range, with lane centering still on. It is steered with as that reading held it, until the next refresh
+    # reads all of it again and selects nothing
+    model = _model(**OFF_CENTER)
+    for key, stored in (("LaneCenteringGain", 99.0), ("LaneCenteringGain", float("nan")), ("LaneCenteringDeadband", -1.0),
+                        ("LaneCenteringOffset", float("inf")), ("LaneCenteringE2EAuthority", 7.0), ("LaneCenteringSingleLineEdgeDist", 0.0),
+                        ("LaneCenteringSingleLineLaneDist", float("-inf")), ("LaneCenteringSingleLine", 0)):
+      with self.subTest(key=key, stored=stored):
+        params = FakeParams(**CHOSEN)
+        controller = LaneCenteringController(params)
+        reference = LaneCenteringController(FakeParams(**CHOSEN))
+        reference.get_params()
+        real, landed = lane_correction._read, []
+
+        def read(store, keys, wait, one, real=real, landed=landed, params=params, key=key, stored=stored):
+          held = real(store, keys, wait, one)
+          if not landed:  # straight after the reading, before the controller makes anything of it
+            landed.append(held)
+            params.values[key] = stored
+          return held
+
+        with mock.patch.object(lane_correction, "_read", read):
+          controller.get_params()
+        assert len(landed) == 1 and isinstance(landed[0], tuple), "the store was read, once"
+        assert params.get(key) is stored, "and the setting was stored after that"
+        assert controller.enabled and _tuning(controller) == CHOSEN, "on, with the seven that were read with the switch"
+        settled = 0.0
+        for _ in range(300):
+          settled = _update(controller, model)
+          assert settled == _update(reference, model)
+        assert settled != 0.0 and controller.active
+        # the next refresh reads the seven with the switch again: no whole configuration, nothing selected, and what
+        # was being added is gone on the next frame, not eased out. What was stored never reaches the controller
+        controller.get_params()
+        assert not controller.enabled and controller.no_fade and _tuning(controller) == CHOSEN
+        assert _update(controller, model) == 0.0 and controller.correction == 0.0 and not controller.active
+
+  def test_while_the_store_is_busy_it_steers_on_with_the_settings_it_was_selected_with(self):
+    # A write is in progress at a refresh, and one of the settings' files has changed meanwhile. The pair read last
+    # stands in, and so do the seven it was read with: the setting is not read on its own beside the old pair
+    model = _model(**OFF_CENTER)
+    controller = LaneCenteringController(FakeParams(**CHOSEN))
+    controller.get_params()
+    reference = LaneCenteringController(FakeParams(**CHOSEN))
+    reference.get_params()
+    for _ in range(300):
+      assert _update(controller, model) == _update(reference, model)
+    with _store_busy(controller.params):
+      controller.params.values["LaneCenteringGain"] = 0.2
+      controller.get_params()
+      assert controller.enabled and _tuning(controller) == CHOSEN
+      for frame in range(30):
+        assert _update(controller, model) == _update(reference, model) != 0.0, frame
+        assert _tuning(controller) == CHOSEN
+    # read again once the store is free: the whole configuration as it is now, and steered with as that
+    out = _update(controller, model)
+    selection = controller._selection
+    assert selection is not None and selection.owed == 0, "it was read"
+    assert controller.enabled and _tuning(controller) == {**CHOSEN, "gain": 0.2}
+    assert out != _update(reference, model)
 
   # --- review follow-up: the two switches are read as the store held them at one moment, under the store's own lock,
   # --- and the control loop never waits for that lock
