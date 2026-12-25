@@ -7,9 +7,11 @@ import multiprocessing
 import os
 from contextlib import ExitStack
 from itertools import count, islice
+from pathlib import Path
 from unittest.mock import patch
 
-from openpilot.cereal import messaging
+from openpilot.cereal import log, messaging
+from openpilot.common.basedir import BASEDIR
 from openpilot.common.hardware import PC
 from openpilot.common.params import Params
 from openpilot.selfdrive.test.process_replay.migration import migrate_all
@@ -20,6 +22,9 @@ from openpilot.system.manager.process import PythonProcess
 from openpilot.tools.lib.logreader import LogReader
 
 SHA256 = "2f2574c057b7cb55fbb2e05c99c5f1b1d6d894222422c4b51d4363ad66e6c840"
+# Pin the fuzzy match actually emitted for this fixture. A different selection is a different replay.
+MODEL = Path("openpilot/sunnypilot/neural_network_data/neural_network_lateral_control/KIA_K5_2021.json")
+MODEL_SHA256 = "9f57a16bb0a8f83494ef4eba11dd79e33d88aa1dbf0b4ea45bb511d1fceb3046"
 MS = 1_000_000
 
 
@@ -210,6 +215,22 @@ def idle(row):
   require(not (ss.enabled or ss.active or cc.enabled or cc.latActive or cc.longActive or active_tx(row)), "unexpected engagement")
 
 
+def digest_bytes(m):
+  msg = m.as_builder()
+  if m.which() == "carState":
+    msg.carState.cumLagMs = 0  # the same host scheduling diagnostic ignored by process replay
+  elif m.which() == "carParamsSP":
+    nn = msg.carParamsSP.neuralNetworkLateralControl
+    path = Path(nn.model.path)
+    require(nn.model.path == str(Path(BASEDIR) / MODEL) and path.resolve(strict=True) == path, "unexpected model path")
+    require(nn.model.name == path.stem and nn.fuzzyFingerprint, "unexpected model identity")
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == MODEL_SHA256, "unexpected model content")
+    nn.model.path = str(path.relative_to(BASEDIR))
+    # Copy again to discard the original Text allocation (including its checkout-dependent size).
+    msg = msg.as_reader().as_builder()
+  return msg.to_bytes()
+
+
 def verify(packets, trace, pandas):
   (press, rise), = edges(packets)
   rows = list(cycles(packets, trace))
@@ -243,11 +264,8 @@ def verify(packets, trace, pandas):
     state, command = row["selfdriveState"].selfdriveState, row["carControl"].carControl
     if state.enabled or state.active or command.enabled or command.latActive or command.longActive or active_tx(row):
       require(all(m.valid for m in row.values()), "invalid engagement")
-    for name, m in sorted(row.items()):
-      msg = m.as_builder()
-      if name == "carState":
-        msg.carState.cumLagMs = 0  # the same host scheduling diagnostic ignored by process replay
-      digest.update(msg.to_bytes())
+    for _, m in sorted(row.items()):
+      digest.update(digest_bytes(m))
   print(f"{len(rows)} cycles, {len(startup)} startup ACC cycles, press {press}, rise {rise},",
         f"card {cs.logMonoTime}, selfdrived {ss.logMonoTime}, controlsd {cc.logMonoTime},",
         f"sendcan {rows[index + 1]['sendcan'].logMonoTime}, SHA256 {digest.hexdigest()}")
@@ -262,13 +280,18 @@ def fixture():
   raw = list(LogReader.from_bytes(data))
   settings = [p.value for m in raw if m.which() == "initData" for p in m.initData.params.entries if p.key == "DisengageOnAccelerator"]
   require(settings == [b"0"], "unexpected accelerator setting")
-  # Standard migration clears the obsolete gas bit. Keep manager reports and Panda permissions as recorded.
-  messages = migrate_all(raw, panda_states=True)
+
+  def can_bytes(log):
+    return [m.as_builder().to_bytes() for m in log if m.which() == "can"]
 
   def permissions(log):
     return [(m.logMonoTime, m.valid, [p.controlsAllowed for p in m.pandaStates]) for m in log if m.which() == "pandaStates"]
 
+  # Snapshot before migration so even an in-place change cannot alter both sides of the comparison.
+  packets = can_bytes(raw)
   original = permissions(raw)
+  messages = migrate_all(raw, panda_states=True)  # clears the obsolete Panda gas bit
+  require(packets == can_bytes(messages), "CAN changed during migration")
   require(original and original[0][1] and original[0][2] == [True] and original == permissions(messages), "Panda permission change")
   return messages, settings[0] == b"1"
 
@@ -283,10 +306,41 @@ def refuses(reason, check, *args):
     raise ValueError(f"accepted {reason}")
 
 
+def check_model_digest(raw):
+  before = raw.as_builder().to_bytes()
+  expected = raw.as_builder()
+  expected.carParamsSP.neuralNetworkLateralControl.model.path = str(MODEL)
+  encoded = digest_bytes(raw)
+  with log.Event.from_bytes(encoded) as canonical:
+    require(canonical.to_dict() == expected.to_dict(), "changed more than checkout prefix")
+  require(raw.as_builder().to_bytes() == before, "modified raw carParamsSP")
+
+  changed = raw.as_builder()
+  changed.carParamsSP.flags ^= 1
+  require(digest_bytes(changed.as_reader()) != encoded, "ignored carParamsSP flags")
+
+  altered = raw.as_builder()
+  nn = altered.carParamsSP.neuralNetworkLateralControl
+  path = Path(nn.model.path)
+  for wrong in (MODEL, path.parent.parent / path.name, path.parent / ".." / path.parent.name / path.name, path.with_name("MOCK.json")):
+    nn.model.path = str(wrong)
+    refuses("unexpected model path", digest_bytes, altered.as_reader())
+  nn.model.path = str(path)
+  nn.model.name = "MOCK"
+  refuses("unexpected model identity", digest_bytes, altered.as_reader())
+  nn.model.name = MODEL.stem
+  nn.fuzzyFingerprint = False
+  refuses("unexpected model identity", digest_bytes, altered.as_reader())
+  with patch.object(Path, "read_bytes", return_value=b"altered"):
+    refuses("unexpected model content", digest_bytes, raw)
+  print("Rejected changes to model path, identity and content")
+
+
 def negative_controls(messages, disengage, packets, trace):
   # Exercise the verifier on genuine results. Never feed a substituted command back to a process.
   (press, rise), = edges(packets)
   rows = list(cycles(packets, trace))
+  check_model_digest(next(r["carParamsSP"] for r in rows if "carParamsSP" in r))
   positive = next(r for r in rows if r["selfdriveState"].selfdriveState.enabled)
   refuses("out-of-order trigger", list, cycles(packets, [trace[1], trace[0], *trace[2:]]))
   refuses("unexpected engagement", idle, rows[0] | {"selfdriveState": positive["selfdriveState"]})
