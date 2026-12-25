@@ -55,7 +55,7 @@ class RivianAdmission:
     self.CI = CI
     self.long = AxisRequest()
     self.lat = AxisRequest()
-    self.continuity = SteeringContinuity()
+    self.continuity = SteeringContinuity(CI.CP)
     self.last_packet = 0
     self.last_status = 0
     self.last_stalk = 0
@@ -67,7 +67,7 @@ class RivianAdmission:
     self.moving = False
     self.denied = False
 
-  def update(self, CS, now: int, ready: bool, can_packets, can_now: int, CC=None):
+  def update(self, CS, now: int, ready: bool, can_packets, can_now: int, sm=None):
     # One timestamp per pandad event, shared by every frame inside it. Reject a
     # drain that disagrees with packet time, including across card reads.
     ordered = bool(can_packets)
@@ -107,9 +107,11 @@ class RivianAdmission:
     brake = CS.brakePressed or CS.regenBraking or any(pt.vl_all["iBESP2"]["iBESP2_BrakePedalApplied"])
     cancel = any(b.type == Button.Type.cancel for b in CS.buttonEvents)
     up = any(s in (1, 2) for s in stalk)
-    self.continuity.update(CS, self.CI.CC, self.lat.active, CC)
+    moving = moving_in_drive(CS, self.CI.CP)
+    self.continuity.update(CS, self.CI.CC, self.lat.active, moving, now, sm)
     # Without MADS the UI and engagement machine have no cruise-only state.
-    if self.continuity.releasing and not self.CI.CP.alternativeExperience & Experience.ENABLE_MADS:
+    independent = self.CI.CP.alternativeExperience & Experience.ENABLE_MADS and (sm is None or sm["carControlSP"].mads.available)
+    if self.continuity.releasing and not independent:
       self.denied = True
 
     # Repeat an off request if a process missed a cancellation or asked after its entry expired.
@@ -121,7 +123,7 @@ class RivianAdmission:
     if self.continuity.releasing:
       self.lat.clear()
     self.moving = (not self.continuity.releasing and ready and drive and fresh and not lost and not brake and
-                   moving_in_drive(CS, self.CI.CP) and speed >= STALK_MIN_REQUEST_SPEED and
+                   moving and speed >= STALK_MIN_REQUEST_SPEED and
                    abs(speed - CS.vEgoRaw) <= SPEED_MISMATCH and prop["VDM_VehicleSpeedQ"] == 1 and
                    pt.vl["ESP_Status"]["ESP_Vehicle_Speed_Q"] == 1 and pt.vl["iBESP2"]["iBESP2_BrakePedalApplied_Q"] == 1 and
                    len(pt.vl_all["ESP_Status"]["ESP_Vehicle_Speed"]) <= 1 and len(pt.vl_all["VDM_PropStatus"]["VDM_VehicleSpeed"]) <= 1 and
@@ -198,20 +200,21 @@ class RivianAdmission:
     mads = CC_SP.mads
     lateral = self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
                               mads.active if mads.available else enabled, self.moving)
-    self.continuity.observe_command(CC, mads, lateral)
     CS = self.CI.CS.out
+    self.continuity.observe_command(CS, lateral, CC, CC_SP, sm.logMonoTime["carControl"])
     self.denied = (not CS.brakePressed and not CS.regenBraking and
                    ((CC.enabled and self.cruise and not enabled and not self.long.pending) or
                     (CC.latActive and not lateral and not self.lat.pending and not self.continuity.releasing and
                      (mads.active or self.cruise))))
-    if ((CC.latActive and not lateral) or
+    steer = lateral and not self.continuity.cutoff and not self.continuity.releasing
+    if ((CC.latActive and not steer) or
         (not enabled and (CC.enabled or CC.longActive or CC.actuators.accel or CC.cruiseControl.resume))):
       cc = CC.as_builder()
       if not enabled:
         cc.enabled = cc.longActive = cc.cruiseControl.resume = False
         cc.actuators.accel = 0.
         cc.cruiseControl.cancel = cc.cruiseControl.cancel or self.cruise
-      if not lateral:
+      if not steer:
         cc.latActive = False
       return cc.as_reader()
     return CC

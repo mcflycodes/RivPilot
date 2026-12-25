@@ -2,6 +2,7 @@
 import os
 import time
 import threading
+from copy import copy
 
 import openpilot.cereal.messaging as messaging
 
@@ -610,6 +611,15 @@ class SelfdriveD:
 
     if self.mads.rivian_angle:
       self.mads.update_rivian_alerts(alerts_sp, clear_event_types)
+    # A simultaneous temporary fault ties the manual-steering alert on
+    # priority. Preserve the fault and its prompt, and show the lasting loss.
+    if self.CP.brand == "rivian" and self.enabled and self.events_sp.has(custom.OnroadEventSP.EventName.manualSteeringRequired):
+      for i, alert in enumerate(alerts):
+        if alert.alert_type == "steerTempUnavailableSilent/warning":
+          notice = copy(alert)
+          notice.alert_text_2 = "Manual Steering Required"
+          notice.alert_size = log.SelfdriveState.AlertSize.mid
+          alerts[i] = notice
     self.AM.add_many(self.sm.frame, alerts + alerts_sp)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 

@@ -14,6 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.car.rivian_admission import RivianControlSession
+from openpilot.selfdrive.car.rivian_steering import native_cutoff
 from openpilot.selfdrive.controls.lib.drive_helpers import lateral_timing
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -257,6 +258,11 @@ class Controls(ControlsExt):
     # Report a rejected session even when both commands are already zero.
     cc_send.valid = CS.canValid and not (self.rivian_session is not None and self.rivian_session.refused)
     cc_send.carControl = CC
+    # Bind the reason for an inhibited request to this exact carControl.
+    self.rivian_cutoff_time = 0
+    if (self.rivian_session is not None and cc_send.valid and self.lat_active and not CC.latActive and
+        native_cutoff(self.CP, CS) and not CS.steerFaultTemporary and not CS.steerFaultPermanent):
+      self.rivian_cutoff_time = cc_send.logMonoTime
     self.pm.send('carControl', cc_send)
 
   def run(self):

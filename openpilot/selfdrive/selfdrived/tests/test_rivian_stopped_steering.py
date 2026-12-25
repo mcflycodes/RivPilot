@@ -3,6 +3,7 @@ from functools import partial
 from unittest.mock import patch
 
 from opendbc.car.rivian.turn_pause import RESUME_FRAMES
+from openpilot.common.params import Params
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.selfdrived.tests import test_rivian_admission
@@ -243,7 +244,8 @@ class TestStoppedNative(OpenpilotTestCase):
     pause.enabled, pause.min_speed, pause.reengage_delay = True, 10, 1
     t.speed = 0.
     r.step()
-    self.assertNotEqual(steering(t), OFF)
+    self.assertEqual(steering(t) != OFF, angle)
+    self.assertTrue(r.mads.active)
     step = t.step
 
     def signal_step(lat_active, **kw):
@@ -301,44 +303,253 @@ class TestStoppedNative(OpenpilotTestCase):
     self.assertTrue(steering(t)[0])
 
 
-class TestTorqueLoop(OpenpilotTestCase):
-  def test_native_standstill_cutoff(self):
-    # Torque-only Rivians have no steering-only gesture and cannot steer
-    # at standstill. The normal controlsd cutoff interrupts steering there.
+class TestLowSpeedLoop(OpenpilotTestCase):
+  def start(self, angle, mads=True):
     r = test_rivian_admission.TestRivianControlLoop()
     make = test_rivian_admission.make_car
-    with patch.object(test_rivian_admission, "make_car", lambda **kw: make(**(kw | {"angle": False}))):
+
+    def make_profile(**kwargs):
+      Params().put_bool("Mads", mads, block=True)
+      return make(**(kwargs | {"angle": angle}))
+
+    with patch.object(test_rivian_admission, "make_car", make_profile):
       r.setUp()
     t = r.t
     r.sd.sm["pandaStates"][0].safetyParam = t.CP.safetyConfigs[0].safetyParam
-    self.assertFalse(t.CP.steerAtStandstill)
-    t.stalk = 1
-    r.cycle()
-    t.stalk = 0
-    for _ in range(5):
-      r.cycle()
-      self.assertEqual(r.status, "disengaged")
-      self.assertEqual(steering(t), OFF)
+    self.assertEqual(t.CP.steerAtStandstill, angle)
+    self.assertEqual(r.sd.mads.enabled_toggle, mads)
+    return r, t
 
-    for _ in range(2):
-      t.stalk = 3
+  def cruise(self, r, t):
+    t.stalk = 3
+    r.cycle()
+    t.stalk, t.acc = 0, True
+    for _ in range(20):
       r.cycle()
-      t.stalk, t.acc = 0, True
-      for _ in range(5):
-        r.cycle()
-      self.assertEqual(r.status, "engaged")
-      self.assertTrue(steering(t)[1])
-      t.speed = 0.
-      r.cycle()
-      for t.speed in (0., 0., .3, 1., 15.):
-        r.cycle()
-        self.assertFalse(r.cc.latActive)
-        self.assertEqual(steering(t), OFF)
-        self.assertTrue(r.cc.longActive)
-        self.assertEqual(r.status, "long_only")
+    self.assertEqual(r.status, "engaged")
+    self.assertNotEqual(steering(t), OFF)
+
+  @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
+  def test_uninterrupted(self, angle, mads):
+    r, t = self.start(angle, mads)
+    if not angle:
       t.stalk = 1
       r.cycle()
-      self.assertFalse(r.cc.enabled or r.cc.latActive)
-      t.stalk, t.acc = 0, False
+      t.stalk = 0
       for _ in range(5):
         r.cycle()
+        self.assertEqual(r.status, "disengaged")
+        self.assertEqual(steering(t), OFF)
+
+    self.cruise(r, t)
+    plan = r.controls.sm["longitudinalPlan"]
+    for _ in range(2):
+      plan.shouldStop = True
+      for t.speed in (1., .2, 0., 0., 0., 0.):
+        r.cycle()
+        self.assertTrue(r.cc.longActive and r.cc.enabled)
+        self.assertEqual(r.status, "engaged")
+        self.assertFalse(r.cc.cruiseControl.cancel)
+        self.assertNotIn("manualSteeringRequired", r.messages["selfdriveState"].selfdriveState.alertType)
+      self.assertEqual(r.cc.latActive, angle)
+      self.assertEqual(steering(t) != OFF, angle)
+      long = t.sent_values("ACM_longitudinalRequest")
+      self.assertTrue(long["ACM_longInterfaceEnable"])
+      self.assertLessEqual(long["ACM_AccelerationRequest"], 0.)
+      plan.shouldStop = False
+      for _ in range(30):
+        r.cycle()
+        self.assertEqual(steering(t) != OFF, angle)
+        self.assertTrue(r.cc.longActive)
+      self.assertGreater(t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+      for t.speed in (.2, 1., 5., 15.):
+        r.cycle()
+        self.assertTrue(r.cc.longActive)
+        self.assertEqual(r.status, "engaged")
+      self.assertNotEqual(steering(t), OFF)
+
+  @parameterized.expand([(a, m, c) for a in (False, True) for m in (False, True)
+                         for c in ("first_fault", "fault", "blinker", "delayed", "cancel", "stale", "moving")])
+  def test_creep(self, angle, mads, cause):
+    r, t = self.start(angle, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(5):
+      r.cycle()
+    t.speed = 6. if cause == "moving" else 1.
+    if cause != "first_fault":
+      for _ in range(8):
+        r.cycle()
+      self.assertNotEqual(steering(t), OFF)
+    if cause in ("first_fault", "fault", "moving"):
+      t.eac_status, t.eac_error_code = 2, 1
+      r.cycle()
+      self.assertTrue(r.controls.sm["carState"].steerFaultTemporary)
+      if cause != "moving":
+        self.assertEqual(steering(t), OFF)
+        if mads:
+          alert = r.messages["selfdriveState"].selfdriveState
+          self.assertEqual(alert.alertType, "steerTempUnavailableSilent/warning")
+          self.assertEqual(alert.alertText2, "Manual Steering Required")
+      t.eac_status, t.eac_error_code = 1, 0
+    elif cause in ("blinker", "delayed"):
+      pause = r.controls.blinker_pause_lateral
+      pause.enabled, pause.blinker_off_timer = True, .015
+      r.cycle()
+      self.assertFalse(r.cc.latActive)
+      if cause == "delayed":
+        t.speed = 15.
+    elif cause == "cancel":
+      t.stalk = 1
+    else:
+      r.card.sm.logMonoTime["carControl"] -= test_rivian_admission.CONTROL_AGE_NS
+    if cause == "moving":
+      for _ in range(5):
+        r.cycle()
+      self.assertNotEqual(steering(t), OFF)
+      self.assertEqual(r.status, "engaged")
+      self.assertEqual(r.messages["selfdriveState"].selfdriveState.alertText2, "")
+      return
+    cruise = mads and cause not in ("cancel", "stale")
+    speed = t.speed
+    for t.speed in (speed, speed, 2., 5., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertFalse(r.cc.latActive)
+      self.assertEqual(r.cc.longActive, cruise)
+      self.assertEqual(r.status, "long_only" if cruise else "disengaged")
+      if cruise:
+        self.assertEqual(r.messages["selfdriveState"].selfdriveState.alertText2, "Manual Steering Required")
+      t.stalk = 0
+
+  @parameterized.expand([(m, c) for m in (False, True) for c in ("blinker", "fault", "cancel", "stale", "unproven", "turn")
+                         if m or c != "turn"])
+  def test_interruption_inside_cutoff(self, mads, cause):
+    r, t = self.start(False, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(6):
+      r.cycle()
+    self.assertEqual(r.status, "engaged")
+    self.assertEqual(steering(t), OFF)
+    if cause == "blinker":
+      pause = r.controls.blinker_pause_lateral
+      pause.enabled, pause.blinker_off_timer = True, .015
+    elif cause == "fault":
+      t.eac_status, t.eac_error_code = 2, 1
+    elif cause == "turn":
+      t.angle = 100.
+    elif cause == "cancel":
+      t.stalk = 1
+    elif cause == "stale":
+      r.card.sm.logMonoTime["carControlSP"] -= test_rivian_admission.CONTROL_AGE_NS
+    else:
+      r.card.sm.logMonoTime["carControl"] += 1
+    r.cycle()
+    t.eac_status, t.eac_error_code, t.angle, t.stalk = 1, 0, 0., 0
+    cruise = mads and cause not in ("cancel", "stale")
+    for t.speed in (0., .2, 1., 5., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertFalse(r.cc.latActive)
+      self.assertEqual(r.cc.longActive, cruise)
+      self.assertEqual(r.status, "long_only" if cruise else "disengaged")
+
+  @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
+  def test_late_creep_inhibition(self, angle, mads):
+    r, t = self.start(angle, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(5):
+      r.cycle()
+    t.speed = 1.
+    for _ in range(10):
+      r.cycle()
+    self.assertNotEqual(steering(t), OFF)
+    active = r.cc, r.card.sm["carControlSP"]
+    pause = r.controls.blinker_pause_lateral
+    pause.enabled, pause.blinker_off_timer = True, .015
+    r.cycle()
+    self.assertFalse(r.cc.latActive)
+    inhibited = r.cc, r.card.sm["carControlSP"]
+    sm = r.card.sm
+    stamp = sm.logMonoTime["carControl"]
+    t.speed = 15.
+    for _ in range(3):  # card still has the active pair as the truck rolls away
+      sm.data.update(carControl=active[0], carControlSP=active[1])
+      sm.logMonoTime.update(carControl=stamp - 10_000_000, carControlSP=stamp - 10_000_000)
+      r.cycle()
+    sm.data.update(carControl=inhibited[0], carControlSP=inhibited[1])
+    sm.logMonoTime.update(carControl=stamp, carControlSP=stamp)
+    for _ in range(4):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertFalse(r.cc.latActive)
+      self.assertEqual(r.status, "long_only" if mads else "disengaged")
+
+  @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
+  def test_mads_disagreement_on_loss(self, angle, mads):
+    r, t = self.start(angle, mads)
+    self.cruise(r, t)
+    sp = r.card.sm["carControlSP"].as_builder()
+    sp.mads.available = not mads
+    r.card.sm.data["carControlSP"] = sp.as_reader()
+    t.speed, t.eac_status, t.eac_error_code = 0., 2, 1
+    r.cycle()
+    self.assertEqual(r.status, "disengaged")
+    self.assertFalse(r.cc.enabled or r.cc.latActive)
+    self.assertEqual(steering(t), OFF)
+
+  @parameterized.expand([(False,), (True,)])
+  def test_stale_active_across_cutoff(self, mads):
+    r, t = self.start(False, mads)
+    self.cruise(r, t)
+    sm = r.card.sm
+    active = r.cc, sm["carControlSP"]
+    stamp = sm.logMonoTime["carControl"]
+    for t.speed in (0., 0., 1., 5.):
+      sm.data.update(carControl=active[0], carControlSP=active[1])
+      sm.logMonoTime.update(carControl=stamp, carControlSP=stamp)
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertTrue(r.cc.longActive)
+    r.cycle()
+    self.assertTrue(steering(t)[1])
+
+  @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
+  def test_turn_at_creep(self, angle, mads):
+    r, t = self.start(angle, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(5):
+      r.cycle()
+    t.speed = 1.
+    for _ in range(10):
+      r.cycle()
+    t.angle = 100.
+    r.cycle()
+    # Only the MADS torque-only limit cuts both channels while rolling.
+    # On the angle kit the torque channel continues through a rolling turn.
+    interrupted = mads and not angle
+    self.assertEqual(steering(t) == OFF, interrupted)
+    t.angle = 20.
+    for _ in range(RESUME_FRAMES + 5):
+      r.cycle()
+      self.assertEqual(r.status, "long_only" if interrupted else "engaged")
+      self.assertTrue(r.cc.longActive)
+      if interrupted:
+        self.assertEqual(steering(t), OFF)
+    self.assertEqual(steering(t) == OFF, interrupted)
+
+  @parameterized.expand([(False,), (True,)])
+  def test_permanent_fault_priority(self, mads):
+    r, t = self.start(True, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(5):
+      r.cycle()
+    t.speed, t.eac_status = 1., 4
+    r.cycle()
+    self.assertEqual(r.messages["selfdriveState"].selfdriveState.alertType, "steerUnavailable/immediateDisable")
+    self.assertEqual(steering(t), OFF)
+    self.assertEqual(r.status, "disengaged")
