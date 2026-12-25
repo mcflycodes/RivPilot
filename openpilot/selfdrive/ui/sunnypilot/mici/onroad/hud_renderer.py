@@ -19,6 +19,7 @@ class HudRendererSP(HudRenderer):
     super().__init__()
     self.blind_spot_indicators = BlindSpotIndicators()
     self._sp_engaged: bool = False
+    self._manual_since: int | None = None
 
   @staticmethod
   def _use_rivian_set_speed() -> bool:
@@ -79,6 +80,23 @@ class HudRendererSP(HudRenderer):
       _draw_text(self._font_bold, text, rl.Vector2((left + right - width) / 2, rect.y + (75 if compact else 35)), font_size, alpha, rect)
 
   def render_steering_wheel(self, rect: rl.Rectangle) -> None:
+    # Cruise and MADS arrive on separate sockets. Confirm a new cruise-only
+    # indication with a fresh pair before drawing it, but clear it immediately.
+    if not ui_state.rivian_manual_steering:
+      self._manual_since = None
+    elif self._manual_since is None:
+      self._manual_since = ui_state.sm.frame
+
+    if (self._can_draw_top_icons and self._manual_since is not None and
+        min(ui_state.sm.recv_frame["selfdriveState"], ui_state.sm.recv_frame["selfdriveStateSP"]) > self._manual_since):
+      # Keep the caption with the wheel in both layouts, below the last distance bar.
+      super().render_steering_wheel(rl.Rectangle(rect.x, rect.y, rect.width, rect.height - 16))
+      text, size = "MANUAL", 14
+      width = measure_text_cached(self._font_bold, text, size).x
+      x, y = rect.x + (rect.width - width) / 2, rect.y + rect.height - 22
+      rl.draw_rectangle_rounded(rl.Rectangle(x - 4, y - 2, width + 8, 21), 0.4, 8, rl.Color(255, 185, 55, 255))
+      rl.draw_text_ex(self._font_bold, text, rl.Vector2(x, y), size, 0, rl.BLACK)
+      return
     super().render_steering_wheel(rect)
     if self._use_rivian_set_speed() and not self._can_draw_top_icons and self._show_rivian_set_speed():
       # Alerts own the camera viewport. Keep MAX in the gap between the DM and lead icons.
