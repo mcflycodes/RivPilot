@@ -1,13 +1,29 @@
+import copy
 import random
 
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.selfdrive.selfdrived.events import Alert, EVENTS
+from openpilot.selfdrive.selfdrived.events import Alert, ET, EVENTS, EventName
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 
 from openpilot.sunnypilot.selfdrive.selfdrived.events_base import EmptyAlert
 
 
+def alert_with_duration(alert: Alert, duration: int) -> Alert:
+  # EVENTS shares alert instances across tests in the same worker.
+  alert = copy.copy(alert)
+  alert.duration = duration
+  return alert
+
+
 class TestAlertManager(OpenpilotTestCase):
+
+  def test_duration_preserves_shared_alert(self):
+    shared = EVENTS[EventName.pcmEnable][ET.ENABLE]
+    assert isinstance(shared, Alert)
+    duration = shared.duration
+    alert = alert_with_duration(shared, duration + 1)
+    self.assertEqual(alert.duration, duration + 1)
+    self.assertEqual(shared.duration, duration)
 
   def test_duration(self):
     """
@@ -19,7 +35,7 @@ class TestAlertManager(OpenpilotTestCase):
         event = random.choice([e for e in EVENTS.values() if len(e)])
         alert = random.choice(list(event.values()))
 
-      alert.duration = duration
+      alert = alert_with_duration(alert, duration)
 
       # check two cases:
       # - alert is added to AM for <= the alert's duration
