@@ -218,6 +218,43 @@ jobs:
         max_attempts: 3
         command: cd ${{ github.workspace }}/ci-artifacts && git push origin process-replay --force
 
+  rivian_producers:
+    name: Rivian producer replay
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 35
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        persist-credentials: false
+        submodules: true
+    - run: ./tools/op.sh setup
+      timeout-minutes: 12
+    - name: Audit workflows and check the model gitlink
+      run: |
+        python tools/rivpilot/check_workflows.py
+        test "$(git -C openpilot/sunnypilot/neural_network_data rev-parse HEAD)" = 03cac2d30e111e0689c0429cb8c1fe6cb5a905af
+    - name: Build replay dependencies
+      timeout-minutes: 8
+      run: |
+        suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+        scons -j4 openpilot/common/libparams_c.so "msgq_repo/msgq/_ipc$suffix" "msgq_repo/msgq/visionipc/_visionipc$suffix"
+    - name: Verify public input and run offline with private shared memory
+      timeout-minutes: 12
+      run: |
+        root=$(mktemp -d "$RUNNER_TEMP/replay.XXXXXXXX")
+        export COMMA_CACHE="$root/cache"
+        timeout -k 10s 2m python -c 'from openpilot.selfdrive.test.process_replay.rivian_producers import fixture; fixture()'
+        # Use privilege only to create namespaces and mount shm. Drop it before running checkout code.
+        sudo unshare --mount --ipc --net --pid --fork --kill-child --mount-proc /bin/sh -ec '
+          mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
+          exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
+            env -i HOME="$1" COMMA_CACHE="$1/cache" CI=1 PYTHONPATH="$PWD" OPENBLAS_NUM_THREADS=1 \
+            PATH="$PWD/.venv/bin:/usr/bin:/bin" timeout -k 10s 9m \
+            python -u -m openpilot.selfdrive.test.process_replay.rivian_producers
+        ' replay "$root"
+
   simulator_driving:
     name: simulator driving
     runs-on: ${{
