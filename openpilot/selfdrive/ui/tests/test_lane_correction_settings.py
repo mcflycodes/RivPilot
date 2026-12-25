@@ -21,7 +21,7 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction as core
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CONFIRMED, REJECTED, UNCONFIRMED
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, put_file, put_folder, store_busy, values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import put_file, put_folder, store_busy, values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import RemoteWriteRefused
 from openpilot.system.ui.lib.application import MousePos
 
@@ -1017,24 +1017,28 @@ class TestTheScreensOwnLoop(Screens):
           with self.subTest(small=small, key=key, turning_on=turning_on):
             self.loop(False)
             screen = self.screen(small, key == BLENDFUL and not turning_on, key == CENTERING and not turning_on)
-            holders = []
+            touched = threading.Event()
+            with contextlib.ExitStack() as busy:
+              def then_busy(params, name, value, block=False, touched=touched, busy=busy):
+                if name not in (BLENDFUL, CENTERING):
+                  return real(params, name, value, block)
+                # Let the touch finish reading the old pair before the press changes it.
+                assert touched.wait(20), "the touch did not finish"
+                real(params, name, value, block)
+                busy.enter_context(store_busy(params))
 
-            def then_busy(params, name, value, block=False, real=real, holders=holders):
-              real(params, name, value, block)
-              if name in (BLENDFUL, CENTERING):
-                holders.append(hold_store(params, core.WRITER_WAIT + 1.0))
-
-            with patch.object(Params, "put_bool", then_busy):
-              screen.touch(key)
-              landed()
-            assert lane_correction.presses.results[-1] == (key, turning_on, UNCONFIRMED)
-            assert self.params.get(key) is turning_on, "it landed"
-            self.loop(False, screen)
-            # the store is busy: a frame goes by what was read last. The small screen's switch has re-read its own
-            # value on the way, as it does when its panel is shown, and that read waits for nothing: it shows it
-            assert lane_correction.stored_on(key) is (not turning_on) and lane_correction.presses.busy() is False
-            assert screen.shown(key) is (turning_on if small else not turning_on)
-            for holder in holders:
-              holder.join(10)
+              with patch.object(Params, "put_bool", then_busy):
+                try:
+                  screen.touch(key)
+                finally:
+                  touched.set()
+                  landed()
+              assert lane_correction.presses.results[-1] == (key, turning_on, UNCONFIRMED)
+              assert self.params.get(key) is turning_on, "it landed"
+              self.loop(False, screen)
+              # the store is busy: a frame goes by what was read last. The small screen's switch has re-read its own
+              # value on the way, as it does when its panel is shown, and that read waits for nothing: it shows it
+              assert lane_correction.stored_on(key) is (not turning_on) and lane_correction.presses.busy() is False
+              assert screen.shown(key) is (turning_on if small else not turning_on)
             self.loop(False, screen)
             assert screen.shown(key) is turning_on and lane_correction.stored_on(key) is turning_on
