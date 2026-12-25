@@ -117,7 +117,7 @@ class RivianAdmission:
     # Repeat an off request if a process missed a cancellation or asked after its entry expired.
     if self.denied or (up and (self.cruise or cruise or self.lat.active or self.long.pending or self.lat.pending)):
       if not cancel:
-        CS.buttonEvents = [*CS.buttonEvents, Button(type="cancel", pressed=True)]
+        CS.buttonEvents = [*(b.to_dict() for b in CS.buttonEvents), Button(type="cancel", pressed=True)]
       cancel = True
 
     if self.continuity.releasing:
@@ -180,7 +180,7 @@ class RivianAdmission:
       if tap:
         self.lat.pending = now
       else:
-        CS.buttonEvents = [e for e in CS.buttonEvents if e.type != Button.Type.lkas or not e.pressed]
+        CS.buttonEvents = [e.to_dict() for e in CS.buttonEvents if e.type != Button.Type.lkas or not e.pressed]
     if admit and not self.lat.active:
       self.lat.pending = now
 
@@ -201,7 +201,7 @@ class RivianAdmission:
     lateral = self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
                               mads.active if mads.available else enabled, self.moving)
     CS = self.CI.CS.out
-    self.continuity.observe_command(CS, lateral, CC, CC_SP, sm.logMonoTime["carControl"])
+    self.continuity.observe_command(CS, lateral, CC, CC_SP, sm.logMonoTime, now)
     self.denied = (not CS.brakePressed and not CS.regenBraking and
                    ((CC.enabled and self.cruise and not enabled and not self.long.pending) or
                     (CC.latActive and not lateral and not self.lat.pending and not self.continuity.releasing and

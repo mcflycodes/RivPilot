@@ -609,17 +609,20 @@ class SelfdriveD:
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args)
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
 
-    if self.mads.rivian_angle:
+    if self.CP.brand == "rivian":
       self.mads.update_rivian_alerts(alerts_sp, clear_event_types)
-    # A simultaneous temporary fault ties the manual-steering alert on
-    # priority. Preserve the fault and its prompt, and show the lasting loss.
-    if self.CP.brand == "rivian" and self.enabled and self.events_sp.has(custom.OnroadEventSP.EventName.manualSteeringRequired):
-      for i, alert in enumerate(alerts):
-        if alert.alert_type == "steerTempUnavailableSilent/warning":
-          notice = copy(alert)
-          notice.alert_text_2 = "Manual Steering Required"
-          notice.alert_size = log.SelfdriveState.AlertSize.mid
-          alerts[i] = notice
+      # A recent blank engagement chime otherwise hides the steering loss.
+      if self.events_sp.has(custom.OnroadEventSP.EventName.manualSteeringRequired):
+        clear_event_types.add(ET.ENABLE)
+      # The release event lasts one cycle. The fault can continue to refresh
+      # while cruise remains engaged and steering requires a new gesture.
+      if self.enabled and self.mads.enabled_toggle and not self.mads.enabled:
+        for i, alert in enumerate(alerts):
+          if alert.alert_type == "steerTempUnavailableSilent/warning":
+            notice = copy(alert)
+            notice.alert_text_2 = "Manual Steering Required"
+            notice.alert_size = log.SelfdriveState.AlertSize.mid
+            alerts[i] = notice
     self.AM.add_many(self.sm.frame, alerts + alerts_sp)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -685,9 +688,14 @@ class SelfdriveD:
     self.mads.check_rivian_permission(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
+    rivian_cancel = self.CP.brand == "rivian" and self.events.has(EventName.buttonCancel)
     if not self.CP.notCar:
       self.mads.update(CS)
     self.update_alerts(CS)
+    # MADS suppresses the blank cancel chime in favor of its single off
+    # notice. Keep the original cancellation in published onroadEvents.
+    if rivian_cancel and not self.events.has(EventName.buttonCancel):
+      self.events.add(EventName.buttonCancel)
 
     self.button_state_tracker.update(CS)
     self.publish_selfdriveState(CS)

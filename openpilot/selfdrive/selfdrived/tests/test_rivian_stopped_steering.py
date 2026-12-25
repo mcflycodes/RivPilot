@@ -6,6 +6,7 @@ from opendbc.car.rivian.turn_pause import RESUME_FRAMES
 from openpilot.common.params import Params
 from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
+from openpilot.selfdrive.car.rivian_steering import NATIVE_CUTOFF, STEERING_OFF, STEERING_PAIR
 from openpilot.selfdrive.selfdrived.tests import test_rivian_admission
 from openpilot.selfdrive.selfdrived.tests.test_mads_ext import E, Rig
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
@@ -328,6 +329,169 @@ class TestLowSpeedLoop(OpenpilotTestCase):
       r.cycle()
     self.assertEqual(r.status, "engaged")
     self.assertNotEqual(steering(t), OFF)
+
+  def split(self, r, first):
+    # Drive controlsd's real publish -> run_ext sequence. At the next
+    # card.step only one of its two sends has reached the subscriber.
+    deliver = r.deliver
+
+    def deliver_one(sm, *services):
+      if sm is r.card.sm and "carControl" in services:
+        # The two publications also have distinct envelope times.
+        r.messages["carControlSP"].logMonoTime += 100_000
+        return deliver(sm, first)
+      return deliver(sm, *services)
+
+    with patch.object(r, "deliver", deliver_one):
+      r.cycle()
+    pair = {s: r.messages[s] for s in ("carControl", "carControlSP")}
+    self.assertNotEqual(r.card.sm.logMonoTime["carControl"], r.card.sm.logMonoTime["carControlSP"])
+    return pair
+
+  @parameterized.expand([(m, s, c) for m in (False, True) for s in ("carControl", "carControlSP")
+                         for c in ("entry", "hold", "roll", "conflated", "timeout", "blinker", "fault", "roll_fault", "cancel", "stale", "brake")])
+  def test_split_cutoff(self, mads, first, cause):
+    r, t = self.start(False, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    if cause != "entry":
+      for _ in range(5):
+        r.cycle()
+    if cause == "roll":
+      t.speed = 5.  # cross the filtered cutoff on the first roll frame
+    elif cause == "blinker":
+      pause = r.controls.blinker_pause_lateral
+      pause.enabled, pause.blinker_off_timer = True, .015
+    pair = self.split(r, first)
+    self.assertEqual(pair["carControl"].carControl.latActive, cause == "roll")
+    sm = r.card.sm
+    if cause == "cancel":
+      t.stalk = 1
+    elif cause in ("fault", "roll_fault"):
+      if cause == "roll_fault":
+        t.speed = 5.
+      t.eac_status, t.eac_error_code = 2, 1
+    elif cause == "brake":
+      t.brake = True
+    elif cause == "stale":
+      sm.logMonoTime[first] -= test_rivian_admission.CONTROL_AGE_NS
+    commands = {s: (sm[s], sm.logMonoTime[s]) for s in pair}
+    r.cycle()
+    self.assertEqual(steering(t), OFF)
+    if cause in ("entry", "hold", "roll", "conflated", "timeout"):
+      self.assertTrue(r.cc.longActive and r.cc.enabled)
+      self.assertFalse(r.cc.cruiseControl.cancel or r.card.CC_prev.latActive)
+      self.assertEqual(r.status, "engaged")
+      self.assertFalse(any(b.type in ("cancel", STEERING_OFF) for b in r.controls.sm["carState"].buttonEvents))
+      if cause == "timeout":
+        t.speed = 5.
+        for frame in range(4):
+          for s, (msg, stamp) in commands.items():
+            sm.data[s], sm.logMonoTime[s] = msg, stamp
+          r.cycle()
+          self.assertEqual(steering(t), OFF)
+          if frame == 1:  # 30 ms from publication, both messages still fresh
+            self.assertEqual(r.status, "long_only" if mads else "disengaged")
+      else:
+        if cause != "conflated":
+          with patch.dict(r.messages, pair):
+            r.deliver(sm, *pair)
+        r.cycle()
+        self.assertEqual(steering(t) != OFF, cause == "roll")
+        for t.speed in (1., 5., 15.):
+          r.cycle()
+          self.assertEqual(r.status, "engaged")
+          self.assertTrue(r.cc.longActive and not r.cc.cruiseControl.cancel)
+        self.assertTrue(steering(t)[1])
+        return
+    if cause in ("fault", "roll_fault"):
+      self.assertEqual(r.status, "long_only" if mads else "disengaged")
+    if cause == "brake":
+      self.assertFalse(any(p.key in (NATIVE_CUTOFF, STEERING_PAIR) for p in sm["carControlSP"].params))
+    if cause == "cancel":
+      self.assertTrue(any(b.type == "cancel" for b in r.controls.sm["carState"].buttonEvents))
+      self.assertTrue(any(e.name == E.buttonCancel for e in r.messages["onroadEvents"].onroadEvents))
+    t.stalk, t.brake, t.eac_status, t.eac_error_code = 0, False, 1, 0
+    cruise = mads and cause in ("blinker", "fault", "roll_fault", "timeout")
+    for t.speed in (0., .2, 1., 5., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertEqual(r.cc.longActive, cruise)
+      self.assertEqual(r.status, "long_only" if cruise else "disengaged")
+
+  @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
+  def test_sustained_fault(self, angle, mads):
+    r, t = self.start(angle, mads)
+    self.cruise(r, t)
+    # Trigger before the initial engagement chime has expired.
+    t.speed, t.eac_status, t.eac_error_code = 0., 2, 1
+    for frame in range(120):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertEqual(r.cc.longActive, mads)
+      self.assertEqual(r.status, "long_only" if mads else "disengaged")
+      alert = r.messages["selfdriveState"].selfdriveState
+      if mads:
+        self.assertEqual(alert.alertType, "steerTempUnavailableSilent/warning")
+        self.assertEqual(alert.alertText2, "Manual Steering Required", frame)
+      elif frame == 0:
+        self.assertEqual(alert.alertText2, "Cruise and Steering Off")
+    t.eac_status, t.eac_error_code = 1, 0
+    for t.speed in (0., 1., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertEqual(r.cc.longActive, mads)
+
+  @parameterized.expand([(m, c) for m in (False, True) for c in ("missing", "duplicate", "stale", "lateral_only")])
+  def test_invalid_cutoff(self, mads, cause):
+    r, t = self.start(False, mads)
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(4):
+      r.cycle()
+    sm = r.card.sm
+    sp = sm["carControlSP"].as_builder()
+    params = [p.to_dict() for p in sp.params]
+    proof, = [p for p in params if p["key"] == NATIVE_CUTOFF]
+    if cause == "missing":
+      params.remove(proof)
+    elif cause == "duplicate":
+      params.append(proof)
+    elif cause == "stale":
+      proof["value"] = (sm.logMonoTime["carControl"] - 1).to_bytes(8)
+    else:
+      cc = r.cc.as_builder()
+      cc.enabled = cc.longActive = False
+      sm.data["carControl"] = cc.as_reader()
+    sp.params = params
+    sm.data["carControlSP"] = sp.as_reader()
+    for t.speed in (0., .2, 1., 5.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertFalse(r.sd.mads.enabled or r.cc.latActive)
+
+  def test_cutoff_params(self):
+    r, t = self.start(False)
+    self.cruise(r, t)
+    state = r.controls.state_control_ext
+    keep = [{"key": "other", "type": "bytes", "value": b"\x00\xff"}, {"key": "flag", "type": "bool", "value": b"1"}]
+    old = {"key": NATIVE_CUTOFF, "type": "time", "value": (42).to_bytes(8)}
+
+    def with_params(sm):
+      sp = state(sm)
+      sp.params = [old, *keep, old]
+      return sp
+
+    with patch.object(r.controls, "state_control_ext", with_params):
+      for t.speed in (0., 0., 1., 5.):
+        r.cycle()
+        params = r.card.sm["carControlSP"].params
+        self.assertEqual([p.to_dict() for p in params if p.key in ("other", "flag")], keep)
+        proofs = [p.value for p in params if p.key == NATIVE_CUTOFF]
+        self.assertEqual(proofs, [] if r.cc.latActive else [r.card.sm.logMonoTime["carControl"].to_bytes(8)])
+        self.assertEqual(sum(p.key == STEERING_PAIR for p in params), 1)
+      r.controls.run_ext(r.controls.sm, r.controls.pm)
+      self.assertEqual([p.to_dict() for p in r.messages["carControlSP"].carControlSP.params], keep)
 
   @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
   def test_uninterrupted(self, angle, mads):

@@ -258,11 +258,13 @@ class Controls(ControlsExt):
     # Report a rejected session even when both commands are already zero.
     cc_send.valid = CS.canValid and not (self.rivian_session is not None and self.rivian_session.refused)
     cc_send.carControl = CC
-    # Bind the reason for an inhibited request to this exact carControl.
-    self.rivian_cutoff_time = 0
-    if (self.rivian_session is not None and cc_send.valid and self.lat_active and not CC.latActive and
-        native_cutoff(self.CP, CS) and not CS.steerFaultTemporary and not CS.steerFaultPermanent):
-      self.rivian_cutoff_time = cc_send.logMonoTime
+    self.rivian_command_time = 0
+    # A torque cutoff can preserve only an existing, uninterrupted cruise session.
+    if (self.rivian_session is not None and not self.CP.steerAtStandstill and cc_send.valid and CC.enabled and
+        self.lat_active and not (CS.brakePressed or CS.regenBraking or CS.steerFaultTemporary or CS.steerFaultPermanent) and
+        (CC.latActive or native_cutoff(self.CP, CS))):
+      self.rivian_command_time = cc_send.logMonoTime
+      self.rivian_cutoff = not CC.latActive
     self.pm.send('carControl', cc_send)
 
   def run(self):

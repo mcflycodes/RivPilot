@@ -129,7 +129,7 @@ class ModularAssistiveDrivingSystem:
         notice.alert_text_1 = "RivPilot Off"
         notice.alert_text_2 = "Cruise and Steering Off"
         alerts[i] = notice
-      if alert.alert_type == "manualLongitudinalRequired/warning":
+      if self.rivian_angle and alert.alert_type == "manualLongitudinalRequired/warning":
         notice = copy(alert)
         notice.event_type = "rivianCruiseOff"
         notice.alert_text_1 = "Cruise Off, Steering Stays On"
