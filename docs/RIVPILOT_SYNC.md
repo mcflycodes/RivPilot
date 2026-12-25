@@ -50,8 +50,12 @@ transition checks. Pushes to `sp-1.0` and `main` run the first two.
 - **Tool suites** audits the parent and pinned opendbc workflows, verifies the gitlinks,
   and runs the RivPilot tool and branding tests. These cover trial manifests and extraction,
   model comparison, offroad acceptance logic, workflow guards, UI wording and version labels.
-  Each module must meet its minimum case count and every case must pass. These offline
-  tests use synthetic fixtures and source files. They do not run a model on a device.
+  The inventory in `tools/rivpilot/tool_suites.py` requires each module to meet its minimum
+  case count and every case to pass. The locationd generator and parity suites become
+  mandatory with their implementations. The generator tests use SCons and pinned rednose.
+  When the build gate is present, CI also builds the native replay dependencies and runs
+  the gate suite, including all three public segment cases and eleven real sandbox cases.
+  A missing recording, unsupported sandbox or skipped case fails the check.
 - **Workflow and spelling lint** runs checksum-pinned actionlint on every workflow and
   codespell on the maintained root documents, `docs/RIV*.md`, `.github` and `tools/rivpilot`.
   As in the legacy job, the ShellCheck and Pyflakes integrations are off. Only the constant
@@ -66,9 +70,15 @@ OSM, detector, release and replay tool suites are absent on this line. The trial
 tests do not cover release publication or promotion. The existing process replay job
 does not exercise the legacy replay tools. These checks establish no release parity.
 
-To reproduce locally, initialize `opendbc_repo` at the gitlink and run the shell steps in
-[tool-checks.yaml](../.github/workflows/tool-checks.yaml) from the repository root with
-uv 0.13.7. The actionlint step expects Linux x86-64 and a writable `RUNNER_TEMP`.
+To reproduce locally, run the shell steps in
+[tool-checks.yaml](../.github/workflows/tool-checks.yaml) from a clean checkout on
+Linux x86-64 with uv 0.13.7, a C++ toolchain and a writable `RUNNER_TEMP`. The workflow
+extracts checksum-pinned bubblewrap without installing it on the host. It needs unprivileged
+user namespaces. Tool suites uses the standard Ubuntu 22.04 image because
+[Ubuntu 24.04 restricts unprivileged namespaces](https://github.com/ubuntu/ubuntu-release-notes/blob/main/docs/24.04/index.md).
+Qualify a replacement with the full sandbox suite before the
+[March 2027 runner brownouts](https://github.com/actions/runner-images/issues/14254).
+Public replay uses the network and the checkout's own built environment.
 
 ## Baseline
 

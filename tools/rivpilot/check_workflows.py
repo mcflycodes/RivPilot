@@ -27,13 +27,13 @@ OPENDBC_WORKFLOWS = ROOT / "opendbc_repo" / ".github" / "workflows"
 # workflows allowed to run in RivPilot: tests on standard runners and the artifact-only trial build, nothing that publishes
 RUNS_HERE = {
   "rivpilot.yaml",
-  "tool-checks.yaml",
-  "dependency-review.yaml",
   "tests.yaml",
   "docs.yaml",
   "cereal_validation.yaml",
   "test-big-warp.yaml",
   "build-prebuilt-arm.yaml",
+  "tool-checks.yaml",
+  "dependency-review.yaml",
 }
 OPENDBC_RUNS_HERE = {"tests.yml"}
 
@@ -84,8 +84,21 @@ TOOL_SETUP = [
 AUDITS = r"""uv run --no-project --with pyyaml==6.0.4 python tools/rivpilot/check_workflows.py
 uv run --no-project --with pyyaml==6.0.4 python tools/rivpilot/check_workflows.py --opendbc
 """
-SUITES = r"""PYTHONPATH=opendbc_repo uv run --no-project --with numpy==2.5.3 --with pyyaml==6.0.4 \
-  --with pycapnp==2.1.0 --with zstandard==0.25.0 python -m tools.rivpilot.tool_suites
+SUITES = r"""uv sync --frozen --no-build --no-install-local --extra tools --extra testing --no-install-package spidev --no-install-package libdatachannel-py
+uv pip install --no-deps --only-binary :all: pyyaml==6.0.4
+source .venv/bin/activate
+printf '%s\n' "$PWD"/{msgq_repo,opendbc_repo,rednose_repo,teleoprtc_repo,tinygrad_repo} > .venv/lib/python3.12/site-packages/rivpilot.pth
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONHASHSEED=0
+curl -fsSL https://deb.debian.org/debian/pool/main/b/bubblewrap/bubblewrap_0.8.0-2+deb12u1_amd64.deb -o "$RUNNER_TEMP/bubblewrap.deb"
+echo "3cc9134a3286ad01a323dcd924ba123eb634cefaeec82d774257e06308aeaadb  $RUNNER_TEMP/bubblewrap.deb" | sha256sum --check
+ar p "$RUNNER_TEMP/bubblewrap.deb" data.tar.xz | tar -xJf - -C "$RUNNER_TEMP" ./usr/bin/bwrap
+export PATH="$RUNNER_TEMP/usr/bin:$PATH"
+bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc -- true
+if test -f tools/rivpilot/tests/test_build_gate.py; then
+  scons --minimal --cache-disable cache_dir="$RUNNER_TEMP/scons" -j2 msgq_repo rednose_repo/rednose/helpers/ekf_sym_pyx.so \
+    openpilot/selfdrive/locationd/models/generated/{libcar,libpose}.so openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_solver_pyx.so
+fi
+RIVPILOT_GATE_PUBLIC_SEGMENT=1 python -m tools.rivpilot.tool_suites
 """
 ACTIONLINT = r"""curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/al.tar.gz"
 echo "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8  $RUNNER_TEMP/al.tar.gz" | sha256sum --check
@@ -93,7 +106,7 @@ tar -xzf "$RUNNER_TEMP/al.tar.gz" -C "$RUNNER_TEMP" actionlint
 "$RUNNER_TEMP/actionlint" -config-file .github/actionlint.yaml -shellcheck= -pyflakes= .github/workflows/*.yaml .github/workflows/*.yml
 """
 SPELLING = r"""uv run --no-project --with codespell==2.4.3 codespell --check-hidden --builtin clear,rare,informal,code,names \
-  --ignore-words=.codespellignore --ignore-words-list=assertin \
+  --ignore-words=.codespellignore --ignore-words-list=assertin --ignore-regex '\bupto(?= *[\]=><:,)*-]| (?:in|else) )|(?<=else )\bupto\b' \
   README.md ATTRIBUTION.md SECURITY.md CHANGELOG.md docs/RIV*.md .github tools/rivpilot
 """
 
@@ -113,11 +126,11 @@ TOOL_WORKFLOWS: dict[str, dict] = {
     },
     "jobs": {
       "tools": {
-        "name": "Tool suites", "runs-on": "ubuntu-24.04", "timeout-minutes": 25,
+        "name": "Tool suites", "runs-on": "ubuntu-22.04", "timeout-minutes": 60,
         "steps": [*TOOL_SETUP,
-                  {"name": "Fetch the pinned schemas for the UI tests", "run": "git submodule update --init --depth 1 -- opendbc_repo"},
+                  {"name": "Fetch the pinned submodules for the tool suites", "run": "git submodule update --init --depth 1"},
                   {"name": "Audit both workflow trees and the submodule pins", "run": AUDITS},
-                  {"name": "Trial manifests, model checks, workflow guards and branding", "run": SUITES}],
+                  {"name": "Run all tool and branding suites with the pinned build dependencies", "run": SUITES}],
       },
       "lint": {
         "name": "Workflow and spelling lint", "runs-on": "ubuntu-24.04", "timeout-minutes": 15,
