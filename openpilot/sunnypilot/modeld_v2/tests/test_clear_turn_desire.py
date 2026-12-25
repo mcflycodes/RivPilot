@@ -32,8 +32,8 @@ class TestClearTurnDesire(OpenpilotTestCase):
 
   def test_clears_after_desire_helper_ends_turn_and_model_settles(self):
     params = Params()
-    params.put("LaneTurnDesire", True)
-    params.put("LaneTurnValue", 20.0)
+    params.put("LaneTurnDesire", True, block=True)
+    params.put("LaneTurnValue", 20.0, block=True)
     dh = DesireHelper()
     car_state = car.CarState(vEgo=5.0, leftBlinker=True)
     dh.turn_repulse = 2
