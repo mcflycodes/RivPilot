@@ -295,8 +295,7 @@ class DeviceSP:
       return cur_brightness
 
     ss = _ui_state.sm['selfdriveState']
-    if (ss.alertSize != log.SelfdriveState.AlertSize.none or (ss.alertType == "e2eChime/permanent" and ss.alertText1) or
-        (ss.enabled and not gui_app.big_ui() and _ui_state.rivian_manual_steering)):
+    if ss.alertSize != log.SelfdriveState.AlertSize.none or (ss.alertType == "e2eChime/permanent" and ss.alertText1):
       return max(auto_floor, cur_brightness)
 
     if _ui_state.onroad_brightness_timer != 0:

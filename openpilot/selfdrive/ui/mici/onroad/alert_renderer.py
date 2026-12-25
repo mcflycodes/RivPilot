@@ -1,6 +1,6 @@
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from enum import StrEnum
 from typing import NamedTuple
 import raylib_nb as rl
@@ -56,36 +56,19 @@ class AlertLayout(NamedTuple):
   icon: IconLayout | None
 
 
-MANUAL_STEERING = "Manual Steering Required"
-
-
-@dataclass
-class ManualSteeringNotice(Alert):
-  """Display only. Leave the published alert and sound untouched."""
-  detail: str = ""
+def is_steering_release(alert: Alert) -> bool:
+  # Cancel shares the userDisable type but says "RivPilot Off".
+  return (ui_state.CP is not None and ui_state.CP.brand == "rivian" and alert.status != AlertStatus.critical and
+          alert.alert_type in ("manualSteeringRequired/userDisable", "steerTempUnavailableSilent/warning") and
+          alert.text2 == "Manual Steering Required")
 
 
 def onroad_alert() -> Alert | None:
   alert = get_alert(ui_state.sm)
-  if ui_state.CP is None or ui_state.CP.brand != "rivian":
-    return alert
-
-  # The same userDisable carries "RivPilot Off" on cancel. Only adapt the
-  # two release notices and leave every other alert (including timeouts) alone.
-  fault = "steerTempUnavailableSilent/warning"
-  if alert is not None and (alert.alert_type not in ("manualSteeringRequired/userDisable", fault) or
-                            alert.text2 != MANUAL_STEERING or alert.status == AlertStatus.critical):
-    return alert
-
-  if not ui_state.rivian_manual_steering:
-    # An alert can outlive the release. Preserve the fault itself.
-    return replace(alert, text2="") if alert is not None and alert.alert_type == fault else None
-
-  ss = ui_state.sm["selfdriveState"]
-  # Departure messages have size none and normally render alongside the top icons.
-  detail = ss.alertText1 if ss.alertType in (fault, "e2eChime/permanent") else ""
-  return ManualSteeringNotice(text1=MANUAL_STEERING, text2="Cruise Active", status=ss.alertStatus.raw,
-                              visual_alert=ss.alertHudVisual, alert_type=ss.alertType, size=ss.alertSize.raw, detail=detail)
+  if alert is not None and is_steering_release(alert) and not ui_state.rivian_manual_steering:
+    # The published alert can outlive the release. Preserve the fault itself.
+    return replace(alert, text2="") if alert.alert_type == "steerTempUnavailableSilent/warning" else None
+  return alert
 
 
 class AlertRenderer(Widget, SpeedLimitAlertRenderer):
@@ -208,12 +191,6 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     if gui_app.sunnypilot_ui():
       ui_state.onroad_brightness_handle_alerts(ui_state, alert)
 
-    if isinstance(alert, ManualSteeringNotice):
-      # Never animate stale cruise status over a cancellation or a new engagement.
-      self._prev_alert = None
-      self._draw_manual_steering(rect, alert)
-      return True
-
     if alert is None:
       # If still animating out, keep the previous alert
       if self._alpha_filter.x > 0.01 and self._prev_alert is not None:
@@ -222,7 +199,8 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
         self._prev_alert = None
         return False
     else:
-      self._prev_alert = alert
+      # Never fade an obsolete steering instruction over a new engagement or cancellation.
+      self._prev_alert = None if is_steering_release(alert) else alert
 
     self._draw_background(alert)
 
@@ -234,20 +212,6 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._draw_icons(alert_layout)
 
     return True
-
-  @staticmethod
-  def _draw_manual_steering(rect: rl.Rectangle, alert: ManualSteeringNotice) -> None:
-    # Keep all lines above the blind-spot indicators, which start at y + 100.
-    font = gui_app.font(FontWeight.BOLD)
-    rl.draw_rectangle(int(rect.x), int(rect.y), int(rect.width), 98 if alert.detail else 74, rl.Color(0, 0, 0, 225))
-    if alert.status == AlertStatus.userPrompt:
-      rl.draw_rectangle(int(rect.x), int(rect.y), int(rect.width), 5, ALERT_COLORS[AlertStatus.userPrompt])
-    lines = [(alert.text1, 32, 4), (alert.text2, 26, 41)]
-    if alert.detail:
-      lines.append((alert.detail, 20, 72))
-    for text, size, y in lines:
-      width = measure_text_cached(font, text, size).x
-      rl.draw_text_ex(font, text, rl.Vector2(rect.x + (rect.width - width) / 2, rect.y + y), size, 0, rl.WHITE)
 
   def _draw_icons(self, alert_layout: AlertLayout) -> None:
     if alert_layout.icon is None:

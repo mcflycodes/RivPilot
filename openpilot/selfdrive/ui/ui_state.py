@@ -145,12 +145,13 @@ class UIState(UIStateSP):
   @property
   def rivian_manual_steering(self) -> bool:
     # A temporary inhibition of steering commands is not a release of MADS.
-    if not self.started or self.status != UIStatus.LONG_ONLY or self.CP is None or self.CP.brand != "rivian":
+    if not self.started or self.CP is None or self.CP.brand != "rivian":
       return False
     services = ["carState", "selfdriveState", "selfdriveStateSP"]
-    # The HUD samples these 100 Hz publishers at display rate.
+    # Gas override changes the UI status, but does not restore steering.
+    mads = self.sm["selfdriveStateSP"].mads
     return (all(self.received_since_started(s) for s in services) and self.sm.all_alive(services) and self.sm.all_valid(services) and
-            self.sm["carState"].cruiseState.enabled and self.sm["selfdriveState"].enabled and not self.sm["selfdriveStateSP"].mads.enabled)
+            self.sm["carState"].cruiseState.enabled and self.sm["selfdriveState"].enabled and mads.available and not mads.enabled)
 
   def is_onroad(self) -> bool:
     return self.started

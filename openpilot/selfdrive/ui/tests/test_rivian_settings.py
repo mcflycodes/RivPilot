@@ -93,7 +93,7 @@ class TestRivianSettings(OpenpilotTestCase):
     sm = MagicMock()
     sm.__getitem__.side_effect = {"carState": car_state, "selfdriveState": selfdrive_state}.__getitem__
     cp = SimpleNamespace(brand="rivian", openpilotLongitudinalControl=True)
-    state = SimpleNamespace(CP=cp, sm=sm, engaged=True, is_metric=False, received_since_started=lambda _: True)
+    state = SimpleNamespace(CP=cp, sm=sm, engaged=True, rivian_manual_steering=False, is_metric=False, received_since_started=lambda _: True)
 
     with (patch.object(hud_module, "ui_state", state), patch.object(camera, "ui_state", state),
           patch.object(hud_module.HudRenderer, "_draw_model_source"),
