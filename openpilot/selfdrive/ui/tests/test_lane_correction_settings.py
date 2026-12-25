@@ -1027,7 +1027,10 @@ class TestTheScreensOwnLoop(Screens):
                 real(params, name, value, block)
                 busy.enter_context(store_busy(params))
 
-              with patch.object(Params, "put_bool", then_busy):
+              # Keep this press in the parked frame even if setup or the writer is slow. The store still times
+              # its real read-back wait on its own clock.
+              with patch.object(lane_correction, "time") as clock, patch.object(Params, "put_bool", then_busy):
+                clock.monotonic.return_value = self.ui_state.sm.recv_time["deviceState"]
                 try:
                   screen.touch(key)
                 finally:
