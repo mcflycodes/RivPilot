@@ -8,6 +8,8 @@ from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
 from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
 
+from openpilot.selfdrive.car.rivian_steering import SteeringContinuity
+
 Button = structs.CarState.ButtonEvent
 DRIVE = structs.CarState.GearShifter.drive
 CAN_AGE_NS = 50_000_000
@@ -53,6 +55,7 @@ class RivianAdmission:
     self.CI = CI
     self.long = AxisRequest()
     self.lat = AxisRequest()
+    self.continuity = SteeringContinuity()
     self.last_packet = 0
     self.last_status = 0
     self.last_stalk = 0
@@ -64,7 +67,7 @@ class RivianAdmission:
     self.moving = False
     self.denied = False
 
-  def update(self, CS, now: int, ready: bool, can_packets, can_now: int):
+  def update(self, CS, now: int, ready: bool, can_packets, can_now: int, CC=None):
     # One timestamp per pandad event, shared by every frame inside it. Reject a
     # drain that disagrees with packet time, including across card reads.
     ordered = bool(can_packets)
@@ -104,13 +107,20 @@ class RivianAdmission:
     brake = CS.brakePressed or CS.regenBraking or any(pt.vl_all["iBESP2"]["iBESP2_BrakePedalApplied"])
     cancel = any(b.type == Button.Type.cancel for b in CS.buttonEvents)
     up = any(s in (1, 2) for s in stalk)
+    self.continuity.update(CS, self.CI.CC, self.lat.active, CC)
+    # Without MADS the UI and engagement machine have no cruise-only state.
+    if self.continuity.releasing and not self.CI.CP.alternativeExperience & Experience.ENABLE_MADS:
+      self.denied = True
+
     # Repeat an off request if a process missed a cancellation or asked after its entry expired.
     if self.denied or (up and (self.cruise or cruise or self.lat.active or self.long.pending or self.lat.pending)):
       if not cancel:
         CS.buttonEvents = [*CS.buttonEvents, Button(type="cancel", pressed=True)]
       cancel = True
 
-    self.moving = (ready and drive and fresh and not lost and not brake and
+    if self.continuity.releasing:
+      self.lat.clear()
+    self.moving = (not self.continuity.releasing and ready and drive and fresh and not lost and not brake and
                    moving_in_drive(CS, self.CI.CP) and speed >= STALK_MIN_REQUEST_SPEED and
                    abs(speed - CS.vEgoRaw) <= SPEED_MISMATCH and prop["VDM_VehicleSpeedQ"] == 1 and
                    pt.vl["ESP_Status"]["ESP_Vehicle_Speed_Q"] == 1 and pt.vl["iBESP2"]["iBESP2_BrakePedalApplied_Q"] == 1 and
@@ -129,6 +139,8 @@ class RivianAdmission:
     radar_blocked = harness is not None and harness.angle and self.CI.CP.openpilotLongitudinalControl and not harness.radar_ready
     can_request = self.moving and not cancel and not radar_blocked and not CS.blockPcmEnable
     self.update_stalk(CS, now, stalk, stamp, cancel, can_request, status_time if rising else 0, can_now)
+    if not cancel:
+      self.continuity.publish(CS)
 
   def update_stalk(self, CS, now, stalk, stamp, cancel, can_request, acc_edge, can_now):
     counter = int(self.CI.can_parsers[Bus.pt].vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
@@ -186,10 +198,12 @@ class RivianAdmission:
     mads = CC_SP.mads
     lateral = self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
                               mads.active if mads.available else enabled, self.moving)
+    self.continuity.observe_command(CC, mads, lateral)
     CS = self.CI.CS.out
     self.denied = (not CS.brakePressed and not CS.regenBraking and
                    ((CC.enabled and self.cruise and not enabled and not self.long.pending) or
-                    (CC.latActive and not lateral and not self.lat.pending and (mads.active or self.cruise))))
+                    (CC.latActive and not lateral and not self.lat.pending and not self.continuity.releasing and
+                     (mads.active or self.cruise))))
     if ((CC.latActive and not lateral) or
         (not enabled and (CC.enabled or CC.longActive or CC.actuators.accel or CC.cruiseControl.resume))):
       cc = CC.as_builder()

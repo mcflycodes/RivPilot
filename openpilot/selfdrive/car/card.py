@@ -237,7 +237,7 @@ class Car:
       # pandad timestamps CAN with nanos_since_boot (CLOCK_BOOTTIME on Linux). Python
       # control messages use time.monotonic, which excludes time spent suspended.
       can_now = (can_list[-1][0] if can_list else 0) if REPLAY else time.clock_gettime_ns(CAN_CLOCK)
-      self.admission.update(CS, now, ready, can_list, can_now)
+      self.admission.update(CS, now, ready, can_list, can_now, self.sm["carControl"])
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)

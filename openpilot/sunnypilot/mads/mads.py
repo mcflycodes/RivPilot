@@ -14,6 +14,7 @@ from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
 from openpilot.selfdrive.car.rivian_admission import moving_in_drive
+from openpilot.selfdrive.car.rivian_steering import STEERING_OFF
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON, rivian_angle
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -122,7 +123,7 @@ class ModularAssistiveDrivingSystem:
     if self.selfdrive.enabled or not self.active:
       clear_types.add("rivianCruiseOff")
     for i, alert in enumerate(alerts):
-      if alert.alert_type == "manualSteeringRequired/userDisable":
+      if alert.alert_type == "manualSteeringRequired/userDisable" and not self.selfdrive.enabled:
         notice = copy(alert)
         notice.event_type = "rivianOff"
         notice.alert_text_1 = "RivPilot Off"
@@ -155,6 +156,8 @@ class ModularAssistiveDrivingSystem:
         self.events.add(EventName.buttonCancel)
       if self.enabled or self.selfdrive.enabled:
         self.events_sp.add(EventNameSP.manualSteeringRequired)
+    elif self.enabled and any(be.type == STEERING_OFF and not be.pressed for be in CS.buttonEvents):
+      self.events_sp.add(EventNameSP.manualSteeringRequired)
 
     if not self.rivian_angle:
       return
