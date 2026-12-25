@@ -305,19 +305,20 @@ class TestStoppedNative(OpenpilotTestCase):
 
 
 class TestLowSpeedLoop(OpenpilotTestCase):
-  def start(self, angle, mads=True):
+  def start(self, angle, mads=True, kit=True):
     r = test_rivian_admission.TestRivianControlLoop()
     make = test_rivian_admission.make_car
 
     def make_profile(**kwargs):
       Params().put_bool("Mads", mads, block=True)
-      return make(**(kwargs | {"angle": angle}))
+      return make(**(kwargs | {"angle": angle, "long_kit": kit, "alpha_long": kit}))
 
     with patch.object(test_rivian_admission, "make_car", make_profile):
       r.setUp()
     t = r.t
     r.sd.sm["pandaStates"][0].safetyParam = t.CP.safetyConfigs[0].safetyParam
     self.assertEqual(t.CP.steerAtStandstill, angle)
+    self.assertEqual(t.CP.openpilotLongitudinalControl, kit)
     self.assertEqual(r.sd.mads.enabled_toggle, mads)
     return r, t
 
@@ -717,3 +718,208 @@ class TestLowSpeedLoop(OpenpilotTestCase):
     self.assertEqual(r.messages["selfdriveState"].selfdriveState.alertType, "steerUnavailable/immediateDisable")
     self.assertEqual(steering(t), OFF)
     self.assertEqual(r.status, "disengaged")
+
+  def stopped(self, angle, mads, kit=True):
+    r, t = self.start(angle, mads, kit)
+    deliver = r.deliver
+
+    def deliver_distinct(sm, *services):
+      if sm is r.card.sm and "carControl" in services and "carControlSP" in services:
+        r.messages["carControlSP"].logMonoTime += 100_000
+      deliver(sm, *services)
+
+    self.enterContext(patch.object(r, "deliver", deliver_distinct))
+    self.cruise(r, t)
+    t.speed = 0.
+    for _ in range(5):
+      r.cycle()
+    self.assertTrue(r.card.admission.lat.active)
+    self.assertEqual(steering(t) != OFF, angle)
+    self.assertLess(r.card.sm.logMonoTime["carControl"], r.card.sm.logMonoTime["carControlSP"])
+    return r, t
+
+  def signed_state(self, t, speed):
+    # Inject AFTER decoding. Neither ESP nor VDM has a signed speed field.
+    # Pin the filtered value too so both signs cross the same cutoff on the same frame.
+    update = t.CI.update
+    t.speed = abs(speed)
+
+    def read(packets):
+      cs, sp = update(packets)
+      self.assertAlmostEqual(cs.vEgoRaw, abs(speed), delta=.002)
+      cs.vEgoRaw = cs.vEgo = speed
+      return cs, sp
+
+    return patch.object(t.CI, "update", read)
+
+  def check_inhibited(self, r, t):
+    self.assertEqual(steering(t), OFF)
+    self.assertFalse(r.card.CC_prev.latActive or r.cc.latActive or r.sd.mads.enabled)
+    self.assertFalse(r.card.admission.lat.active or r.card.admission.lat.pending)
+    if not t.CP.openpilotLongitudinalControl:
+      self.assertIsNone(t.sent_values("ACM_longitudinalRequest"))
+
+  def require_fresh_request(self, r, t):
+    # Keep ACC and Panda grants high across roll-away. End any remaining
+    # cruise session, then try a stopped press held through a new ACC rise.
+    for t.speed in (.2, 1., 5., 15.):
+      r.cycle()
+      self.check_inhibited(r, t)
+    t.stalk = 1
+    r.cycle()
+    self.check_inhibited(r, t)
+    for t.speed, t.stalk, t.acc in ((0., 0, False), (0., 3, False), (15., 3, False), (15., 0, True)):
+      r.cycle()
+      self.check_inhibited(r, t)
+      self.assertEqual(r.status, "disengaged")
+    t.acc = False
+    for _ in range(8):
+      r.cycle()
+      self.check_inhibited(r, t)
+    self.cruise(r, t)
+
+  @parameterized.expand([(a, m, k, c) for a in (False, True) for m in (False, True) for k in (False, True)
+                         for c in ("stopped", "creeping", "reverse", "cancel_fault")])
+  def test_unsigned_port_interruption(self, angle, mads, kit, cause):
+    r, t = self.stopped(angle, mads, kit)
+    dbc = t.packers["pt"].dbc
+    for name, field in (("ESP_Status", "ESP_Vehicle_Speed"), ("VDM_PropStatus", "VDM_VehicleSpeed")):
+      signal = dbc.name_to_msg[name].sigs[field]
+      self.assertFalse(signal.is_signed)
+      self.assertEqual(signal.offset, 0)
+    if cause != "stopped":
+      t.speed = 1.
+      for _ in range(8):
+        r.cycle()
+      self.assertNotEqual(steering(t), OFF)
+    if cause == "reverse":
+      t.gear = t.gear_request = 2
+    else:
+      t.eac_status, t.eac_error_code = 2, 1
+      if cause == "cancel_fault":
+        t.stalk = 1
+    r.cycle()
+    cs = r.controls.sm["carState"]
+    if cause == "reverse":
+      self.assertEqual(str(cs.gearShifter), "reverse")
+      self.assertGreater(cs.vEgoRaw, 0.)
+      self.assertTrue(r.sd.events.has(E.reverseGear))
+    else:
+      self.assertTrue(cs.steerFaultTemporary)
+    if cause == "cancel_fault":
+      self.assertTrue(r.sd.events.has(E.buttonCancel))
+      self.assertFalse(any(b.type == STEERING_OFF for b in cs.buttonEvents))
+      self.assertTrue(r.cc.cruiseControl.cancel)
+    cruise = mads and cause in ("stopped", "creeping")
+    self.assertEqual(r.status, "long_only" if cruise else "disengaged")
+    self.assertEqual(r.cc.enabled, cruise)
+    self.check_inhibited(r, t)
+    t.gear = t.gear_request = 4
+    t.eac_status, t.eac_error_code, t.stalk = 1, 0, 0
+    self.require_fresh_request(r, t)
+
+  @parameterized.expand([(a, m, c) for a in (False, True) for m in (False, True) for c in ("before", "during", "stale", "blinker")])
+  def test_synthetic_negative_after_interruption(self, angle, mads, cause):
+    r, t = self.stopped(angle, mads)
+    with self.signed_state(t, 0. if cause == "before" else -1.):
+      if cause != "before":
+        for _ in range(3):
+          r.cycle()
+        self.assertNotEqual(steering(t), OFF)
+        self.assertLess(r.controls.sm["carState"].vEgo, 0.)
+      if cause == "stale":
+        r.card.sm.logMonoTime["carControlSP"] -= test_rivian_admission.CONTROL_AGE_NS
+      elif cause == "blinker":
+        pause = r.controls.blinker_pause_lateral
+        pause.enabled, pause.blinker_off_timer = True, .015
+        r.cycle()  # card sees the inhibition on the next cycle
+        self.assertFalse(r.cc.latActive)
+      else:
+        t.eac_status, t.eac_error_code = 2, 1
+      r.cycle()
+      self.check_inhibited(r, t)
+    t.eac_status, t.eac_error_code = 1, 0
+    for speed in (-.2, -.31, -1., -5.):
+      with self.signed_state(t, speed):
+        r.cycle()
+        self.check_inhibited(r, t)
+    self.require_fresh_request(r, t)
+
+  @parameterized.expand([(a, m) for a in (False, True) for m in (False, True)])
+  def test_retained_permission_after_cancel(self, angle, mads):
+    r, t = self.stopped(angle, mads)
+    t.speed = 1.
+    for _ in range(8):
+      r.cycle()
+    self.assertNotEqual(steering(t), OFF)
+    commands = {s: (r.card.sm[s], r.card.sm.logMonoTime[s]) for s in ("carControl", "carControlSP")}
+    sm = r.sd.sm
+    panda = sm["pandaStates"][0]
+    self.assertTrue(panda.controlsAllowed and panda.controlsAllowedLateral)
+    t.stalk = 1
+    r.cycle()
+    self.check_inhibited(r, t)
+    t.stalk = 0
+    stamp = sm.logMonoTime["pandaStates"]
+    frame = sm.recv_frame["pandaStates"]
+
+    def retained(_):
+      sm.updated["pandaStates"] = False
+      sm.recv_frame["pandaStates"] = frame
+      sm.logMonoTime["pandaStates"] = stamp
+
+    with patch.object(sm, "update", retained):
+      # Keep the last active requests through command expiry and the
+      # longer Panda freshness window, including the return to speed.
+      for i in range(27):
+        t.speed = 1. if i < 2 else 5.
+        for service, (msg, when) in commands.items():
+          r.card.sm.data[service], r.card.sm.logMonoTime[service] = msg, when
+        r.cycle()
+        self.check_inhibited(r, t)
+      self.assertFalse(r.sd.mads.car_state_fresh)
+    # A fresh report with the same grants and a new ACC edge under
+    # synthetic negative speed still cannot establish moving Drive.
+    with self.signed_state(t, -5.):
+      for t.stalk, t.acc in ((0, False), (3, False), (0, True)):
+        r.cycle()
+        self.assertTrue(r.sd.mads.car_state_fresh)
+        self.check_inhibited(r, t)
+        self.assertFalse(r.cc.enabled)
+    self.require_fresh_request(r, t)
+
+  @parameterized.expand([(m, sign, lag) for m in (False, True) for sign in (-1, 1)
+                         for lag in (None, "carControl", "carControlSP")])
+  def test_signed_cutoff_exit(self, mads, sign, lag):
+    r, t = self.stopped(False, mads)
+    with self.signed_state(t, sign * .29):
+      r.cycle()
+      self.assertFalse(r.cc.latActive)
+      self.assertEqual(steering(t), OFF)
+    sm = r.card.sm
+    with self.signed_state(t, sign * .31):
+      for frame in range(4):
+        # Delay exactly one service by a cycle on every publication. Both
+        # timestamps advance, so this cannot be a retry of the first split.
+        previous = r.messages[lag] if lag else None
+        r.cycle()
+        if lag:
+          with patch.dict(r.messages, {lag: previous}):
+            r.deliver(sm, lag)
+          self.assertEqual(r.messages[lag].logMonoTime - sm.logMonoTime[lag], test_rivian_admission.DT_NS)
+          skew = sm.logMonoTime["carControlSP"] - sm.logMonoTime["carControl"]
+          self.assertEqual(skew, 100_000 + (1 if lag == "carControl" else -1) * test_rivian_admission.DT_NS)
+        if frame == 0:
+          self.assertTrue(r.cc.latActive)
+          self.assertEqual(steering(t), OFF)
+        elif not lag:
+          self.assertTrue(steering(t)[1])
+          self.assertEqual(r.status, "engaged")
+        else:
+          self.assertEqual(steering(t), OFF)
+          if frame == 1:
+            self.assertTrue(r.card.admission.continuity.waiting)
+          else:
+            self.assertEqual(r.status, "long_only" if mads else "disengaged")
+    if lag:
+      self.require_fresh_request(r, t)

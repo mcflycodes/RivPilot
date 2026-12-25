@@ -31,11 +31,19 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 ## Host engagement
 
-A new session requires a fresh stalk gesture in Drive, from neutral, at or above 5 mph. Measured ESP and VDM speeds and the filtered speed must agree that the vehicle is moving. Stricter engagement checks still apply. A down press must be followed by a new stock ACC edge within half a second. The host requires a single new ACC report in a later CAN packet, strictly less than 500 ms after the press. Pandad timestamps each packet as a whole. A press and ACC rise in the same packet, equal timestamps, missing timestamps or reversed order cannot establish that sequence. Holding the stalk cannot renew the request. A stopped press, even when already in Drive, cannot engage on roll-away. Release the stalk and make a new request while moving.
+A new session requires a fresh stalk gesture in Drive, from neutral, at or above 5 mph. The host checks the ESP and VDM speed magnitudes and the filtered speed. Stricter engagement checks still apply. A down press must be followed by a new stock ACC edge within half a second. The host requires a single new ACC report in a later CAN packet, strictly less than 500 ms after the press. Pandad timestamps each packet as a whole. A press and ACC rise in the same packet, equal timestamps, missing timestamps or reversed order cannot establish that sequence. Holding the stalk cannot renew the request. A stopped press, even when already in Drive, cannot engage on roll-away. Release the stalk and make a new request while moving.
 
 Leaving Drive ends steering and cruise. Returning to Drive, a retained stock ACC status and restarting a process do not authorize engagement. An uninterrupted session can still slow to a stop and hold. The admission checks do not decide when to leave an engaged stop.
 
 These checks apply to host requests only. The pinned Panda can still grant permission on a stock ACC rising edge independently of the gesture. Hold integration pending native resolution and joint validation. Synthetic tests do not verify physical stalk and ACM timing, stock ACC cancellation on each hardware configuration, real process scheduling, brake and heartbeat timing or vehicle behavior at stop signs.
+
+### Steering continuity and direction
+
+Both `ESP_Vehicle_Speed` and `VDM_VehicleSpeed` are unsigned in the [Rivian DBC](../opendbc_repo/opendbc/dbc/rivian_primary_actuator.dbc). The port filters ESP speed to obtain `vEgo`. Reverse gear ends the session even with a positive speed reading. With Drive selected, the same readings can describe forward motion or rollback. The host cannot guarantee that a new request at eligible speed is forward, detect a rollback as an interruption, or prevent an uninterrupted session from steering during rollback.
+
+Angle steering can continue at a stop. Torque steering pauses at standstill or when the magnitude of filtered speed is at or below the native cutoff (at least 0.3 m/s). An existing uninterrupted cruise session can resume torque above that cutoff. A split between the two command messages inhibits steering while the host waits for a matching pair. A second split with a newer command cannot extend that wait. An observed steering interruption at a stop or during low-speed creep requires a fresh eligible gesture. With MADS enabled, cruise can remain engaged. Cancellation ends both.
+
+The [synthetic regressions](../openpilot/selfdrive/selfdrived/tests/test_rivian_stopped_steering.py) exercise the unsigned CAN path separately from signed speeds injected after decoding. Negative input tests check host logic only. A negative speed cannot authorize a new session, but its magnitude can clear the torque cutoff in a continuing session. These tests cannot establish physical direction, detect an interruption absent from the received messages, or confirm which commands reach the actuators.
 
 ## Steering without cruise
 
