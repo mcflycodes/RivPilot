@@ -417,7 +417,7 @@ class TestRivianAdmission(OpenpilotTestCase):
         self.assertEqual(bool(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"]), mode == 0)
         self.assertFalse(t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
 
-  def test_fresh_gesture_and_permission_after_pause(self):
+  def test_gesture_during_pending_pause_cancels(self):
     r = Rig(1)
     r.tap()
     for _ in range(5):
@@ -425,14 +425,14 @@ class TestRivianAdmission(OpenpilotTestCase):
     r.truck.brake = True
     r.step()
     r.truck.brake = False
-    # Wait for the paused heartbeat to clear the port before attempting a new tap.
+    # Up during a pause cancels on contact, even if no new Panda sample arrived.
     for _ in range(3):
       r.step(fresh=False)
     for r.truck.stalk in (1, 0):
       r.step(fresh=False)
       self.assert_idle(r)
-    self.assertTrue(any(b.type == "lkas" and b.pressed for b in r.CS_prev.buttonEvents))
-    for _ in range(12):
+    self.assertFalse(any(b.type == "lkas" and b.pressed for b in r.CS_prev.buttonEvents))
+    for _ in range(80):
       r.step(allowed=True)
       self.assert_idle(r)
     r.tap()
@@ -554,8 +554,10 @@ class TestRivianAdmission(OpenpilotTestCase):
         self.assertFalse(cc.longActive or cc.actuators.accel)
 
 
-class TestRivianControlLoop(OpenpilotTestCase):
+class RivianControlLoop(OpenpilotTestCase):
   """100 Hz synthetic CAN. Deliver published messages in process order, with a one-cycle command delay."""
+  mode = 0
+
   def setUp(self):
     with patch.dict(os.environ, SCALE="1"):
       from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
@@ -563,7 +565,7 @@ class TestRivianControlLoop(OpenpilotTestCase):
     params = Params()
     params.put_bool("Mads", True, block=True)
     params.put_bool("MadsUnifiedEngagementMode", True, block=True)
-    params.put("MadsSteeringMode", 0, block=True)
+    params.put("MadsSteeringMode", self.mode, block=True)
     self.t, self.card = make_car(angle=True, long_kit=True, alpha_long=True, check_safety=False)
     self.card.initialized_prev = True
     self.sd = SelfdriveD(self.t.CP, self.card.CP_SP_capnp)
@@ -599,12 +601,12 @@ class TestRivianControlLoop(OpenpilotTestCase):
       sm.valid[service] = msg.valid
       sm.logMonoTime[service] = msg.logMonoTime
 
-  def cycle(self, stale=None, first=None, age=CONTROL_AGE_NS, frozen=None):
+  def cycle(self, stale=None, first=None, age=CONTROL_AGE_NS, frozen=None, panda_age=0):
     self.t.frame += 1
     now = 10_000_000_000 + self.t.frame * DT_NS
     self.card.sm.frame = self.sd.sm.frame = self.sd.sm.recv_frame["pandaStates"] = self.t.frame
     self.sd.sm.updated["pandaStates"] = True
-    self.sd.sm.logMonoTime["pandaStates"] = now
+    self.sd.sm.logMonoTime["pandaStates"] = now - panda_age
     with patch("time.monotonic", return_value=now / 1e9), patch("time.monotonic_ns", return_value=now), \
          patch("time.clock_gettime_ns", return_value=now):
       raw = can_list_to_can_capnp(self.t.bus_frames())
@@ -669,6 +671,8 @@ class TestRivianControlLoop(OpenpilotTestCase):
       self.cycle()
       self.check_off()
 
+
+class TestRivianControlLoop(RivianControlLoop):
   @parameterized.expand([(cruise, reason) for cruise in (False, True) for reason in ("brake", "dip")])
   def test_refused_first_command(self, cruise, reason):
     self.engage(cruise, first=reason)
@@ -706,7 +710,8 @@ class TestRivianControlLoop(OpenpilotTestCase):
       self.check_off()
     self.engage(False)
 
-  def test_keep_steering_and_driver_cancel(self):
+  @parameterized.expand([1, 2])
+  def test_keep_steering_and_driver_cancel(self, detent):
     self.engage(True)
     self.t.acc, self.t.brake = False, True
     for _ in range(3):
@@ -715,7 +720,7 @@ class TestRivianControlLoop(OpenpilotTestCase):
       self.assertTrue(self.cc.latActive)
       self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
       self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
-    self.t.stalk = 1
+    self.t.stalk = detent
     self.cycle()
     self.check_off()
     self.t.stalk, self.t.brake = 0, False
@@ -753,3 +758,133 @@ class TestRivianControlLoop(OpenpilotTestCase):
     self.check_off()
     self.assertTrue(self.cc.cruiseControl.cancel)
     self.assertFalse(self.sd.events.has(E.controlsMismatch))
+
+  @parameterized.expand(["request", "park", "reverse", "neutral", "carControl", "carControlSP"])
+  def test_revocation_under_brake_until_acknowledged(self, reason):
+    self.engage(True)
+    self.t.brake, self.t.acc = True, False
+    self.cycle()
+    self.assertEqual(self.status, "lat_only")
+    active = self.cc, self.card.sm["carControlSP"]
+    if reason == "request":
+      self.t.gear_request = 2
+      self.cycle()
+      self.t.gear_request = 4
+    elif reason in ("park", "reverse", "neutral"):
+      gear = {"park": 1, "reverse": 2, "neutral": 3}[reason]
+      frames = self.t.bus_frames
+      with patch.object(self.t, "bus_frames", lambda: [self.t._msg("pt", "VDM_PropStatus", 0, {"VDM_Prndl_Status": gear}), *frames()]):
+        self.cycle()
+      self.assertEqual(self.sd.CS_prev.gearShifter, "drive")
+    else:
+      # 99 ms at state_update, 101 ms at apply. The next command is fresh again.
+      apply = self.card.controls_update
+      now = 10_000_000_000 + (self.t.frame + 1) * DT_NS
+      self.card.sm.logMonoTime[reason] = now - CONTROL_AGE_NS + 1_000_000
+
+      def delayed(*args):
+        with patch("time.monotonic", return_value=(now + 2_000_000) / 1e9):
+          apply(*args)
+
+      with patch.object(self.card, "controls_update", delayed):
+        self.cycle()
+      self.assertFalse(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.cycle()
+    self.check_off()
+    for _ in range(3):
+      # Simulate controls missing the off publication. Repeat cancel even if latActive is masked.
+      cc = active[0].as_builder()
+      cc.latActive = False
+      self.card.sm.data.update(carControl=cc.as_reader(), carControlSP=active[1])
+      self.cycle()
+      self.assertTrue(any(b.type == "cancel" for b in self.sd.CS_prev.buttonEvents))
+      self.check_off()
+    self.t.brake = False
+    for _ in range(5):
+      self.cycle()
+      self.check_off()
+    self.engage(False)
+
+  def test_brake_with_delayed_stock_acc_withdrawal(self):
+    self.engage(True)
+    self.t.brake = True
+    for _ in range(4):
+      self.cycle()
+      self.assertEqual(self.status, "lat_only")
+      self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
+    self.t.acc, self.t.brake = False, False
+    self.cycle()
+    self.assertTrue(self.cc.latActive)
+
+
+class TestRivianBrakePause(RivianControlLoop):
+  mode = 1
+
+  def pause(self, cruise):
+    self.engage(cruise)
+    self.t.brake, self.t.acc = True, False
+    for _ in range(4):
+      self.cycle()
+      self.check_paused()
+
+  def check_paused(self):
+    self.assertEqual(self.status, "override", self.sd.events.names)
+    self.assertTrue(self.sd.mads.enabled)
+    self.assertFalse(self.sd.mads.active or self.sd.enabled or self.cc.latActive or self.cc.longActive)
+    self.assertFalse(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    self.assertFalse(self.t.sent_values("ACM_lkaHbaCmd")["ACM_lkaActToi"])
+    self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
+
+  @parameterized.expand([False, True])
+  def test_resume_steering_only_after_post_release_report(self, cruise):
+    self.pause(cruise)
+    self.t.brake = False
+    for i in range(6):
+      self.cycle(panda_age=i * DT_NS)
+      self.check_paused()
+    self.cycle()
+    for _ in range(4):
+      self.cycle()
+      self.assertEqual(self.status, "lat_only")
+      self.assertTrue(self.cc.latActive and self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertFalse(self.cc.enabled or self.cc.longActive or self.cc.cruiseControl.resume)
+      self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
+
+  @parameterized.expand(["stopped", "slow", "brake_again", "gear", "up1", "up2", "down", "denied", "heartbeat", "restart",
+                         "stale", "panda_restart", "panda_fault", "card_restart", "bad_speed"])
+  def test_pause_cannot_survive_interruption(self, reason):
+    panda = self.sd.sm["pandaStates"][0]
+    panda.uptime = 30
+    self.pause(True)
+    self.t.brake = False
+    self.cycle()
+    self.check_paused()
+    if reason in ("stopped", "slow"):
+      self.t.speed = 0. if reason == "stopped" else 2.
+    elif reason == "brake_again":
+      self.t.brake = True
+    elif reason == "gear":
+      self.t.gear_request = 2
+    elif reason in ("up1", "up2", "down"):
+      self.t.stalk = {"up1": 1, "up2": 2, "down": 3}[reason]
+    elif reason == "denied":
+      panda.controlsAllowedLateral = False
+    elif reason == "heartbeat":
+      panda.heartbeatLost = True
+    elif reason == "restart":
+      self.controls.rivian_session = RivianControlSession()
+    elif reason == "panda_restart":
+      panda.uptime = 1
+    elif reason == "panda_fault":
+      panda.faultStatus = "faultTemp"
+    elif reason == "card_restart":
+      self.card.admission = RivianAdmission(self.t.CI)
+    elif reason == "bad_speed":
+      self.t.speed_vdm = 1.
+    self.cycle(panda_age=250_000_000 if reason == "stale" else DT_NS if reason == "restart" else 0)
+    self.t.stalk, self.t.gear_request, self.t.brake, self.t.speed, self.t.speed_vdm = 0, 4, False, 15., None
+    panda.controlsAllowedLateral, panda.heartbeatLost, panda.faultStatus = True, False, "none"
+    for _ in range(10):
+      self.cycle()
+      self.check_off()

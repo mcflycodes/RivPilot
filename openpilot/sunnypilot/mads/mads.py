@@ -14,6 +14,7 @@ from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
 from openpilot.selfdrive.car.rivian_admission import moving_in_drive
+from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON, rivian_angle
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -40,7 +41,11 @@ class ModularAssistiveDrivingSystem:
     self.lateral_mismatch_counter = 0
     self.car_state_fresh = False
     self.rivian_entry = False
+    self.brake_pause = False
     self.awaiting_brake_grant = False
+    self.release_time = 0
+    self.panda_uptime = 0
+    self.resume_confirmed = False
     self.rivian_shutdown = False
     self.allow_always = False
     self.no_main_cruise = False
@@ -175,7 +180,7 @@ class ModularAssistiveDrivingSystem:
       self.events.remove(EventName.buttonEnable)
       self.selfdrive.state_machine.state = log.SelfdriveState.OpenpilotState.disabled
       self.state_machine.state = State.disabled
-      self.enabled = self.active = self.awaiting_brake_grant = False
+      self.enabled = self.active = self.brake_pause = self.awaiting_brake_grant = False
       self.selfdrive.enabled_prev = False
       self.lateral_mismatch_counter = 0
       return
@@ -183,18 +188,42 @@ class ModularAssistiveDrivingSystem:
     pandas = [ps for ps in states if ps.safetyModel not in IGNORED_SAFETY_MODES]
     missing = not fresh or len(pandas) != 1 or pandas[0].safetyModel != SafetyModel.rivian
     lost = any(be.type == ButtonType.lkas and not be.pressed for be in CS.buttonEvents)
-    # A pause can outlive the heartbeat that granted it. Wait for a new Panda
-    # publication on release before sending any more steering requests.
-    resuming = self.state_machine.state == State.paused and not (CS.brakePressed or CS.regenBraking)
-    if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and self.enabled and (CS.brakePressed or CS.regenBraking):
+    braking = CS.brakePressed or CS.regenBraking
+    resuming = self.state_machine.state == State.paused and not braking
+    self.resume_confirmed = False
+    if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and self.enabled and braking:
       self.awaiting_brake_grant = True
-    elif (self.car_state_fresh and not missing and sm.updated["pandaStates"] and pandas[0].controlsAllowedLateral and
-          not (CS.brakePressed or CS.regenBraking)):
-      self.awaiting_brake_grant = False
-    if self.awaiting_brake_grant:
-      self.rivian_entry = False
+      if self.active:
+        self.brake_pause = True
+        self.release_time = 0
+    if self.brake_pause:
+      if not braking and not self.release_time:
+        self.release_time = self.selfdrive.last_car_state_time
+      if not self.car_state_fresh or missing or ignition_off or len(states) != 1:
+        lost = True
+      else:
+        ps = pandas[0]
+        # Panda drops lateral permission while braking and checks the engaged MADS
+        # heartbeat on release. A retained or delayed pre-release report cannot resume.
+        if (ps.heartbeatLost or ps.uptime < self.panda_uptime or ps.faults or ps.faultStatus != "none" or
+            ps.safetyRxChecksInvalid or ps.safetyParam != self.CP.safetyConfigs[0].safetyParam or
+            ps.alternativeExperience != self.CP.alternativeExperience or self.lateral_mismatch_counter):
+          lost = True
+        elif resuming and sm.updated["pandaStates"] and sm.logMonoTime["pandaStates"] > self.release_time:
+          self.resume_confirmed = ps.controlsAllowedLateral
+          lost |= not self.resume_confirmed
+      if (not braking and not self.rivian_entry) or (braking and self.release_time):
+        self.events_sp.add(EventNameSP.lkasDisable)
+    # Even after an interrupted pause, retain the existing fresh-grant requirement for a new request.
+    if self.awaiting_brake_grant and not braking and self.car_state_fresh and not missing and sm.updated["pandaStates"]:
+      if pandas[0].controlsAllowedLateral and not pandas[0].heartbeatLost and (not self.brake_pause or self.resume_confirmed):
+        self.awaiting_brake_grant = False
+    if self.brake_pause or self.awaiting_brake_grant:
       self.events.remove(EventName.pcmEnable)
-    if not (self.active or self.selfdrive.enabled or resuming) or missing:
+      self.rivian_entry = False
+    if not missing:
+      self.panda_uptime = pandas[0].uptime
+    if self.brake_pause or not (self.active or self.selfdrive.enabled or resuming) or missing:
       self.lateral_mismatch_counter = 0
     elif sm.updated["pandaStates"]:
       self.lateral_mismatch_counter = 0 if pandas[0].controlsAllowedLateral else self.lateral_mismatch_counter + 1
@@ -305,8 +334,10 @@ class ModularAssistiveDrivingSystem:
 
     if self.should_silent_lkas_enable(CS):
       if self.state_machine.state == State.paused:
-        # Brake release or clearing a no-entry condition alone cannot resume Rivian steering.
-        self.events_sp.add(EventNameSP.lkasDisable if self.CP.brand == "rivian" else EventNameSP.silentLkasEnable)
+        if self.CP.brand != "rivian" or (self.brake_pause and self.resume_confirmed):
+          self.events_sp.add(EventNameSP.silentLkasEnable)
+        elif not self.brake_pause:
+          self.events_sp.add(EventNameSP.lkasDisable)
 
     if self.lateral_mismatch_counter >= 200:
       self.events_sp.add(EventNameSP.controlsMismatchLateral)
@@ -315,6 +346,9 @@ class ModularAssistiveDrivingSystem:
     self.events.remove(EventName.buttonCancel)
     self.events.remove(EventName.pedalPressed)
     self.events.remove(EventName.wrongCruiseMode)
+    if self.brake_pause and (self.state_machine.check_contains(ET.NO_ENTRY) or self.state_machine.check_contains(ET.SOFT_DISABLE)
+                             or CS.steerFaultTemporary or CS.steerFaultPermanent):
+      self.events_sp.add(EventNameSP.lkasDisable)
 
   def update(self, CS: structs.CarState):
     if self.rivian_shutdown:
@@ -334,6 +368,8 @@ class ModularAssistiveDrivingSystem:
 
     if not self.CP.passive and self.selfdrive.initialized:
       self.enabled, self.active = self.state_machine.update()
+      if self.state_machine.state != State.paused:
+        self.brake_pause = False
 
     if self.rivian_angle and self.active and self.selfdrive.enabled_prev and not self.selfdrive.enabled:
       self.events_sp.add(EventNameSP.manualLongitudinalRequired)

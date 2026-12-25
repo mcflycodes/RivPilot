@@ -22,6 +22,7 @@ class Samples(dict):
     super().__init__(pandaStates=[panda])
     self.frame = 0
     self.updated = {"pandaStates": True}
+    self.logMonoTime = {"pandaStates": 0}
     self.recv_frame = {"pandaStates": 0}
     self.recv_time = {}
     self.valid = {"pandaStates": True}
@@ -40,6 +41,10 @@ class Rig:
     self.car_events = CarEvents(self.CP)
     self.events, self.events_sp = Events(), EventsSP()
     self.sm = Samples()
+    ps = self.sm["pandaStates"][0]
+    ps.uptime, ps.heartbeatLost, ps.faults, ps.faultStatus, ps.safetyRxChecksInvalid = 1, False, [], "none", False
+    ps.safetyParam = self.CP.safetyConfigs[0].safetyParam
+    ps.alternativeExperience = self.CP.alternativeExperience
     self.initialized = True
     self.enabled = False
     self.CS_prev = structs.CarState()
@@ -61,6 +66,8 @@ class Rig:
       assert now_nanos is not None
       now = now_nanos
       c_sp.mads.active = self.mads.active
+      if self.mads.state_machine.state == State.paused:
+        c_sp.mads.state = structs.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.paused
       sm = SimpleNamespace(valid={"carControl": True, "carControlSP": True},
                            logMonoTime={"carControl": now - self.command_age, "carControlSP": now - self.command_age})
       return apply(self.admission.controls(c, c_sp, sm, now), c_sp, now)
@@ -94,10 +101,12 @@ class Rig:
       self.events.add(E.pedalPressed)
     for event in events:
       self.events.add(event)
+    self.last_car_state_time = t.frame * DT_NS
     self.sm.frame += 1
     self.sm.updated["pandaStates"] = fresh
     if fresh:
       self.sm.recv_frame["pandaStates"] = self.sm.frame
+      self.sm.logMonoTime["pandaStates"] = self.last_car_state_time
       if self.sm["pandaStates"]:
         actual = t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral()
         self.sm["pandaStates"][0].controlsAllowedLateral = actual if allowed is None else allowed
@@ -327,6 +336,8 @@ class TestMads(unittest.TestCase):
           r.cruise()
         else:
           r.tap()
+        for _ in range(3):
+          r.step()
         r.truck.brake = True
         r.truck.acc = False
         for _ in range(4):
@@ -335,6 +346,8 @@ class TestMads(unittest.TestCase):
         r.truck.brake = False
         r.step()
         self.assertEqual(r.mads.active, mode == 0)
+        r.step()
+        self.assertEqual(r.mads.active, mode != 2)
 
   def test_fault_precedence_and_reentry(self):
     for cruise in (True, False):
@@ -375,6 +388,8 @@ class TestMads(unittest.TestCase):
       r = Rig(1)
       if pause:
         r.tap()
+        r.step()
+        r.step()
         r.truck.brake = True
         r.step()
         self.assertEqual(r.mads.state_machine.state, State.paused)
@@ -558,6 +573,8 @@ class TestMads(unittest.TestCase):
     for engaged in (True, False):
       r = Rig(1)
       r.tap()
+      for _ in range(3):
+        r.step()
       r.truck.brake = True
       r.step()
       r.truck.safety.safety_heartbeat_mads(engaged)
@@ -565,9 +582,17 @@ class TestMads(unittest.TestCase):
       r.step(fresh=False)
       self.assertFalse(r.mads.active)
       r.step()
-      self.assertFalse(r.mads.active or r.mads.enabled)
-      r.tap()
-      self.assertTrue(r.mads.active)
+      self.assertEqual((r.mads.active, r.mads.enabled), (engaged, engaged))
+      for _ in range(3):
+        r.step()
+        self.assertEqual(bool(r.truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"]), engaged)
+      if not engaged:
+        # Rig dates commands one cycle back. Wait for an off command strictly after cancel.
+        self.assertIsNotNone(r.admission.cancel_time)
+        r.step()
+        self.assertIsNone(r.admission.cancel_time)
+        r.tap()
+        self.assertTrue(r.mads.active)
 
   def test_random_agreement(self):
     rng = random.Random(110)

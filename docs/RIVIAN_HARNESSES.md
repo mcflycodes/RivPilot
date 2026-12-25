@@ -44,7 +44,7 @@ These checks apply to host requests only. The pinned Panda can still grant permi
 | MadsSteeringMode | Brake behavior | MADS bits in alternativeExperience |
 | --- | --- | ---: |
 | 0 | Keep steering | 1024 |
-| 1 | Pause while braking, then require fresh permission and a new gesture | 5120 |
+| 1 | Pause while braking, resume steering only with fresh permission while moving | 5120 |
 | 2 | Disengage until a new request | 3072 |
 
 MADS off contributes zero bits. Torque owners retain sunnypilot’s limited settings. The angle configuration uses neither RivianEnhancedMads nor MadsMinEngageSpeed. The gear-selector filter still rejects a new steering gesture at low speed.
@@ -57,7 +57,9 @@ After canceling, leave the stalk centered for **0.75 seconds** before tapping up
 
 With both off, tap up lightly in Drive at or above 5 mph and release in under one second for steering alone. A full pull up never engages steering. Below 5 mph, pressing down with cruise off leaves steering unchanged.
 
-With pause selected, release the brake and make a new gesture while moving in Drive. A new Panda permission report is also required. With keep steering selected, pressing the brake can continue an existing steering session in Drive.
+With pause selected, braking suspends an established steering session and ends cruise. The host keeps the MADS heartbeat enabled but sends no steering request. Panda checks the heartbeat at release. Steering alone can resume after a new positive Panda report published after release, while continuously in Drive and meeting the moving engagement checks. Releasing at a stop or below the speed threshold ends the session. Rolling away cannot resume it. A cancel, ambiguous input, gear change, restart, fault or loss of permission requires a new deliberate request while moving.
+
+With keep steering selected, ordinary braking can continue an existing steering session in Drive. A request to leave Drive, even a brief gear change within one group of CAN messages, or an expired control command ends that session. The host repeats cancellation until it receives fresh confirmation that steering is off.
 
 The controller stops requesting steering on cancellation. Panda grants permission on a light upward edge without cruise, even if already permitted. It clears unused lateral permission after three disengaged heartbeat checks. A new light click starts that count over. RivPilot waits for neutral before accepting a tap so moving through the first detent cannot engage steering on a full pull.
 
