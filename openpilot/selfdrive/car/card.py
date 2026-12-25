@@ -227,7 +227,12 @@ class Car:
 
     if self.admission is not None:
       now = self.can_log_mono_time if REPLAY else time.monotonic_ns()
-      ready = (bool(can_list) and self.initialized_prev and fresh_messages(self.sm, ("carControl", "carControlSP"), now) and
+      # controls_update skips a dead socket. Revoke admission here before a
+      # fresh packet can hide the gap, and publish the cancellation in carState.
+      commands_fresh = self.sm.all_alive(["carControl"]) and fresh_messages(self.sm, ("carControl", "carControlSP"), now)
+      if not commands_fresh:
+        self.admission.denied = True
+      ready = (bool(can_list) and self.initialized_prev and commands_fresh and
                self.sm.all_alive(["onroadEvents"]) and self.sm.valid["onroadEvents"] and not any(e.noEntry for e in self.sm["onroadEvents"]))
       # pandad timestamps CAN with nanos_since_boot (CLOCK_BOOTTIME on Linux). Python
       # control messages use time.monotonic, which excludes time spent suspended.

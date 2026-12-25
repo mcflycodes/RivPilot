@@ -407,6 +407,11 @@ class SelfdriveD:
       if log.PandaState.FaultType.relayMalfunction in pandaState.faults:
         self.events.add(EventName.relayMalfunction)
 
+    # A Rivian session refusal stops actuation immediately. Neither a stock ACC
+    # acknowledgment nor a Panda permission change is guaranteed to follow.
+    if self.CP.brand == "rivian" and (self.enabled or self.mads.active) and not (self.sm.valid["carControl"] and self.sm.alive["carControl"]):
+      self.events.add(EventName.controlsMismatch)
+
     # Handle HW and system malfunctions
     # Order is very intentional here. Be careful when modifying this.
     # All events here should at least have NO_ENTRY and SOFT_DISABLE.

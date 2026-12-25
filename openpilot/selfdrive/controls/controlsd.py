@@ -254,7 +254,8 @@ class Controls(ControlsExt):
 
     # carControl
     cc_send = messaging.new_message('carControl')
-    cc_send.valid = CS.canValid
+    # Report a rejected session even when both commands are already zero.
+    cc_send.valid = CS.canValid and not (self.rivian_session is not None and self.rivian_session.refused)
     cc_send.carControl = CC
     self.pm.send('carControl', cc_send)
 

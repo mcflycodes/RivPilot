@@ -208,25 +208,34 @@ class RivianControlSession:
   def __init__(self):
     self.cruise_ready = self.steering_ready = False
     self.cruise = self.steering = False
+    self.refused = False
 
   def update(self, CP, sm, now):
     CS = sm["carState"]
     ss = sm["selfdriveState"]
     mads = sm["selfdriveStateSP"].mads
-    if (not fresh_messages(sm, ("carState", "selfdriveState", "selfdriveStateSP"), now) or
-        not CS.canValid or CS.canTimeout or CS.gearShifter != DRIVE or any(b.type == Button.Type.cancel for b in CS.buttonEvents)):
+    fresh = fresh_messages(sm, ("carState", "selfdriveState", "selfdriveStateSP"), now)
+    braking = CS.brakePressed or CS.regenBraking
+    moving = moving_in_drive(CS, CP) and not braking
+    pause = braking and CP.alternativeExperience & (
+      Experience.MADS_PAUSE_LATERAL_ON_BRAKE | Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE)
+    cruise_allowed = self.cruise or (self.cruise_ready and moving)
+    steering_allowed = self.steering or (self.steering_ready and moving)
+
+    # A brake on entry rejects cruise. During an established session a brake
+    # ends cruise normally and can leave keep-steering active while state catches up.
+    self.refused = (not fresh or
+                    (ss.enabled and CS.cruiseState.enabled and not cruise_allowed and (not braking or self.cruise_ready)) or
+                    (mads.available and mads.active and not pause and not steering_allowed))
+    if self.refused or not CS.canValid or CS.canTimeout or CS.gearShifter != DRIVE or any(b.type == Button.Type.cancel for b in CS.buttonEvents):
       self.cruise_ready = self.steering_ready = False
       self.cruise = self.steering = False
       return
 
-    moving = moving_in_drive(CS, CP) and not CS.brakePressed and not CS.regenBraking
-    self.cruise = (ss.enabled and CS.cruiseState.enabled and not CS.brakePressed and not CS.regenBraking and
-                   (self.cruise or (self.cruise_ready and moving)))
+    self.cruise = ss.enabled and CS.cruiseState.enabled and not braking and cruise_allowed
     self.cruise_ready = not ss.enabled
     if mads.available:
-      pause = (CS.brakePressed or CS.regenBraking) and CP.alternativeExperience & (
-        Experience.MADS_PAUSE_LATERAL_ON_BRAKE | Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE)
-      self.steering = not pause and mads.enabled and mads.active and (self.steering or (self.steering_ready and moving))
+      self.steering = not pause and mads.enabled and mads.active and steering_allowed
       self.steering_ready = not mads.enabled
     else:
       self.steering = self.cruise

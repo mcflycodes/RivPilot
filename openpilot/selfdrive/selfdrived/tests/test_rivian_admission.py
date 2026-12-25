@@ -1,5 +1,6 @@
 """Synthetic Rivian requests through the port, card admission and both engagement machines."""
 import math
+import os
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -9,10 +10,13 @@ from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.car.rivian.tests.harness_sim import DT_NS
 from openpilot.cereal import log
 from openpilot.common.parameterized import parameterized
+from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.rivian_admission import CONTROL_AGE_NS, RivianAdmission, RivianControlSession, moving_in_drive
 from openpilot.selfdrive.car.tests.test_rivian_ext import make_car
+from openpilot.selfdrive.controls.controlsd import Controls
 from openpilot.selfdrive.controls.tests.test_controlsd_lane_centering import make_controls
+from openpilot.selfdrive.pandad import can_list_to_can_capnp
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.tests.test_mads_ext import E, Rig
 
@@ -548,3 +552,204 @@ class TestRivianAdmission(OpenpilotTestCase):
       self.assertEqual((cc.enabled, cc.latActive), (expect, expect))
       if not expect:
         self.assertFalse(cc.longActive or cc.actuators.accel)
+
+
+class TestRivianControlLoop(OpenpilotTestCase):
+  """100 Hz synthetic CAN. Deliver published messages in process order, with a one-cycle command delay."""
+  def setUp(self):
+    with patch.dict(os.environ, SCALE="1"):
+      from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
+    self.ui = UIStateSP
+    params = Params()
+    params.put_bool("Mads", True, block=True)
+    params.put_bool("MadsUnifiedEngagementMode", True, block=True)
+    params.put("MadsSteeringMode", 0, block=True)
+    self.t, self.card = make_car(angle=True, long_kit=True, alpha_long=True, check_safety=False)
+    self.card.initialized_prev = True
+    self.sd = SelfdriveD(self.t.CP, self.card.CP_SP_capnp)
+    self.sd.initialized, self.sd.startup_event = True, None
+    self.sd.rk = Mock(lagging=False)
+    self.controls = Controls()
+    self.controls.get_params_sp(self.controls.sm)
+    self.messages = {}
+    for process in (self.card, self.sd, self.controls):
+      process.pm = Mock(send=self.messages.__setitem__)
+      sm = process.sm
+      sm.update = Mock()
+      for service in sm.services:
+        sm.valid[service] = sm.alive[service] = sm.freq_ok[service] = True
+    self.card.sm.seen["onroadEvents"] = True
+    self.sd.sm.data["deviceState"] = log.DeviceState.new_message(freeSpacePercent=80)
+    self.sd.sm.data["extrinsicsCalibration"] = log.ExtrinsicsCalibration.new_message(calStatus="calibrated")
+    panda = log.PandaState.new_message(safetyModel="rivian", safetyParam=5, ignitionCan=True, controlsAllowed=True,
+                                       controlsAllowedLateral=True, alternativeExperience=self.t.CP.alternativeExperience)
+    self.sd.sm.data["pandaStates"] = [panda]
+    sm = self.controls.sm
+    sm.valid["lateralManeuverPlan"] = False
+    sm.data["vehicleParameters"] = log.VehicleParameters.new_message(stiffnessFactor=1., steerRatio=self.t.CP.steerRatio)
+    sm.data["longitudinalPlan"] = log.LongitudinalPlan.new_message(aTarget=.25)
+    self.card.sm.logMonoTime.update(carControl=10_000_000_000, carControlSP=10_000_000_000)
+    for _ in range(20):
+      self.cycle()
+
+  def deliver(self, sm, *services):
+    for service in services:
+      msg = self.messages[service].as_reader()
+      sm.data[service] = getattr(msg, service)
+      sm.valid[service] = msg.valid
+      sm.logMonoTime[service] = msg.logMonoTime
+
+  def cycle(self, stale=None, first=None, age=CONTROL_AGE_NS, frozen=None):
+    self.t.frame += 1
+    now = 10_000_000_000 + self.t.frame * DT_NS
+    self.card.sm.frame = self.sd.sm.frame = self.sd.sm.recv_frame["pandaStates"] = self.t.frame
+    self.sd.sm.updated["pandaStates"] = True
+    self.sd.sm.logMonoTime["pandaStates"] = now
+    with patch("time.monotonic", return_value=now / 1e9), patch("time.monotonic_ns", return_value=now), \
+         patch("time.clock_gettime_ns", return_value=now):
+      raw = can_list_to_can_capnp(self.t.bus_frames())
+      with patch("openpilot.cereal.messaging.drain_sock_raw", return_value=[raw]):
+        self.card.step()
+      with log.Event.from_bytes(self.messages["sendcan"]) as event:
+        self.t.sent = [(f.address, f.dat, f.src) for f in event.sendcan]
+      with patch("openpilot.cereal.messaging.recv_one", return_value=self.messages["carState"].as_reader()):
+        self.sd.step()
+      self.deliver(self.card.sm, "onroadEvents")
+      sm = self.controls.sm
+      self.deliver(sm, "carState", "selfdriveState", "selfdriveStateSP", "onroadEvents")
+      self.status = self.ui.update_status(sm["selfdriveState"], sm["selfdriveStateSP"], sm["onroadEvents"])
+      if stale:
+        if frozen is not None:
+          sm.data[stale] = frozen
+        sm.logMonoTime[stale] = now - age
+      if first:
+        # A newer carState arrives between selfdrived accepting and controlsd reading that acceptance.
+        cs = sm["carState"].as_builder()
+        if first == "brake":
+          cs.brakePressed = True
+        else:
+          cs.vEgoRaw = 2.
+        sm.data["carState"] = cs.as_reader()
+      self.controls.publish(*self.controls.state_control())
+      self.controls.run_ext(sm, self.controls.pm)
+      self.deliver(self.card.sm, "carControl", "carControlSP")
+      self.deliver(self.sd.sm, "carControl", "controlsState")
+      self.cc = self.card.sm["carControl"]
+
+  def engage(self, cruise, first=None):
+    self.t.stalk = 3 if cruise else 1
+    self.cycle()
+    self.t.stalk, self.t.acc = 0, cruise
+    self.cycle(first=first)
+    self.assertEqual(self.status, "engaged" if cruise else "lat_only", self.sd.events.names)
+    if not first:
+      for _ in range(3):
+        self.cycle()
+      self.assertTrue(self.cc.latActive)
+      self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertEqual(self.cc.longActive, cruise)
+
+  def check_off(self):
+    self.assertFalse(self.cc.enabled or self.cc.latActive or self.cc.longActive or self.cc.actuators.accel or self.cc.cruiseControl.resume)
+    self.assertFalse(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    long = self.t.sent_values("ACM_longitudinalRequest")
+    self.assertEqual((long["ACM_longInterfaceEnable"], long["ACM_AccelerationRequest"]), (0, 0))
+    self.assertEqual(self.status, "disengaged", self.messages["selfdriveState"].selfdriveState.alertType)
+    self.assertFalse(self.sd.mads.active or self.sd.enabled)
+
+  def check_refusal(self, cruise):
+    self.assertFalse(self.cc.enabled or self.cc.latActive or self.cc.longActive or self.cc.actuators.accel)
+    self.assertEqual(self.cc.cruiseControl.cancel, cruise)
+    self.cycle()
+    self.check_off()
+    ss = self.messages["selfdriveState"].selfdriveState
+    self.assertEqual(ss.alertSound, log.SelfdriveState.AudibleAlert.warningImmediateSystem)
+    self.assertEqual(ss.alertType, "controlsMismatch/immediateDisable")
+    for _ in range(12):
+      self.cycle()
+      self.check_off()
+
+  @parameterized.expand([(cruise, reason) for cruise in (False, True) for reason in ("brake", "dip")])
+  def test_refused_first_command(self, cruise, reason):
+    self.engage(cruise, first=reason)
+    self.check_refusal(cruise)
+
+  @parameterized.expand([(mode, service) for mode in ("steering", "cruise", "hold")
+                         for service in ("selfdriveState", "selfdriveStateSP", "carState")])
+  def test_session_loss(self, mode, service):
+    cruise = mode != "steering"
+    self.engage(cruise)
+    if mode == "hold":
+      self.t.speed = 0.
+      self.controls.sm["longitudinalPlan"].shouldStop = True
+      for _ in range(6):
+        self.cycle()
+      self.assertTrue(self.cc.longActive)
+      self.assertLess(self.t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+    self.cycle(stale=service)
+    self.check_refusal(cruise)
+    self.t.acc, self.t.speed = False, 15.
+    for _ in range(20):
+      self.cycle()
+      self.check_off()
+    self.engage(cruise)
+
+  def test_prolonged_stale_then_recovery(self):
+    self.engage(False)
+    frozen = self.controls.sm["selfdriveStateSP"]
+    self.cycle(stale="selfdriveStateSP", frozen=frozen)
+    for i in range(1, 36):
+      self.cycle(stale="selfdriveStateSP", age=CONTROL_AGE_NS + i * DT_NS, frozen=frozen)
+      self.check_off()
+    for _ in range(10):
+      self.cycle()
+      self.check_off()
+    self.engage(False)
+
+  def test_keep_steering_and_driver_cancel(self):
+    self.engage(True)
+    self.t.acc, self.t.brake = False, True
+    for _ in range(3):
+      self.cycle()
+      self.assertEqual(self.status, "lat_only")
+      self.assertTrue(self.cc.latActive)
+      self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
+    self.t.stalk = 1
+    self.cycle()
+    self.check_off()
+    self.t.stalk, self.t.brake = 0, False
+    for _ in range(12):
+      self.cycle()
+      self.check_off()
+
+  def test_dead_control_socket_then_fresh_command(self):
+    self.engage(True)
+    active, active_sp = self.cc, self.card.sm["carControlSP"]
+    self.card.sm.alive["carControl"] = False
+    self.card.sm.logMonoTime["carControl"] -= CONTROL_AGE_NS
+    self.cycle()
+    self.assertFalse(self.t.sent)
+    self.assertEqual(self.status, "disengaged")
+    self.card.sm.alive["carControl"] = True
+    # An enabled publisher missed the off state and sent a new packet.
+    self.card.sm.data.update(carControl=active, carControlSP=active_sp)
+    self.cycle()
+    self.check_off()
+
+  def test_fresh_stop_and_driver_cancel(self):
+    self.engage(True)
+    self.t.speed = 0.
+    self.controls.sm["longitudinalPlan"].shouldStop = True
+    for _ in range(6):
+      self.cycle()
+    for _ in range(25):
+      self.cycle(stale="selfdriveState", age=CONTROL_AGE_NS - 1)
+      self.assertEqual(self.status, "engaged")
+      self.assertTrue(self.cc.longActive)
+      self.assertLess(self.t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+    self.t.stalk = 1
+    self.cycle()
+    self.check_off()
+    self.assertTrue(self.cc.cruiseControl.cancel)
+    self.assertFalse(self.sd.events.has(E.controlsMismatch))
