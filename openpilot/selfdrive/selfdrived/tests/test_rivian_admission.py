@@ -9,7 +9,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.car.rivian.tests.harness_sim import DT_NS
 from openpilot.cereal import log
-from openpilot.common.parameterized import parameterized
+from openpilot.common.parameterized import parameterized, parameterized_class
 from openpilot.common.params import Params
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.rivian_admission import CONTROL_AGE_NS, RivianAdmission, RivianControlSession, moving_in_drive
@@ -662,13 +662,14 @@ class TestRivianAdmission(OpenpilotTestCase):
 class RivianControlLoop(OpenpilotTestCase):
   """100 Hz synthetic CAN. Deliver published messages in process order, with a one-cycle command delay."""
   mode = 0
+  mads_enabled = True
 
   def setUp(self):
     with patch.dict(os.environ, SCALE="1"):
       from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
     self.ui = UIStateSP
     params = Params()
-    params.put_bool("Mads", True, block=True)
+    params.put_bool("Mads", self.mads_enabled, block=True)
     params.put_bool("MadsUnifiedEngagementMode", True, block=True)
     params.put("MadsSteeringMode", self.mode, block=True)
     self.t, self.card = make_car(angle=True, long_kit=True, alpha_long=True, check_safety=False)
@@ -792,7 +793,9 @@ class RivianControlLoop(OpenpilotTestCase):
     self.cycle()
     self.check_steering_only()
     self.assertTrue(self.card.CC_prev.cruiseControl.cancel)
+    self.assertTrue(self.card.admission.cruise_denied)
     self.cycle()
+    self.assertTrue(self.messages["carState"].carState.carNotReady)
     self.assertEqual(self.status, "lat_only")
     ss = self.messages["selfdriveState"].selfdriveState
     self.assertEqual(ss.alertText1, "Cruise Off, Steering Stays On")
@@ -828,6 +831,86 @@ class RivianControlLoop(OpenpilotTestCase):
     self.assertEqual(ss.alertType, "controlsMismatch/immediateDisable")
     for _ in range(12):
       self.cycle()
+      self.check_off()
+
+
+@parameterized_class(("mads_enabled", "mode"), [(False, 0), (True, 0), (True, 1), (True, 2)])
+class TestRivianActiveCruise(RivianControlLoop):
+  def run_to_press(self, stopped, stale):
+    self.engage(True)
+    self.t.eac_status = 2
+    if stopped:
+      self.t.speed = 0.
+      self.controls.sm["longitudinalPlan"].shouldStop = True
+    self.t.send_tracks = not stale
+    # Engagement ends on a complete track set. The port times out at 500 ms.
+    for _ in range(50):
+      self.cycle()
+    self.assertEqual(self.card.rivian.CS.radar_ready, not stale)
+    self.assertEqual(self.messages["radarTracks"].radarTracks.errors.radarUnavailableTemporary, stale)
+
+  def radar_cycle(self):
+    # Forward the latest track errors as radard would, one cycle after card publishes them.
+    self.sd.sm.data["radarState"] = log.RadarState.new_message(radarErrors=self.messages["radarTracks"].radarTracks.errors)
+    self.cycle()
+
+  @parameterized.expand([(stopped, radar, detent) for stopped in (False, True) for radar in ("fresh", "stale", "delayed") for detent in (0, 3, 4)])
+  def test_down_during_cruise(self, stopped, radar, detent):
+    stale = radar != "fresh"
+    self.run_to_press(stopped, stale)
+    self.t.stalk = detent
+    if radar == "delayed":
+      self.cycle()  # the port can block the press before selfdrived sees radar loss
+    else:
+      self.radar_cycle()
+    self.assertEqual(self.t.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"], 0 if stale else detent)
+    self.assertEqual(self.card.rivian.CC.engage_request_blocked, stale and bool(detent))
+    self.assertFalse(self.card.admission.cruise_denied)
+    self.t.stalk = 0
+    for _ in range(3):
+      self.radar_cycle()
+      self.assertFalse(self.messages["carState"].carState.carNotReady)
+      self.assertEqual(self.messages["selfdriveState"].selfdriveState.state, "softDisabling" if stale else "enabled")
+      self.assertEqual(self.sd.events.has(E.radarTempUnavailable), stale)
+      self.assertTrue(self.cc.longActive and self.cc.latActive)
+      self.assertFalse(self.cc.cruiseControl.cancel or self.cc.cruiseControl.resume)
+      self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      request = self.t.sent_values("ACM_longitudinalRequest")
+      self.assertTrue(request["ACM_longInterfaceEnable"])
+      accel = request["ACM_AccelerationRequest"]
+      if stopped:
+        self.assertLess(accel, 0.)
+      elif stale:
+        self.assertEqual(accel, 0.)
+      else:
+        self.assertGreater(accel, 0.)
+
+    self.t.send_tracks = True
+    for _ in range(6):
+      self.radar_cycle()
+      self.assertTrue(self.cc.longActive and self.cc.latActive)
+      if stopped:
+        self.assertLess(self.t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+    self.assertEqual(self.messages["selfdriveState"].selfdriveState.state, "enabled")
+    if not stopped:
+      self.assertGreater(self.t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+    self.t.stalk = 1
+    self.radar_cycle()
+    self.check_off()
+
+  def test_persistent_radar_loss_ends_hold(self):
+    self.run_to_press(stopped=True, stale=True)
+    self.t.stalk = 3
+    self.radar_cycle()
+    self.t.stalk = 0
+    self.assertEqual(self.messages["selfdriveState"].selfdriveState.state, "softDisabling")
+    for _ in range(self.sd.state_machine.soft_disable_timer):
+      self.radar_cycle()
+      self.assertLess(self.t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+    self.assertFalse(self.sd.enabled)
+    self.t.send_tracks = True
+    for _ in range(10):
+      self.radar_cycle()
       self.check_off()
 
 

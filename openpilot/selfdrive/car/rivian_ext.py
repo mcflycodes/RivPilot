@@ -86,7 +86,9 @@ class RivianHarness:
     if self.CC.engage_request_blocked or self.CC.engage_request_refused is not None:
       self.CC.engage_request_blocked = False
       self.CC.engage_request_refused = None
-      if not self.CS.stalk_gear_operation:
+      # A blocked extra down press during ACC is not a rejected cruise command.
+      # RivianAdmission reports actual command refusals separately after this hook.
+      if not CS.cruiseState.enabled and not self.CS.stalk_gear_operation:
         CS.carNotReady = True
     # In a sharp turn the car port rests the angle channel and steers by torque. This is up when the EPAS is not
     # taking that torque and the driver is not steering either: the existing "steering lost to a limit of the

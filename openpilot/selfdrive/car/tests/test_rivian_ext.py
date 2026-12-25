@@ -299,6 +299,16 @@ class TestEngagementFeedback(OpenpilotTestCase):
       assert not CS.buttonEnable and CS.carNotReady
       assert not self._state().carNotReady
 
+  def test_engagement_feedback_consumed_while_cruising(self):
+    for blocked, refused in ((True, None), (False, "notReady"), (False, "lowSpeed")):
+      self.ext.CC.engage_request_blocked = blocked
+      self.ext.CC.engage_request_refused = refused
+      CS = car.CarState.new_message()
+      CS.cruiseState.enabled = True
+      self.ext.update_state(CS)
+      assert not CS.buttonEnable and not CS.carNotReady
+      assert not self._state().carNotReady  # no delayed feedback after ACC turns off
+
   def test_turn_pause_is_reported_while_it_lasts(self):
     assert not self._state().lowSpeedAlert
     self.ext.CC.turn_pause_warn = True
