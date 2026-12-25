@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from functools import partial
 from pathlib import Path
+from struct import pack
 from unittest.mock import patch
 
 from opendbc.car import structs
@@ -51,6 +52,48 @@ class TestReplayModel(unittest.TestCase):
           with self.assertRaisesRegex(ValueError, "unexpected model path"):
             rp.digest_bytes(event.as_reader())
     self.assertEqual(encodings[0], encodings[1])
+
+
+class TestSteeringPairs(unittest.TestCase):
+  @staticmethod
+  def row(stamp, params=None):
+    row = {}
+    for name, delay in (("carState", -4), ("selfdriveState", 0), ("carControl", 1), ("carControlSP", 1)):
+      event = log.Event.new_message(logMonoTime=stamp + delay * rp.MS)
+      event.init(name)
+      if name == "carControlSP" and params is not None:
+        event.carControlSP.params = params
+      row[name] = event.as_reader()
+    return row
+
+  @staticmethod
+  def pair(stamp, previous, start, state):
+    return {"key": "RivianSteeringPair", "type": "bytes", "value": pack(">QQQQ", stamp, previous, start, state)}
+
+  def test_exact_parameters_only_while_active(self):
+    stamp = 10 * rp.MS
+    pair = self.pair(stamp, 0, stamp, stamp - 4 * rp.MS)
+    rp.idle(self.row(stamp))
+    with self.assertRaisesRegex(ValueError, "unexpected idle"):
+      rp.idle(self.row(stamp, [pair]))
+    for params in (None, [], [pair, pair], [pair | {"key": "RivianBrakePair"}], [pair | {"type": "time"}],
+                   [pair | {"value": bytes(31)}], [pair | {"valueDEPRECATED": "extra"}]):
+      with self.subTest(params=params), self.assertRaisesRegex(ValueError, "RivianSteeringPair at cycle 0"):
+        rp.check_steering_pairs([self.row(stamp, params)], 0)
+
+  def test_every_timestamp_in_the_chain(self):
+    stamps = [10 * rp.MS, 19 * rp.MS, 30 * rp.MS]
+    rows = [self.row(5 * rp.MS)]
+    for i, stamp in enumerate(stamps):
+      times = [stamp, stamps[i - 1] if i else 0, stamps[0], stamp - 4 * rp.MS]
+      rows.append(self.row(stamp, [self.pair(*times)]))
+      for field in range(4):
+        broken = times.copy()
+        broken[field] += 1
+        changed = self.row(stamp, [self.pair(*broken)])
+        with self.subTest(i=i, field=field), self.assertRaisesRegex(ValueError, f"broken RivianSteeringPair at cycle {i + 1}"):
+          rp.check_steering_pairs([*rows[:-1], changed], 1)
+    rp.check_steering_pairs(rows, 1)
 
 
 class TestReplayOrdering(unittest.TestCase):

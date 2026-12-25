@@ -10,6 +10,7 @@ from contextlib import ExitStack
 from functools import partial
 from itertools import count, islice, pairwise
 from pathlib import Path
+from struct import pack
 from unittest.mock import patch
 
 from openpilot.cereal import log, messaging
@@ -27,8 +28,8 @@ SHA256 = "2f2574c057b7cb55fbb2e05c99c5f1b1d6d894222422c4b51d4363ad66e6c840"
 # Pin the fuzzy match actually emitted for this fixture. A different selection is a different replay.
 MODEL = Path("openpilot/sunnypilot/neural_network_data/neural_network_lateral_control/KIA_K5_2021.json")
 MODEL_SHA256 = "9f57a16bb0a8f83494ef4eba11dd79e33d88aa1dbf0b4ea45bb511d1fceb3046"
-# Independently reproduced at faf1e760302d8c8848af0beda8ada90e823b911a.
-EXPECTED = "82b693e6c527662c64780abf2601372fc73afa99b7afc2c488c43257a1675317"
+# Independently reproduced at 28b1b14952a65c4c074f7dd675376067407ef6e4, including every RivianSteeringPair.
+EXPECTED = "b37a71721ba23cc4229f7b4116872341167c018b791fe71c713ea8fb4d64553b"
 MS = 1_000_000
 WAIT_SECONDS = 30
 
@@ -290,6 +291,22 @@ def active_tx(row):
 def idle(row):
   ss, cc = row["selfdriveState"].selfdriveState, row["carControl"].carControl
   require(not (ss.enabled or ss.active or cc.enabled or cc.latActive or cc.longActive or active_tx(row)), "unexpected engagement")
+  require(not row["carControlSP"].carControlSP._has("params"), "unexpected idle steering parameters")
+
+
+def check_steering_pairs(rows, index):
+  # The recorded clock is at the selfdriveState trigger when controlsd writes the pair.
+  # Replay then retimes both command envelopes by +1 ms (checked by check_step), leaving the payload intact.
+  start = rows[index]["selfdriveState"].logMonoTime
+  previous = 0
+  for i, row in enumerate(islice(rows, index, None), index):
+    params = row["carControlSP"].carControlSP.params
+    require(len(params) == 1 and params[0].key == "RivianSteeringPair" and params[0].type == "bytes" and
+            not params[0]._has("valueDEPRECATED"), f"expected exactly one RivianSteeringPair at cycle {i}")
+    stamp = row["selfdriveState"].logMonoTime
+    expected = pack(">QQQQ", stamp, previous, start, row["carState"].logMonoTime)
+    require(params[0].value == expected, f"broken RivianSteeringPair at cycle {i}")
+    previous = stamp
 
 
 def digest_bytes(m):
@@ -323,6 +340,7 @@ def verify(packets, trace, pandas):
   (press, rise), = edges(packets)
   rows = list(cycles(packets, trace))
   index = next(i for i, m in enumerate(packets) if m.logMonoTime == rise)
+  require(index == 1328 and len(rows) == 6000, "expected active cycles 1328-5999")
   startup = [r for r in rows[:index] if r["carState"].valid and r["carState"].carState.cruiseState.enabled and "sendcan" in r]
   require(startup and not rows[index - 1]["carState"].carState.cruiseState.enabled, "missing startup or off interval")
   # The recording begins with both stock ACC and Panda permission high. Check the actual
@@ -336,6 +354,7 @@ def verify(packets, trace, pandas):
   for row in rows[:index]:
     idle(row)
     require(row["carState"].carState.blockPcmEnable, "early admission")
+  check_steering_pairs(rows, index)
   entry = rows[index]
   cs, ss, cc = entry["carState"], entry["selfdriveState"], entry["carControl"]
   check_permissions(pandas, press, cs.logMonoTime, rows[index + 1]["sendcan"].logMonoTime, rows[index + 2]["carState"].logMonoTime)
@@ -362,7 +381,7 @@ def verify(packets, trace, pandas):
   print(f"{len(rows)} cycles, {len(startup)} startup ACC cycles, press {press}, rise {rise},",
         f"card {cs.logMonoTime}, selfdrived {ss.logMonoTime}, controlsd {cc.logMonoTime},",
         f"sendcan {rows[index + 1]['sendcan'].logMonoTime}, SHA256 {digest.hexdigest()}")
-  require(digest.hexdigest() == EXPECTED, f"producer output differs from faf1e76030: expected {EXPECTED}, got {digest.hexdigest()}")
+  require(digest.hexdigest() == EXPECTED, f"producer output differs from 28b1b14952: expected {EXPECTED}, got {digest.hexdigest()}")
   return digest.digest()
 
 
