@@ -79,6 +79,32 @@ Lane centering is the only optional feature that adds anything to the model's st
   switch that is found on again. A build before this one has no such record and deletes it when
   it starts, so going back to an earlier build and forward again leaves lane centering off, even
   where that build kept or stored the switch on.
+- **Turned on only as a whole configuration.** Lane centering has seven settings of its own
+  beside the switch (see [Settings](#settings)). It can be turned on only while every one of them
+  is stored as a value of its own type inside its own range. They are read together with the
+  switch, the record and whatever holds lane centering off, at one moment, before anything is
+  stored, and all of it is read once more after the switch has landed. Where one of the seven is
+  missing or cannot be used, nothing is stored and lane centering stays off, from a screen, from
+  Sunnylink and from a backup alike: a start would not keep such a switch on, so it is not turned
+  on in the first place. Where the second reading does not find the whole parked choice, because
+  something else changed a setting or turned lane centering off in between, the switch is stored
+  off again and the record taken away. To put a missing setting right, restart while parked,
+  which stores its default, or set it while parked. A setting stored as a value that cannot be
+  used has to be set again while parked. Then turn lane centering on.
+- **Turning it on again stores nothing.** Where lane centering is already on as that whole parked
+  choice, asking for it again writes nothing: it is read once more and reported as it reads
+  then. So a request that is refused part way, because a drive started, takes nothing away from a
+  choice that stands, and a request that had read it as on cannot put back what another one,
+  turning it off at the same moment, has just taken away.
+- **Its own settings never complete a choice.** One of the seven settings is stored, from a
+  screen, from Sunnylink or from a backup, only where that cannot make what is stored read as a
+  choice at a later start that is none now. That is the case where the store itself keeps lane
+  centering off (the switch off or not stored, no record, or the hold), and where lane centering
+  runs as a parked choice at that moment. In the one state left, lane centering not running with
+  nothing in the store saying so, it is first stored off, as the start that found it should
+  have stored it, and the setting is stored only once the store was read as keeping it off. If
+  that cannot be done, or the store cannot be read, the setting is not stored. The parked check
+  stays the last thing before each write.
 - **No default turns it on.** Where no value is stored the switch is off, and that does not depend
   on what any build declares as its default. A stored value can go missing without anyone choosing
   that. A build that does not have the setting deletes it when it starts, so an update from such a
@@ -262,10 +288,14 @@ stored on ran neither, and one with only Blendful on had not chosen lane centeri
   switch leaves the stored one alone. The record and the hold are never put back from a backup as
   they stand, and Sunnylink cannot write either.
 - **A backup being made.** A backup holds lane centering as on, with its record, only where the
-  truck runs it as a parked choice at that moment. Made while lane centering is held off, or
-  while the switch is on without its record, beside a leftover that is on or cannot be read, or
-  cannot be read itself, the backup holds the switch as off and no record, and says that lane
-  centering was held off. Putting such a backup back turns lane centering off, on this truck after
+  truck runs it as a whole parked choice at that moment, and then the switch, the record and all
+  seven of its settings go into the backup from one reading of the store. A backup collects the
+  settings one at a time, and something else may change one of them and turn lane centering on in
+  between: taken from one reading, the backup never holds lane centering on beside a value it was
+  not on with. Made while lane centering is held off, or while the switch is on without its
+  record, beside a leftover that is on or cannot be read, beside a setting of its own that is
+  missing or cannot be used, or cannot be read itself, the backup holds the switch as off and no
+  record, and says that lane centering was held off. Putting such a backup back turns lane centering off, on this truck after
   any number of restarts and on any other. A backup that says lane centering was held off never
   turns it on, whatever else it holds.
 
@@ -285,6 +315,20 @@ were left in place. It settles that under the same rules. One thing reads differ
 switch that is on beside its record, with all seven settings stored and no leftover, in a store
 that could not be read at one start. Nothing in it says it was not chosen, and the next start
 that can read it keeps it on.
+
+Three more things follow from the rules above. All of them leave lane centering off or leave a
+setting unchanged, and none turns it on.
+
+- A setting of lane centering's own that is stored as a value that cannot be used keeps it from
+  being turned on, and neither screen says why. Setting that value again while parked puts it
+  right.
+- A setting change is refused while the store cannot be read or stays busy, and after a start
+  that could store nothing for as long as the store still takes nothing that keeps lane centering
+  off. The screen shows the value that is stored, and Sunnylink reports the setting as not saved.
+- Everything here covers what RivPilot's own screens, Sunnylink and backups write. A value put
+  into the store by something else is judged at the next start, and by the steering process as
+  it reads the switch and its record. A process that was not launched by the start that held
+  lane centering off in its environment does not see that hold. It sees what is stored.
 
 Other cars are not affected by lane centering: it never runs there.
 

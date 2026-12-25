@@ -259,3 +259,15 @@ def raw_or_none(params, key: str) -> bytes | None:
 TUNING = {"LaneCenteringOffset": (0.0, 0.29, b"0.29"), "LaneCenteringE2EAuthority": (1.0, 0.3, b"0.3"), "LaneCenteringGain": (0.6, 0.2, b"0.2"),
           "LaneCenteringDeadband": (0.02, 0.1, b"0.1"), "LaneCenteringSingleLine": (False, True, b"1"),
           "LaneCenteringSingleLineEdgeDist": (1.5, 1.7, b"1.7"), "LaneCenteringSingleLineLaneDist": (1.5, 1.3, b"1.3")}
+
+
+def store_tuning(params, chosen: bool = False) -> None:
+  """Lane centering's seven own settings stored as every start leaves them: each one that is missing at its
+  declared default, which is what the manager stores for it. `chosen` stores each as the other value above, as
+  somebody set it. turn_on() stores lane centering on only beside all seven stored as values that can be used."""
+  for key, (default, value, held) in TUNING.items():
+    if chosen:
+      params.put(key, value, block=True)
+      assert raw(params, key) == held
+    elif raw_or_none(params, key) is None:
+      params.put(key, default, block=True)

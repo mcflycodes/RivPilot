@@ -22,7 +22,7 @@ from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, HOLD_KEY, RETIRED_KEY, WRITER_WAIT, reading
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, HOLD_KEY, RETIRED_KEY, WRITER_WAIT, configuration
 from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, RemoteWriteRefused, backed_up, hold_sent, \
                                                        lane_centering_sent, named_twice, retired_sent, schema_rules, sent_bytes, switch_sent, \
                                                        verified_restore, write_guarded
@@ -86,8 +86,11 @@ class BackupManagerSP:
 
   def _collect_config_data(self) -> dict[str, Any]:
     """Collects configuration data to be backed up. Lane centering goes into it as on, with the record of its
-    parked choice, only where this device runs it as one at that moment. Held off, or on in the switch alone, or
-    anything that cannot be told, it goes in as off and held, with no record (parked_only.backed_up)."""
+    parked choice, only where this device runs it as one at that moment, and then all of it from one reading of
+    the store: the switch, the record and its seven own settings as they were held together. The settings are
+    collected one at a time below, and another writer may change one and turn lane centering on in between.
+    Held off, or on in the switch alone, or beside settings that are not whole, or anything that cannot be told,
+    it goes in as off and held, with no record (parked_only.backed_up)."""
     config_data = {}
     params_to_backup = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
     for param in params_to_backup:
@@ -95,10 +98,10 @@ class BackupManagerSP:
       if value is not None:
         config_data[param] = base64.b64encode(value).decode('utf-8')
     try:
-      read = reading(self.params, WRITER_WAIT)
+      held = configuration(self.params, WRITER_WAIT)
     except Exception:
-      read = None  # what cannot be read is not backed up as a choice
-    return backed_up(config_data, read)
+      held = None  # what cannot be read is not backed up as a choice
+    return backed_up(config_data, held)
 
   def _get_metadata_value(self, metadata_list, key, default_value=None):
     return next((entry.get("value") for entry in metadata_list if entry.get("key") == key), default_value)

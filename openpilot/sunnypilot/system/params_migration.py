@@ -392,18 +392,27 @@ def clear_at_transition(params, flag) -> None:
   clear_settings(params, flag, keep_lane_centering_evidence(params, attempts=1, wait=TRANSITION_WAIT))
 
 
+# Lane centering's seven own settings, by name, as lane_centering.TUNING_KEYS names them. Named here as well so
+# that what a start withholds a default from does not depend on that file being importable at that start
+LANE_CENTERING_OWN_SETTINGS = ("LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain", "LaneCenteringDeadband",
+                               "LaneCenteringSingleLine", "LaneCenteringSingleLineEdgeDist", "LaneCenteringSingleLineLaneDist")
+
+
 def withheld_defaults(keep_evidence: bool) -> frozenset[bytes]:
   """The settings a start stores no default for where `keep_evidence` says so: lane centering's seven own. One
   of them missing is what shows a switch that is on was never the whole configuration that was chosen. The
-  switch's own default is off, which is stored as ever. Never raises."""
+  switch's own default is off, which is stored as ever. Where the controller's own list cannot be had, the seven
+  named in this file are withheld all the same: a start that could not even import it is the last one that
+  should fill them in. Never raises."""
   if not keep_evidence:
     return frozenset()
+  named = set(LANE_CENTERING_OWN_SETTINGS)
   try:
     from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
-    return frozenset(key.encode() for key in TUNING_KEYS)
+    named.update(str(key) for key in TUNING_KEYS)
   except Exception:
-    cloudlog.exception("params_migration: lane centering's own settings could not be named")
-    return frozenset()
+    cloudlog.exception("params_migration: lane centering's own settings could not be named, the seven known here are withheld")
+  return frozenset(key.encode() for key in named)
 
 
 def hold_lane_centering_off(params) -> None:

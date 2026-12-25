@@ -19,8 +19,8 @@ from openpilot.common.params import Params, UnknownKeyName
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold_store, is_held, leave, put_file, put_folder, store_pair, \
-                                                                             values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold_store, is_held, leave, put_file, put_folder, \
+                                                                             start_environment, store_pair, store_tuning, values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import DeviceRuleInputs, RemoteWriteRefused
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.athena import rpc
@@ -332,6 +332,7 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
   def setup_method(self):
     self.params = Params()
     self.params.put_bool("IsOffroad", True, block=True)
+    store_tuning(self.params)  # as every start leaves them: it is turned on only beside all seven of its own settings
     self.device: list = [(False, 0.0)]
     patcher = mock.patch.object(sunnylinkd, "device_state", lambda: self.device[0])
     patcher.start()
@@ -386,6 +387,28 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
           self._save(LaneCenteringEnabled=False)
           assert self.params.get("LaneCenteringEnabled") is False and lane_correction.selection(self.params) == lane_correction.NONE
           assert self._left() is None
+
+  def test_not_turned_on_beside_a_setting_of_its_own_that_is_missing_or_cannot_be_used(self):
+    # review follow-up: a request turned it on beside a setting of its own that was missing, or stored as no value
+    # of it, and steering selected it at once: a configuration the next start would have stored off
+    from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+    self._car("rivian")
+    key, gain = "LaneCenteringEnabled", "LaneCenteringGain"
+    for contents in (None, b"5.0", b"", b"abc"):
+      with self.subTest(gain=contents):
+        self._store(None, False)
+        put_file(self.params, gain, contents)
+        version = self._version()
+        with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing; not saved from {key} on"):
+          self._save(**{key: True})
+        assert self._stored() == (False, False) and lane_correction.selection(self.params) == lane_correction.NONE
+        assert lane_correction.stored_now(self.params, lane_correction.CHOICE_KEY) is not True and self._version() == version
+        # with that setting in the same request, which is written before the switch: on, and kept by the starts after it
+        sunnylinkd.saveParams({key: _b64("1"), gain: _b64("0.2")})
+        assert self._stored() == (False, True) and lane_correction.selection(self.params) == lane_correction.CENTERING
+        with start_environment():
+          assert settle_lane_centering(self.params) == lane_correction.KEPT
+        self._save(**{key: False})
 
   def test_a_request_that_names_blendful_stores_nothing_for_it(self):
     # A page of an earlier build, still open, sends its Blendful switch. However it spells it, alone or with other
@@ -665,7 +688,7 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
     # Turning it on reads what an earlier build left as out of the way first, under the lock, and that read may
     # wait for a write in progress. The drive starts during it: the device says so, or the manager has stored it
     self._car("rivian", this_drive=True)
-    read = lane_correction.reading
+    read = lane_correction.configuration
     key = "LaneCenteringEnabled"
     for how in ("the device says so", "the manager stored it", "it does not start"):
       with self.subTest(how=how):
@@ -676,7 +699,7 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
 
         def reading(params, wait=0.0, read=read, during=during, started=started, how=how):
           held = read(params, wait)
-          if wait > 0.0:  # the one read that may wait: turn_on's own, of the leftover and of the hold
+          if wait > 0.0:  # the read that may wait: turn_on's own, of the leftover, the hold and its own settings
             during.append(wait)
             if how == "the device says so":
               started[0] = True
@@ -684,15 +707,16 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
               params.put_bool("IsOffroad", False, block=True)
           return held
 
-        with mock.patch.object(lane_correction, "reading", reading), \
+        with mock.patch.object(lane_correction, "configuration", reading), \
              mock.patch.object(sunnylinkd, "device_started", lambda started=started: started[0]):
           if how == "it does not start":
             self._save(**{key: True})
           else:
             with self.assertRaisesRegex(RemoteWriteRefused, f"drive started during the request; saved: nothing; not saved from {key} on"):
               self._save(**{key: True})
-        assert during == [lane_correction.WRITER_WAIT]
         stored_it = how == "it does not start"
+        # one read before anything is asked of the store. Where the switch landed, all of it is read once more, after it
+        assert during == [lane_correction.WRITER_WAIT] * (1 + stored_it)
         assert self.params.get(key) is stored_it and self._version() == version + stored_it
         assert (lane_correction.stored_now(self.params, lane_correction.CHOICE_KEY) is True) == stored_it, "nor is the record of a choice"
 
@@ -828,7 +852,9 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
         for thread in threads:
           thread.join(60)
       assert results == {"screen": True, "remote": True}, results
-      assert together == [False, False], "the two were at their writes together"
+      # One of them was at its write, alone. The other read only once that one had stored, found lane centering
+      # on as that parked choice, and wrote nothing (review follow-up). Without the lock both are at their writes together
+      assert together == [False], "the two were at their writes together"
       assert self._stored() == (False, True)
 
 
@@ -868,6 +894,48 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
 
   def _version(self):
     return self.params.get("ParamsVersion") or 0
+
+  def test_a_setting_saved_after_a_start_that_could_store_nothing_turns_nothing_on(self):
+    # review follow-up: the switch on beside its record, one setting of its own missing, and a start that could
+    # store nothing and holds lane centering off in its environment alone. A request for that setting alone
+    # completed the configuration, and the start after it kept lane centering on with nobody choosing it
+    from openpilot.sunnypilot.selfdrive.controls.lib.tests import test_lane_correction_choice as choice
+    from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+    key, own = "LaneCenteringGain", ("LaneCenteringEnabled", lane_correction.CHOICE_KEY, lane_correction.HOLD_KEY)
+    real_put_bool, real_remove = Params.put_bool, Params.remove
+
+    def put_bool(params, name, value, block=False):
+      if name not in own:
+        real_put_bool(params, name, value, block)
+
+    def remove(params, name):
+      if (name.decode() if isinstance(name, bytes) else name) not in own:
+        real_remove(params, name)
+
+    with start_environment():
+      for lands in (False, True):
+        with self.subTest(what_keeps_it_off_lands=lands):
+          store_pair(self.params, None, True)
+          put_file(self.params, key, None)
+          os.environ[lane_correction.HOLD_ENV] = "1"  # all that start could do
+          assert not lane_correction.off_in_store(self.params) and lane_correction.selection(self.params) == lane_correction.NONE
+          version = self._version()
+          if lands:
+            sunnylinkd.saveParams({key: _b64("0.2")})
+            # stored off first, as that start would have stored it, and only then the setting
+            assert self._file(key) == b"0.2" and self._version() == version + 1 and lane_correction.off_in_store(self.params)
+            assert self.params.get("LaneCenteringEnabled") is False and lane_correction.stored_now(self.params, lane_correction.CHOICE_KEY) is not True
+          else:
+            # a store that still takes nothing that keeps it off: the setting stays missing
+            with mock.patch.object(Params, "put_bool", put_bool), mock.patch.object(Params, "remove", remove), choice.no_hold_file(), \
+                 self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing; not saved from {key} on"):
+              sunnylinkd.saveParams({key: _b64("0.2")})
+            assert self.params.get(key) is None and self._version() == version and not lane_correction.off_in_store(self.params)
+          del os.environ[lane_correction.HOLD_ENV]  # the start after it: a new manager process
+          assert settle_lane_centering(self.params) != lane_correction.KEPT
+          assert lane_correction.selection(self.params) == lane_correction.NONE and self.params.get("LaneCenteringEnabled") is False
+          os.environ.pop(lane_correction.HOLD_ENV, None)
+    self._defaults()
 
   def test_these_are_every_setting_lane_centering_reads_but_its_main_switch(self):
     from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS, TUNING_KEYS

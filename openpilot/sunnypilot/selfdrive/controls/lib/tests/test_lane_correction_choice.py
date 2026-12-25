@@ -21,7 +21,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (CENTERI
                                                                          read_switches, selection_lock, settle_at_start, stored, turn_off, turn_on)
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import (PARKED, TUNING, BusyOnceWritten, hold, hold_store, is_held, put_file,
                                                                               put_folder, put_link, raw, raw_or_none, record_choice,
-                                                                              start_environment, store_busy, store_pair, values_folder)
+                                                                              start_environment, store_busy, store_pair, store_tuning, values_folder)
 
 
 class HeldBeforeWrite:
@@ -127,6 +127,7 @@ class TestTurningItOn(OpenpilotTestCase):
 
   def setup_method(self):
     self.params = Params()
+    store_tuning(self.params)  # as every start leaves them: it is turned on only beside all seven of its own settings
     self.store(False, False)
 
   def store(self, retired, centering):
@@ -320,7 +321,7 @@ class TestTurningItOn(OpenpilotTestCase):
     # check is the only thing that can see it, so it is asked after that read and straight before each write
     order: list[tuple] = []
     parked = [True]
-    read, put_bool = lane_correction.reading, Params.put_bool
+    read, put_bool = lane_correction.configuration, Params.put_bool
 
     def reading_then_driving(params, wait=0.0):
       held = read(params, wait)
@@ -336,9 +337,9 @@ class TestTurningItOn(OpenpilotTestCase):
       order.append(("write", name, value))
       put_bool(params, name, value, block)
 
-    with mock.patch.object(lane_correction, "reading", reading_then_driving), mock.patch.object(Params, "put_bool", writing):
+    with mock.patch.object(lane_correction, "configuration", reading_then_driving), mock.patch.object(Params, "put_bool", writing):
       assert turn_on(self.params, still_parked) == REJECTED
-      # one reading, of the leftover and the hold, and then the caller's check: last, and no write after it
+      # one reading, of the leftover, the hold and its own settings, and then the caller's check: last, and no write after it
       assert order == [("read", lane_correction.WRITER_WAIT), ("asked", False)]
       assert stored(self.params) == (False, False) and raw(self.params, CHOICE_KEY) is None, "nothing was stored"
       # turning it off waits for nothing before the check, and the write comes straight after it
@@ -357,10 +358,12 @@ class TestTurningItOn(OpenpilotTestCase):
       order.append(("read", wait))
       return read(params, wait)
 
-    with mock.patch.object(lane_correction, "reading", only_reading), mock.patch.object(Params, "put_bool", writing):
+    with mock.patch.object(lane_correction, "configuration", only_reading), mock.patch.object(Params, "put_bool", writing):
       assert turn_on(self.params, still_parked) == CONFIRMED
+    # the one reading that can wait before a write, the check before each write, and nothing between the last
+    # check and the switch. All of it is read once more only after the switch (review follow-up)
     assert order == [("read", lane_correction.WRITER_WAIT), ("asked", True), ("write", CHOICE_KEY, True),
-                     ("asked", True), ("write", CENTERING_KEY, True)]
+                     ("asked", True), ("write", CENTERING_KEY, True), ("read", lane_correction.WRITER_WAIT)]
 
   def test_a_drive_that_starts_between_the_record_and_the_switch_leaves_neither(self):
     answers = iter((True, False))
@@ -437,12 +440,13 @@ class TestTurningItOn(OpenpilotTestCase):
       self.store(False, centering)
       store = Watched(self.params)
       assert turn_on(store, PARKED) == CONFIRMED and store.changes == ON
-    # on already as a parked choice: its record is stored again beside it, which selects nothing that was not
-    # selected, and it is never stored off on the way
+    # on already as a parked choice: nothing at all is asked of the store, so it is never stored off on the way,
+    # and nothing another writer took away in the meantime is put back (review follow-up, see
+    # test_turning_it_on_again_stores_nothing_a_writer_turning_it_off_took_away)
     store = Watched(self.params)
     seen = []
     assert turn_on(store, lambda: seen.append(centering_selected(self.params)) is None) == CONFIRMED
-    assert store.changes == ON and seen == [True, True] and centering_selected(self.params)
+    assert store.changes == [] and seen == [True] and centering_selected(self.params)
 
   def test_the_record_that_cannot_be_taken_away_again_stands_beside_a_switch_that_is_off(self):
     # review follow-up: the drive starts between the record and the switch, and the record cannot be taken away
@@ -744,7 +748,9 @@ class TestTurningItOn(OpenpilotTestCase):
       for thread in threads:
         thread.join(10)
       assert list(results.values()) == [CONFIRMED, CONFIRMED] and stored(self.params) == (False, True)
-      assert [store.together for store in stores.values()] == [False, False], "never at their writes together"
+      # One was at its writes alone. The other read only once the first had stored, found lane centering on as
+      # that parked choice, and wrote nothing at all (None: it never got to a write)
+      assert sorted((store.together for store in stores.values()), key=repr) == [False, None], "never at their writes together"
 
   def test_two_writers_in_two_processes_take_turns(self):
     # the same, with each writer a process of its own, as a settings screen and the remote settings service are
@@ -758,7 +764,8 @@ class TestTurningItOn(OpenpilotTestCase):
     for process in processes:
       process.join(10)
       assert process.exitcode == 0
-    assert set(got.values()) == {(str(CONFIRMED), False)} and stored(self.params) == (False, True)
+    # as above: one at its writes alone, and the other, reading after it, with nothing left to write
+    assert sorted(got.values(), key=repr) == [(str(CONFIRMED), False), (str(CONFIRMED), None)] and stored(self.params) == (False, True)
 
 
 class Dropped(Watched):

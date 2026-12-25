@@ -33,8 +33,8 @@ from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS, \
                                                                         TUNING_RANGES, tuning_usable
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING, CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_KEY, REJECTED, \
-                                                                         RETIRED_KEY, UNCONFIRMED, Reading, selected, store_value, turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_KEY, REJECTED, RETIRED_KEY, \
+                                                                         UNCONFIRMED, Configuration, Reading, store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -433,26 +433,52 @@ def hold_sent(encoded: Any) -> bool:
 _SENT_ON, _SENT_OFF = (base64.b64encode(text).decode("ascii") for text in (b"True", b"False"))  # a switch, as a backup holds it
 
 
-def backed_up(config: dict[str, str], read: Reading | None) -> dict[str, str]:
-  """What a backup being made holds of lane centering's switch, the record of its parked choice and the hold,
-  given everything else it holds (`config`, each value as base64 text) and one reading of the store
-  (lane_correction.reading, or None where the store stayed busy).
+def _as_sent(value: Any) -> str:
+  """One stored value as a backup holds it: the text the store's value makes (utils._to_bytes), as base64."""
+  return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
 
-  A backup holds lane centering as on, with the record beside it, only where this device runs it as a parked
-  choice at that moment: the switch on beside its record, nothing holding it off, and what an earlier build left
-  not there or off. Then the two are put in as on, from that one reading and not from two reads at two moments.
+
+def _chosen_whole(held: Configuration | None) -> dict[str, Any] | None:
+  """Lane centering's seven own settings as one reading of the store held them, where that reading says lane
+  centering runs as the whole configuration that was chosen while parked: the switch on beside its record,
+  nothing holding it off, what an earlier build left not there or off, and each of the seven read, at that same
+  moment, as a value of its own type within its own range. None for anything else."""
+  try:
+    if not isinstance(held, Configuration) or not isinstance(held.read, Reading) or held.chosen is not True or not isinstance(held.own, dict):
+      return None
+    own = {key: held.own[key] for key in LANE_CENTERING_TUNING_KEYS}
+    return own if _whole_configuration(own) else None
+  except Exception:
+    return None
+
+
+def backed_up(config: dict[str, str], held: Configuration | None) -> dict[str, str]:
+  """What a backup being made holds of lane centering, given everything else it holds (`config`, each value as
+  base64 text, as it was collected setting by setting) and one reading of the whole of lane centering's
+  configuration (lane_correction.configuration, or None where the store stayed busy).
+
+  A backup holds lane centering as on, with the record beside it, only where this device runs it as the whole
+  configuration that was chosen while parked, at that moment: the switch on beside its record, nothing holding it
+  off, what an earlier build left not there or off, and all seven of its own settings usable. Then all nine are
+  put in from that one reading: the switch and the record as on, and each of the seven as that reading held it,
+  in place of whatever was collected for it. Collected one at a time, a setting read before another writer
+  changed it and a switch read after that writer turned it on would go into the backup together, as a choice
+  nobody made, and be put back as one.
 
   Anywhere else the backup holds no record, whatever the store holds under that name, and a switch that is in
   the backup is in it as off. Where the switch does not plainly read as off, or lane centering is held off, or
   the store could not be read, the backup also holds the hold, as on, and the switch as off even where no value
   was collected for it: a switch stored on without its record, one beside a leftover that is on or cannot be
-  read, one that cannot be read itself, one held off by the store or by this start. So no backup made on a
-  device in such a state turns lane centering on where it is put back, on this build or on one that knows
-  nothing of the record. `config` is not changed."""
+  read, one that cannot be read itself, one held off by the store or by this start, and one that is on beside
+  settings of its own that are not all there and usable. So no backup made on a device in such a state turns
+  lane centering on where it is put back, on this build or on one that knows nothing of the record. `config` is
+  not changed."""
   made = {key: value for key, value in config.items() if key not in DEVICE_KEPT_KEYS}
-  if read is not None and selected(*read.pair) == CENTERING:
-    return {**made, CENTERING_KEY: _SENT_ON, CHOICE_KEY: _SENT_ON}
-  if read is None or read.held or read.switch is not False:
+  own = _chosen_whole(held)
+  if own is not None:
+    return {**made, **{key: _as_sent(value) for key, value in own.items()}, CENTERING_KEY: _SENT_ON, CHOICE_KEY: _SENT_ON}
+  read = held.read if isinstance(held, Configuration) and isinstance(held.read, Reading) else None  # anything else is not known
+  if read is None or read.held is not False or read.switch is not False:
     return {**made, CENTERING_KEY: _SENT_OFF, HOLD_KEY: _SENT_ON}
   if CENTERING_KEY in made:
     made[CENTERING_KEY] = _SENT_OFF
@@ -513,12 +539,14 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   earlier build left in the store read as out of the way first, and it is written after everything else in the
   request, so it is not on beside settings of its own that did not land. turn_on is handed this function's own
   parked check, which it asks straight before each of its two writes, and it stores the record of the parked
-  choice with the switch. That record and the hold (DEVICE_KEPT_KEYS) are never stored from `items`. It is turned off by
-  lane_correction.turn_off, and its own settings are stored by lane_correction.store_value. One that did not
-  land, or that the store could not write at all, stops the request there, with what was saved before it reported:
-  it is never passed over in silence with the request answered as saved. One that was handed to the store and
-  could not be read back is neither saved nor not saved. It stops the request too, is appended to `unconfirmed`
-  and reported as such, so the caller can tell the page to look again.
+  choice with the switch. That record and the hold (DEVICE_KEPT_KEYS) are never stored from `items`. It is turned
+  off by lane_correction.turn_off, and its own settings are stored by lane_correction.store_value, which writes
+  one only where that can make nothing read as a choice at a later start that is none now. The switch is turned
+  on only beside all seven of them stored as values that can be used, which turn_on reads at one moment with the
+  rest. One that did not land, or that the store could not write at all, stops the request there, with what was
+  saved before it reported: it is never passed over in silence with the request answered as saved. One that was
+  handed to the store and could not be read back is neither saved nor not saved. It stops the request too, is
+  appended to `unconfirmed` and reported as such, so the caller can tell the page to look again.
   They need the parked evidence a settings screen needs: `device`, the writer's own device state, valid, no older
   than PARKED_FRESH and saying no drive has started (lane_correction.parked_by_device). The stored parked record
   still reads parked at the start of a drive, and `started` says nothing of how old or how valid what it goes by

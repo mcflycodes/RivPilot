@@ -208,10 +208,11 @@ def store(params, key: str, state: Any) -> Outcome:
   """One press, stored: on the presses' thread, whichever way the switch was pressed. Parked is asked last of all
   and straight before the write (parked_now). Turning lane centering on goes through turn_on, the one thing that
   stores it on: under the lock a remote write takes for the same thing, with what an earlier build left read as
-  out of the way first, which may wait, and parked asked after it. What became of the write, as turn_on and
-  turn_off tell it: confirmed only when the value was read back from the store. One of lane centering's own
-  settings is stored as the value it was pressed to, parked asked the same way and the value read back the same
-  way (store_value). Nothing else is stored from here."""
+  out of the way and all seven of lane centering's own settings read as usable first, which may wait, and parked
+  asked after it. What became of the write, as turn_on and turn_off tell it: confirmed only when the value was
+  read back from the store. One of lane centering's own settings is stored as the value it was pressed to,
+  parked asked the same way and the value read back the same way (store_value), and only where storing it can
+  make nothing read as a choice at a later start that is none now. Nothing else is stored from here."""
   def parked() -> bool:
     return parked_now(params)
 

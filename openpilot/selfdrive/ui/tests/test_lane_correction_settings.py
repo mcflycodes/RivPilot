@@ -22,8 +22,8 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction as core
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CONFIRMED, REJECTED, RETIRED_KEY, UNCONFIRMED
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold_store, leave, put_file, put_folder, store_busy, store_pair, \
-                                                                             values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold_store, leave, put_file, put_folder, start_environment, \
+                                                                             store_busy, store_pair, store_tuning, values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import RemoteWriteRefused
 from openpilot.system.ui.lib.application import MousePos
 
@@ -68,7 +68,7 @@ class Asked:
 
   def __enter__(self):
     read, lock, put_bool, store = core.read_switches, core.selection_lock, Params.put_bool, lane_correction.store
-    whole = core.reading
+    whole, all_of_it = core.reading, core.configuration
 
     def read_switches(params, keys, wait=0.0):
       self.of_the_store.append((threading.current_thread().name, "read", wait))
@@ -78,6 +78,11 @@ class Asked:
       # the pair, the record of the parked choice and the hold, in one read: what a frame and turning it on ask for
       self.of_the_store.append((threading.current_thread().name, "read", wait))
       return whole(params, wait)
+
+    def configuration(params, wait=0.0):
+      # the same with lane centering's seven own settings, in one read: what turning it on asks for
+      self.of_the_store.append((threading.current_thread().name, "read", wait))
+      return all_of_it(params, wait)
 
     def selection_lock(params, timeout=None):
       self.of_the_store.append((threading.current_thread().name, "lock", timeout))
@@ -98,6 +103,7 @@ class Asked:
 
     self.patchers = [patch.object(core, "read_switches", read_switches), patch.object(core, "selection_lock", selection_lock),
                      patch.object(core, "reading", reading), patch.object(lane_correction, "reading", reading),
+                     patch.object(core, "configuration", configuration),
                      patch.object(Params, "put_bool", put), patch.object(lane_correction, "store", one_press)]
     for patcher in self.patchers:
       patcher.start()
@@ -286,6 +292,7 @@ class Screens(OpenpilotTestCase):
     self.ui_state = ui_state
     self.params = Params()
     self.params.put_bool("IsOffroad", True, block=True)  # as the manager stores it while parked
+    store_tuning(self.params)  # and each of lane centering's seven own settings, at its default: it is turned on only beside all of them
     self.car(brand="rivian", offroad=True, tinygrad=True)
     # the device state the screen's loop last received: just arrived, and saying what the screen takes the drive to be
     patcher = patch.object(lane_correction, "device", lambda: (bool(self.ui_state.started), 0.0))
@@ -422,6 +429,59 @@ class TestLaneCenteringSwitch(Screens):
             screen.press()  # and off again is stored as off, not removed
             assert self.file() == b"0" and not screen.shown() and core.selection(self.params) == core.NONE
             assert self.file(RETIRED_KEY) is None
+
+  def test_not_turned_on_beside_a_setting_of_its_own_that_is_missing_or_cannot_be_used(self):
+    # review follow-up: a press turned it on beside a setting of its own that was missing, or stored as no value
+    # of it, and steering selected it at once: a configuration the next start would have stored off
+    gain = "LaneCenteringGain"
+    for small in (False, True):
+      for contents in (None, b"5.0", b""):
+        with self.subTest(small=small, gain=contents):
+          put_file(self.params, gain, contents)
+          screen = self.open_on(small, None, b"0")
+          screen.press()
+          assert lane_correction.presses.results[-1] == (CENTERING, True, REJECTED)
+          assert self.file() == b"0" and not screen.shown() and core.selection(self.params) == core.NONE
+          assert self.file(core.CHOICE_KEY) is None and self.file(gain) == contents, "nothing was stored"
+          # that setting pressed to a value of its own, parked, and then the switch: on, and kept by the starts after it
+          assert lane_correction.store(self.params, gain, 0.6) == CONFIRMED
+          screen.press()
+          assert lane_correction.presses.results[-1] == (CENTERING, True, CONFIRMED)
+          assert self.file() == b"1" and screen.shown() and core.selection(self.params) == core.CENTERING
+          from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+          with start_environment():
+            assert settle_lane_centering(self.params) == core.KEPT
+          screen.press()
+          assert self.file() == b"0" and not screen.shown()
+
+  def test_a_setting_pressed_after_a_start_that_could_store_nothing_turns_nothing_on(self):
+    # review follow-up: the switch on beside its record, one setting of its own missing, and a start that could
+    # store nothing and holds lane centering off in its environment alone. That setting pressed to a value while
+    # parked completed the configuration, and the start after it kept lane centering on with nobody choosing it
+    from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+    gain = "LaneCenteringGain"
+    with start_environment():
+      for parked in (True, False):
+        with self.subTest(parked=parked):
+          self.store(None, True)
+          put_file(self.params, gain, None)
+          os.environ[core.HOLD_ENV] = "1"  # all that start could do
+          assert self.file() == b"1" and self.file(core.CHOICE_KEY) == b"1" and not core.off_in_store(self.params)
+          assert core.selection(self.params) == core.NONE
+          self.params.put_bool("IsOffroad", parked, block=True)
+          outcome = lane_correction.store(self.params, gain, 0.2)
+          if parked:
+            # stored off first, as that start would have stored it, and only then the setting
+            assert outcome == CONFIRMED and self.file(gain) == b"0.2"
+            assert self.file() == b"0" and self.file(core.CHOICE_KEY) is None and core.off_in_store(self.params)
+          else:
+            assert outcome == REJECTED and self.file(gain) is None, "a drive has started: nothing is stored, and neither is off"
+            assert self.file() == b"1" and self.file(core.CHOICE_KEY) == b"1"
+          del os.environ[core.HOLD_ENV]  # the start after it: a new manager process
+          assert settle_lane_centering(self.params) != core.KEPT
+          assert core.selection(self.params) == core.NONE and self.file() == b"0"
+          os.environ.pop(core.HOLD_ENV, None)
+    self.params.put_bool("IsOffroad", True, block=True)
 
   def test_one_that_is_not_a_plain_on_shows_off_and_is_turned_on_only_by_a_press(self):
     # Empty, as a write cut short leaves it, or anything else that is not exactly on or off: not on, shown off, and
@@ -636,7 +696,9 @@ class TestLaneCenteringSwitch(Screens):
       assert got["screen"][3] == [True] and got["remote"][3] == [True], ("both reached turn_on", got)
       assert got["screen"][0] is True and got["remote"][0] is True, got
       assert self.stored() == (False, True)
-      assert got["screen"][2] + got["remote"][2] == [False, False], "the two were at their writes together"
+      # One of them was at its write, alone. The other read only once that one had stored, found lane centering
+      # on as that parked choice, and wrote nothing (review follow-up). Without the lock both are at their writes together
+      assert got["screen"][2] + got["remote"][2] == [False], "the two were at their writes together"
 
   def test_a_press_made_while_the_setting_is_being_changed_elsewhere_stores_nothing(self):
     self.store(None, False)
@@ -814,7 +876,9 @@ class TestPressesOffTheLoop(Screens):
       landed()
     assert asked.most_storing == 1
     assert lane_correction.presses.results[-len(run):] == [(CENTERING, state, CONFIRMED) for state in run]
-    assert [detail for what, detail in asked.by(PRESSES) if what == "write"] == run
+    # each is stored in its turn. The fourth turns on what the third turned on: confirmed as it reads, and nothing
+    # is written for it (review follow-up: turning it on again stores nothing)
+    assert [detail for what, detail in asked.by(PRESSES) if what == "write"] == [True, False, True, False, True]
     assert self.stored() == (False, True)
     # and nothing but lane centering's switch and its own settings is ever stored from there
     lane_correction.presses.submit(self.params, RETIRED_KEY, True)
@@ -1067,7 +1131,7 @@ class TestTheScreensOwnLoop(Screens):
           self.params.put_bool("IsOffroad", True, block=True)
           self.loop(False)
           screen = self.screen(small)
-          there, go_on, patcher = self._held_during(core, "reading", lambda params=None, wait=0.0: wait > 0.0)
+          there, go_on, patcher = self._held_during(core, "configuration", lambda params=None, wait=0.0: wait > 0.0)
           try:
             screen.touch()
             assert there.wait(20), "the leftover is read, by a read that may wait"

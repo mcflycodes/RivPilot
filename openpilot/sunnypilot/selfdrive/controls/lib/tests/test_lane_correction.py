@@ -30,7 +30,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (CENTERI
                                                                          stamp_command, store_value, stored, turn_on)
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import (PARKED, TUNING, BusyOnceWritten, SwitchFiles, hold, leave, put_file,
                                                                               put_folder, put_link, raw, record_choice, start_environment, store_busy,
-                                                                              store_centering, store_pair, store_switch, values_folder)
+                                                                              store_centering, store_pair, store_switch, store_tuning, values_folder)
 
 
 class FakeParams(SwitchFiles):
@@ -198,6 +198,7 @@ class TestSettings(OpenpilotTestCase):
 
   def test_held_off_selects_nothing_whatever_else_is_stored(self):
     params = Params()
+    store_tuning(params)  # all seven of its own settings stored: what refuses turning it on below is the hold alone
     store_pair(params, False, True)
     assert centering_selected(params)
     # anything in the hold's file but a plain off holds: a hold that cannot be read is not taken for none
@@ -405,6 +406,7 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
     # Through the store, a value that cannot be read is given as if it had never been stored: as its default, off.
     # A leftover taken for off would let lane centering be turned on, and run, beside a value nobody could read
     params = Params()
+    store_tuning(params)  # all seven of its own settings stored: what refuses turning it on below is the leftover alone
     ran = set()
     for key, other in ((CENTERING_KEY, RETIRED_KEY), (RETIRED_KEY, CENTERING_KEY)):
       for how in self.UNREADABLE:
@@ -921,12 +923,14 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
 
         with mock.patch.object(Params, "put", writing), mock.patch.object(lane_correction, "_read", reading):
           assert store_value(self.params, key, value, still_parked) == CONFIRMED
-          # the store is read under its lock, which can wait, only after the write: nothing before the check waits
-          assert order == [("asked", True), ("write", key, value, True), ("read",)]
+          # The store is read under its lock, which can wait, once before the check: that the write can make
+          # nothing read as a choice that is none (review follow-up). The check comes after that read, last of
+          # all, and the write straight after the check: nothing that can wait sits between the two
+          assert order == [("read",), ("asked", True), ("write", key, value, True), ("read",)]
           del order[:]
           parked[0] = False  # a drive has started
           assert store_value(self.params, key, default, still_parked) == REJECTED
-          assert order == [("asked", False)], "no write after a check that failed, and nothing read back"
+          assert order == [("read",), ("asked", False)], "no write after a check that failed, and nothing read back"
         assert self.params.get(key) == value, "nothing was stored"
 
         def fails():
@@ -1019,7 +1023,23 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
         return getattr(self.params, name)
 
     assert read_back_value(Nowhere(self.params), key, b"0.2") == UNCONFIRMED
+    # review follow-up: a store that cannot be read before the write is not written at all. Whether the write
+    # would make a switch read as a choice at the next start cannot be told there
     outcome = store_value(Nowhere(self.params), key, 0.3)
+    assert outcome == REJECTED and self.held(key) == b"0.2", "nothing was written"
+
+    class NowhereOnceWritten(Nowhere):
+      """Read as ever until its write has landed, and not at all after it."""
+      written = False
+
+      def put(self, key, value, block=False):
+        self.params.put(key, value, block=True)
+        self.written = True
+
+      def get_param_path(self, key=""):
+        return Nowhere.get_param_path(self, key) if self.written else self.params.get_param_path(key)
+
+    outcome = store_value(NowhereOnceWritten(self.params), key, 0.3)
     assert self.params.get(key) == 0.3 and outcome == UNCONFIRMED and not outcome, "it landed, and could not be read back"
     if os.geteuid() != 0:
       path = self.params.get_param_path(key)
