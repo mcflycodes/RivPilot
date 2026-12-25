@@ -15,6 +15,26 @@ class TestRepositoryWorkflows(unittest.TestCase):
   def test_repository_passes(self):
     self.assertEqual(cw.check(), [])
 
+  def test_coordinated_replay_is_additive(self):
+    wf = workflow((cw.WORKFLOWS / "tests.yaml").read_text())
+    self.assertIn("pull_request", cw.triggers(wf))
+    jobs = wf["jobs"]
+    self.assertIn("process_replay", jobs)
+    proof = jobs["rivian_producers"]
+    self.assertEqual(proof["permissions"], {"contents": "read"})
+    self.assertEqual(proof["runs-on"], "ubuntu-24.04")
+    self.assertNotIn("needs", proof)
+    self.assertGreater(proof["timeout-minutes"], 0)
+    for spec in (proof, *proof["steps"]):
+      self.assertNotIn("if", spec)
+      self.assertNotIn("continue-on-error", spec)
+    checkout = proof["steps"][0]["with"]
+    self.assertIs(checkout["persist-credentials"], False)
+    self.assertIs(checkout["submodules"], True)
+    commands = "\n".join(step.get("run", "") for step in proof["steps"])
+    self.assertIn("python tools/rivpilot/check_workflows.py", commands)
+    self.assertIn("python -u -m openpilot.selfdrive.test.process_replay.rivian_producers", commands)
+
   def test_opendbc_idioms(self):
     self.assertTrue(cw.guarded("github.repository == 'sunnypilot/opendbc' && always()"))
     self.assertEqual(cw.runner_problems("${{ github.repository == 'commaai/opendbc' && 'namespace-profile-amd64-8x16' || 'ubuntu-latest' }}"), [])
