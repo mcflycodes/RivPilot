@@ -11,6 +11,7 @@ processes are used, each waits for the other's event.
 - Lane centering turned off is off, whatever a writer that was turning it on at that moment still had to store.
 - It comes on only with the settings it was read with, or was asked to come on with."""
 import contextlib
+import fcntl
 import multiprocessing
 import os
 import threading
@@ -124,6 +125,25 @@ class NothingOfItLands(Watched):
     super().remove(key)
 
 
+class StaysOnceOn(Paused):
+  """A store in which, once the switch was stored on, neither it nor its record can be stored off or removed.
+  With `hold_lands` False the hold does not land in it either."""
+  on, hold_lands = False, True
+
+  def put_bool(self, key, value, block=False):
+    if (self.on and key in (CENTERING_KEY, CHOICE_KEY) and value is False) or (key == HOLD_KEY and not self.hold_lands):
+      self._before(("put_bool", key, value))
+      return
+    super().put_bool(key, value, block)
+    self.on = self.on or (key, value) == (CENTERING_KEY, True)
+
+  def remove(self, key):
+    if self.on and (key.decode() if isinstance(key, bytes) else key) in (CENTERING_KEY, CHOICE_KEY):
+      self._before(("remove", key))
+      return
+    super().remove(key)
+
+
 @contextlib.contextmanager
 def no_file_made(name: str):
   """While this lasts a file of that name cannot be made or added to by opening it, by anything in this process:
@@ -218,13 +238,13 @@ class TestSteeringSelectsOnlyTheWholeConfiguration(Stored):
     # review finding: the switch on beside its record, and one of its seven own settings gone or stored as
     # something it cannot be used with. A start stores that off. Until then the steering process selected it, with
     # the declared default in the setting's place: a configuration nobody chose
-    self.chosen()
-    selection = Selection(self.params, 100, 0.0)
-    assert selection.pair == (False, True) and centering_choice(selection.pair) == (True, False)
     now = 0.0
     for key, (_default, _value, held) in TUNING.items():
       for contents in spoiled(key):
         with self.subTest(key=key, contents=contents):
+          self.chosen()
+          selection = Selection(self.params, 100, now)
+          assert selection.pair == (False, True) and centering_choice(selection.pair) == (True, False) and not selection.lost
           put_file(self.params, key, contents)
           now += 1.0
           selection.ask(now)  # the settings refresh
@@ -235,10 +255,16 @@ class TestSteeringSelectsOnlyTheWholeConfiguration(Stored):
           assert Selection(self.params, 100, now).pair == (False, None), "nor by a steering process that starts now"
           held_now = configuration(self.params)
           assert held_now is not None and held_now.read.pair == (False, True) and not held_now.whole and not held_now.chosen
-          # which is what the next start stores off
+          assert selection.lost, "a reading found the choice not whole: this process has none from here on"
+          # review finding: with the one thing that was not usable put back as it was, the next refresh selected
+          # lane centering again. Nobody turned it on again, parked: the setting put back alone is no choice
           put_file(self.params, key, held)
-          selection.ask(now + 0.5)
-          assert selection.pair == (False, True), "whole again: the one thing that was not is put back as it was"
+          assert centering_selected(self.params), "the store reads as the whole choice again"
+          for later in (0.25, 0.5):
+            selection.ask(now + later)
+            assert selection.owed == 0 and selection.pair == (False, None) and selection.own is None, "and it selects nothing"
+            assert centering_choice(selection.pair) == (False, False)
+    self.chosen()
     # a start, with one of them spoiled: stored off, as the steering process already took it
     put_file(self.params, GAIN, b"5.0")
     assert not centering_selected(self.params) and self.a_start() == TURNED_OFF
@@ -316,19 +342,33 @@ class TestSteeringSelectsOnlyTheWholeConfiguration(Stored):
     for name, make, pair in (("off", lambda: put_file(self.params, CENTERING_KEY, b"0"), (False, False)),
                              ("a setting out of its range", lambda: put_file(self.params, GAIN, b"5.0"), (False, None)),
                              ("a setting missing", lambda: put_file(self.params, DEADBAND, None), (False, None)),
+                             ("the switch missing", lambda: put_file(self.params, CENTERING_KEY, None), (False, None)),
                              ("no record", lambda: put_file(self.params, CHOICE_KEY, None), (False, None)),
                              ("held off", lambda: hold(self.params, True), (False, None)),
                              ("a leftover on", lambda: leave(self.params, True), (True, True))):
       with self.subTest(case=name):
         self.chosen()
         now += 1.0
-        selection.ask(now)
+        selection = Selection(self.params, 100, now)
         assert selection.pair == (False, True) and selection.own == CHOSEN
         make()
         now += 1.0
         selection.ask(now)
         assert selection.pair == pair and selection.own is None
-        assert steering(self.params) == Steering(pair, None) and Selection(self.params, 100, now).own is None
+        # a switch stored off is somebody's off. Anything else that ends it is the choice lost, to the process that
+        # had it selected, and to one that starts now wherever the record is still stored or something holds it off
+        # (Steering.left): put back, what is missing would read as the choice again
+        assert selection.lost == (name != "off")
+        assert steering(self.params) == Steering(pair, None, name != "no record")
+        starting = Selection(self.params, 100, now)
+        assert starting.own is None and starting.lost == (name not in ("off", "no record"))
+    # and with no record and no hold in the store there is no choice to lose, for a process that had none: off,
+    # nothing stored at all, or a switch that is no plain value. Only turning it on, parked, makes one of that
+    for switch, pair in ((b"0", (False, False)), (None, (False, None)), (b"2", (False, None)), (b"1", (False, None))):
+      with self.subTest(no_record_beside=switch):
+        self.chosen(on=False)
+        put_file(self.params, CENTERING_KEY, switch)
+        assert steering(self.params) == Steering(pair, None, False) and not Selection(self.params, 100, now).lost
 
   def test_while_the_store_is_busy_the_seven_stand_and_fall_with_the_pair(self):
     # the pair read last stands in for a newer one while a write is in progress. So do the seven it was read with,
@@ -347,9 +387,21 @@ class TestSteeringSelectsOnlyTheWholeConfiguration(Stored):
       assert selection.pair == (None, None) and selection.own is None, "the pair stood in for long enough: both are gone"
     selection.frame(1.0)
     assert selection.owed == 0 and selection.pair == (False, None) and selection.own is None, "read: not whole, and nothing to steer with"
+    assert selection.lost, "found by a reading, once the store could be read: not by the store having been busy"
     put_file(self.params, GAIN, b"0.4")
     selection.ask(2.0)
-    assert selection.pair == (False, True) and selection.own == {**CHOSEN, GAIN: 0.4}
+    assert selection.pair == (False, None) and selection.own is None, "usable again is no parked choice: nothing is selected"
+
+    # the store busy for as long, with the choice whole behind it: nothing was lost, and it is read as it stands
+    self.chosen()
+    selection = Selection(self.params, 3, 0.0)
+    with store_held_elsewhere(self.params):
+      selection.ask(1.0)
+      for _frame in range(3):
+        selection.frame(1.0)
+      assert selection.pair == (None, None) and selection.own is None and not selection.lost
+    selection.frame(1.0)
+    assert selection.owed == 0 and selection.pair == (False, True) and selection.own == CHOSEN and not selection.lost
 
   def test_a_pair_that_says_on_without_the_seven_selects_nothing(self):
     # what steering() hands on never says on without the seven that made it so, whatever a reading claims
@@ -365,9 +417,10 @@ class TestSteeringSelectsOnlyTheWholeConfiguration(Stored):
 
     for claimed in (OnWithout(whole.read, None, whole.each), OnWithout(whole.read, None)):
       with mock.patch.object(lane_correction, "configuration", return_value=claimed):
-        assert steering(self.params) == Steering((False, None), None) and snapshot(self.params) == (False, None)
+        assert steering(self.params) == Steering((False, None), None, True) and snapshot(self.params) == (False, None)
         selection = Selection(self.params, 100, 0.0)
         assert selection.pair == (False, None) and selection.own is None and centering_choice(selection.pair) == (False, False)
+        assert selection.lost
 
 
 class TestASettingAloneCompletesNoChoice(Stored):
@@ -484,7 +537,10 @@ class TestTurnedOffWhileAnotherWriterTurnsItOn(Stored):
           assert stored(self.params) == (False, False) and self.params.get(CENTERING_KEY) is False
           assert self.params.get(CHOICE_KEY) is None, "the record is taken away by whichever of them can"
           assert not centering_selected(self.params) and Selection(self.params, 100, 0.0).pair == (False, False)
-          assert not is_held(self.params), "nothing had to be held off for it"
+          # review finding: where its own record could not be taken away, the writer that turned it off reported
+          # that as saved and left the rest to the other writer. It holds lane centering off itself there
+          # where a record stood and could not be taken away, that is: one not stored yet was never in its way
+          assert is_held(self.params) == (store_of_the_other is RecordStays and stopped_at != self.BEFORE_THE_RECORD)
           assert self.own() == CHOSEN
           for _ in range(2):
             assert self.a_start() == NOT_ON and not centering_selected(self.params)
@@ -539,7 +595,7 @@ class TestTurnedOffWhileAnotherWriterTurnsItOn(Stored):
           assert enabled == REJECTED and not enabled
           assert stored(self.params) == (False, False) and self.params.get(CENTERING_KEY) is False and self.params.get(CHOICE_KEY) is None
           assert not centering_selected(self.params) and Selection(self.params, 100, 0.0).pair == (False, False)
-          assert not is_held(self.params) and self.own() == CHOSEN
+          assert is_held(self.params) == (store_of_the_other is RecordStays and stopped_at != self.BEFORE_THE_RECORD) and self.own() == CHOSEN
           for _ in range(2):
             assert self.a_start() == NOT_ON and not centering_selected(self.params), "the next start keeps nothing on"
           # turning it on after that, parked, is a later choice
@@ -571,25 +627,10 @@ class TestTurnedOffWhileAnotherWriterTurnsItOn(Stored):
   def test_where_what_it_stored_cannot_be_taken_back_it_is_held_off(self):
     # the same, where the writer that was turning it on can neither store its switch off again nor take the record
     # away, and the one that turned it off could not take the record away either. Lane centering is held off
-    # (HOLD_KEY) until a start settles it, whether or not the switch could be read back
-    class StaysOnceOn(Paused):
-      """A store in which, once the switch was stored on, neither it nor its record can be stored off or removed.
-      With `hold_lands` False the hold does not land in it either."""
-      on, hold_lands = False, True
-
-      def put_bool(self, key, value, block=False):
-        if (self.on and key in (CENTERING_KEY, CHOICE_KEY) and value is False) or (key == HOLD_KEY and not self.hold_lands):
-          self._before(("put_bool", key, value))
-          return
-        super().put_bool(key, value, block)
-        self.on = self.on or (key, value) == (CENTERING_KEY, True)
-
-      def remove(self, key):
-        if self.on and (key.decode() if isinstance(key, bytes) else key) in (CENTERING_KEY, CHOICE_KEY):
-          self._before(("remove", key))
-          return
-        super().remove(key)
-
+    # (HOLD_KEY) until a start settles it, whether or not the switch could be read back.
+    # review finding: the writer that turned it off reported that as saved before anything held it off, and where
+    # the other writer's hold did not land the switch and its record stayed on behind a saved off. It holds lane
+    # centering off itself before it answers, and where its hold does not land it does not answer saved
     for read_back in (True, False):
       for hold_lands in (True, False):
         with self.subTest(read_back=read_back, hold_lands=hold_lands):
@@ -597,8 +638,10 @@ class TestTurnedOffWhileAnotherWriterTurnsItOn(Stored):
           disabled: list[Any] = []
           seen: list[Any] = []
 
-          def turn_it_off(disabled=disabled):
-            disabled.append(turn_off(RecordStays(), PARKED))
+          def turn_it_off(disabled=disabled, hold_lands=hold_lands):
+            other = RecordStays() if hold_lands else NoHoldEither()
+            disabled.append(turn_off(other, PARKED))
+            assert ("put_bool", HOLD_KEY, True) in other.changes and is_held(self.params) == hold_lands, "before it answered"
 
           store = StaysOnceOn(self.BEFORE_THE_SWITCH, turn_it_off, self.params)
           store.hold_lands = hold_lands
@@ -608,17 +651,106 @@ class TestTurnedOffWhileAnotherWriterTurnsItOn(Stored):
             if not hold_lands:
               stack.enter_context(no_file_made(HOLD_KEY))  # nor by making its file
             enabled = turn_on(store, PARKED)
-          assert store.paused == 1 and ("put_bool", HOLD_KEY, True) in store.changes
-          assert disabled == [CONFIRMED] and seen == ([] if read_back else [UNCONFIRMED])
+          assert store.paused == 1 and seen == ([] if read_back else [UNCONFIRMED])
           assert self.params.get(CENTERING_KEY) is True and self.params.get(CHOICE_KEY) is True, "neither could be taken back"
           if hold_lands:
+            assert disabled == [CONFIRMED], "saved: the store holds it off, whatever the other writer stores after that"
+            assert ("put_bool", HOLD_KEY, True) not in store.changes, "and nothing was left to the other writer"
             assert enabled == REJECTED and is_held(self.params) and not centering_selected(self.params)
             assert Selection(self.params, 100, 0.0).pair == (False, None)
             assert self.a_start() == TURNED_OFF and stored(self.params) == (False, False) and not is_held(self.params)
             assert self.params.get(CHOICE_KEY) is None and self.a_start() == NOT_ON
           else:
+            assert disabled == [UNCONFIRMED] and not disabled[0], "not reported as saved: nothing it could store keeps it off"
+            assert ("put_bool", HOLD_KEY, True) in store.changes, "the other writer could not hold it off either"
             assert enabled == UNCONFIRMED and not enabled, "never reported as saved, and never as not saved"
+            assert centering_selected(self.params) and not is_held(self.params), "left on, and neither of them said otherwise"
           self.clear()
+
+  def test_off_is_reported_as_saved_only_where_the_store_keeps_it_off_by_itself(self):
+    # review finding: every way the writer turning it off can be placed, against a writer turning it on that can
+    # take nothing back once its switch is on, and cannot hold lane centering off. Reported as saved, lane centering
+    # is off and stays off, whatever that writer stores after it. Where nothing it could store keeps it off, it is
+    # not reported as saved
+    for stopped_at in (self.BEFORE_THE_RECORD, self.BEFORE_THE_SWITCH):
+      for store_of_the_other in (Watched, RecordStays, NoHoldEither):
+        for told in (True, False):
+          with self.subTest(stopped_at=stopped_at, other=store_of_the_other.__name__, told=told):
+            self.chosen(on=False)
+            said, disabled = turned_off_said(self.params), []
+
+            def turn_it_off(store_of_the_other=store_of_the_other, told=told, disabled=disabled):
+              with contextlib.ExitStack() as stack:
+                if not told:
+                  stack.enter_context(no_file_made(lane_correction.LOCK_NAME))
+                disabled.append(turn_off(store_of_the_other(), PARKED))
+              assert self.params.get(CENTERING_KEY) is False
+
+            store = StaysOnceOn(stopped_at, turn_it_off, self.params)
+            store.hold_lands = False
+            with no_file_made(HOLD_KEY):  # the hold lands only through a store that takes it: not NoHoldEither, not this writer's
+              enabled = turn_on(store, PARKED)
+            assert store.paused == 1 and len(disabled) == 1 and turned_off_said(self.params) == said + told
+            record_gone = stopped_at == self.BEFORE_THE_RECORD or store_of_the_other is Watched
+            holds = store_of_the_other is not NoHoldEither
+            if (told and record_gone) or holds:
+              assert disabled == [CONFIRMED]
+              assert is_held(self.params) == (holds and not (told and record_gone)), "held off exactly where telling and the record did not do"
+              assert not enabled and not centering_selected(self.params), "off, whatever the other writer stored after it"
+              assert lane_correction.off_in_store(self.params) is True
+              assert Selection(self.params, 100, 0.0).own is None
+              assert self.a_start() in (NOT_ON, TURNED_OFF) and stored(self.params) == (False, False) and not is_held(self.params)
+              assert self.params.get(CHOICE_KEY) is None and self.a_start() == NOT_ON
+            else:
+              assert disabled == [UNCONFIRMED] and not disabled[0], "neither saved nor not saved"
+              assert not is_held(self.params)
+              # and that is the truth of it: the other writer, told of nothing it could act on in time, left it on
+              assert not enabled or centering_selected(self.params)
+              assert enabled != REJECTED or not centering_selected(self.params)
+            self.clear()
+
+  def test_turned_off_straight_after_the_other_writer_had_its_turn_and_before_it_did_anything(self):
+    # review finding: a writer counted what had been turned off from after it had the writers' lock. One that
+    # turned lane centering off found the lock taken, said so at once, and was done before the first writer had
+    # counted: its off was where that turn started from, and lane centering was turned on over it, with no store
+    # failing anywhere. The count is taken before the lock is asked for
+    real = fcntl.flock
+
+    def off_once_the_lock_is_had(disabled: list):
+      def flock(fd, operation):
+        real(fd, operation)
+        if os.fstat(fd).st_ino == os.stat(lane_correction._lock_path(self.params)).st_ino and not disabled:
+          disabled.append(None)  # once, and not by the writer turning it off, which never has this lock
+          disabled[0] = turn_off(Watched(), PARKED)
+      return mock.patch.object(lane_correction.fcntl, "flock", flock)
+
+    for was_on in (False, True):
+      with self.subTest(turning_on=True, was_on=was_on):
+        self.chosen(on=was_on)
+        said, disabled = turned_off_said(self.params), []
+        store = Watched(self.params)
+        with off_once_the_lock_is_had(disabled):
+          enabled = turn_on(store, PARKED)
+        assert disabled == [CONFIRMED] and turned_off_said(self.params) == said + 1, "said to the writer that had the lock"
+        assert enabled == REJECTED and store.changes == [], "nothing is turned on, or stored at all, over that off"
+        assert stored(self.params) == (False, False) and self.params.get(CHOICE_KEY) is None and not centering_selected(self.params)
+        assert not is_held(self.params) and self.a_start() == NOT_ON
+        # an off that was over before the turn was asked for is no part of it: turning it on then is a later choice
+        assert turn_on(self.params, PARKED) == CONFIRMED and centering_selected(self.params)
+    # the turn itself says so, to whoever stores in it
+    self.chosen(on=False)
+    disabled = []
+    with off_once_the_lock_is_had(disabled), selection_lock(self.params) as turn:
+      assert disabled == [CONFIRMED] and turn.turned_off_since()
+      store = Watched(self.params)
+      assert turn_on(store, PARKED, within=turn) == REJECTED and store.changes == []
+      # a setting of its own is still stored in that turn: beside lane centering off it completes nothing
+      assert store_value(self.params, GAIN, 0.4, PARKED, within=turn) == CONFIRMED
+    assert stored(self.params) == (False, False) and self.params.get(GAIN) == 0.4
+    # and the writer turning it off, where it gets the turn itself: nothing said, nothing to miss
+    self.chosen()
+    said = turned_off_said(self.params)
+    assert turn_off(self.params, PARKED) == CONFIRMED and turned_off_said(self.params) == said
 
   def test_where_the_other_writer_cannot_be_told_it_is_held_off(self):
     # the lock file cannot be added to, so the writer whose turn it is learns nothing from it: lane centering is
@@ -720,8 +852,9 @@ class TestTurnedOffWhileAnotherWriterTurnsItOn(Stored):
         assert results.get(timeout=30) == ("on", str(REJECTED))
         enabling.join(30)
         assert enabling.exitcode == 0 and disabling.exitcode == 0
-        assert stored(self.params) == (False, False) and self.params.get(CHOICE_KEY) is None and not is_held(self.params)
-        assert self.a_start() == NOT_ON
+        assert stored(self.params) == (False, False) and self.params.get(CHOICE_KEY) is None
+        assert is_held(self.params) == record_stays, "held off by the writer that could not take its record away"
+        assert self.a_start() == NOT_ON and not is_held(self.params)
 
 
 def _turn_on_stopped_before_the_switch(at_the_switch, go_on, results):

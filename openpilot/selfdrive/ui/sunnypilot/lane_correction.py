@@ -16,8 +16,9 @@ centering off (lane_correction.settle_at_start in the controls library), so the 
 switch can be turned on after that.
 
 Where lane centering had to be stored off and could not be, it is held off until a start settles it
-(lane_correction.HOLD_KEY). It is not running then, shows as off and cannot be turned on, and the screen says to
-restart, as for a leftover.
+(lane_correction.HOLD_KEY). So it is where the steering process found, during a drive, that the parked choice was
+not whole any more: its switch or its record gone, or a setting of its own missing or not usable. It is not
+running then, shows as off and cannot be turned on, and the screen says to restart, as for a leftover.
 
 The screen's own loop never waits for the settings store. What it shows is read without waiting, and a press is
 handed to a thread of its own, which stores it and reads it back. The switch shows what is stored, so it moves
@@ -46,8 +47,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERIN
 
 LEFTOVER = "A setting an earlier build left is still stored, so Lane Centering is not running and cannot be turned on. " + \
            "Restart the device while parked, then turn it on."
-HELD = "Lane Centering is held off and cannot be turned on, because its setting could not be saved as off at the last start. " + \
-       "Restart the device while parked, then turn it on."
+HELD = "Lane Centering is held off and cannot be turned on: its setting could not be saved as off, or was found incomplete " + \
+       "during a drive. Restart the device while parked, then turn it on."
 PARKED_KEY = "IsOffroad"  # the store's own record that no drive has started, which the manager keeps
 
 _shown: tuple[bool | None, bool | None] = (None, None)  # the pair last read, shown while the store is busy

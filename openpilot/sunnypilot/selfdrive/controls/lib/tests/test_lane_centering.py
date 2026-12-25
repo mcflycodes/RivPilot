@@ -28,7 +28,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
                                                                           SINGLE_LINE_MAX_DISTANCE, SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_NEAR_X,
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import SELECTION_PATIENCE
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import HOLD_KEY, SELECTION_PATIENCE
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import SwitchFiles, put_file, put_folder, store_busy as _store_busy
 
 
@@ -57,9 +57,11 @@ class FakeParams(SwitchFiles):
   """Stands in for Params. Only the two kinds of read the controller makes are supported, and they
   return the same types the real store does: a bool for a BOOL key, a float for a FLOAT key. Lane centering's
   switch, and the Blendful switch an earlier build may have left in the store (`left`), are read from their files
-  as the controller reads them: setting either in `values` writes its file."""
+  as the controller reads them: setting either in `values` writes its file. `puts` is every write asked of it, as
+  asked: the controller makes one, the hold when it finds its choice lost, and that lands here at once."""
   def __init__(self, enabled=True, offset=0.0, authority=1.0, gain=DEFAULT_GAIN, deadband=CENTER_ERROR_DEADBAND,
                single_line=False, edge_dist=SINGLE_LINE_DEFAULT_DISTANCE, lane_dist=SINGLE_LINE_DEFAULT_DISTANCE, left=False):
+    self.puts: list[tuple] = []
     self.keep({"LaneCenteringEnabled": bool(enabled), "Blendful": left, "LaneCenteringOffset": float(offset),
                "LaneCenteringE2EAuthority": float(authority), "LaneCenteringGain": float(gain),
                "LaneCenteringDeadband": float(deadband), "LaneCenteringSingleLine": bool(single_line),
@@ -70,6 +72,10 @@ class FakeParams(SwitchFiles):
 
   def get(self, key, return_default=False):
     return self.values[key]
+
+  def put_bool(self, key, value, block=False):
+    self.puts.append((key, value, block))
+    self.values[key] = value
 
 
 class ReadsOtherwise(FakeParams):
@@ -1699,8 +1705,11 @@ class TestLaneCentering(unittest.TestCase):
         else:
           for key in change:
             put_folder(controller.params, key)  # nothing a value can be read from
+        assert controller.params.puts == []
         controller.get_params()
         assert not controller.enabled
+        # the one thing it ever stores: asked once, of the store, to hold lane centering off, and not waited for
+        assert controller.params.puts == [(HOLD_KEY, True, False)]
         for frame in range(HOLD):
           assert _update(controller, model, speed=speed) == 0.0, frame
           assert controller.correction == 0.0 and not controller.active
@@ -1709,17 +1718,22 @@ class TestLaneCentering(unittest.TestCase):
         assert controller.steer_hold_frames == HOLD
         _update(controller, model, speed=speed)
         assert controller.steer_hold_frames == HOLD - 1
-        # and when the settings select lane centering again, it waits that out and builds up from nothing
-        controller.params.values.update({"Blendful": False, "LaneCenteringEnabled": True})
-        controller.params.broken = ()
-        controller.get_params()
-        assert controller.enabled
-        for _ in range(HOLD - 1):
-          assert _update(controller, model, speed=speed) == 0.0 and not controller.active
-        first = _update(controller, model, speed=speed)
-        assert controller.active and 0.0 < first * speed ** 2 < 0.02
+        # review finding: with the settings put back as they were, the next refresh selected lane centering again,
+        # and it built up from nothing. Nobody chose it again, parked. This controller adds nothing from the
+        # reading that found the choice lost, also with nothing in the store holding it off
+        controller.params.values.update({"Blendful": False, "LaneCenteringEnabled": True, HOLD_KEY: None})
+        assert lane_correction.centering_selected(controller.params), "the store reads as the whole parked choice again"
+        for _ in range(3):
+          controller.get_params()
+          assert not controller.enabled
+          for _ in range(HOLD + 50):
+            assert _update(controller, model, speed=speed) == 0.0 and not controller.active and controller.correction == 0.0
+        assert controller.params.puts == [(HOLD_KEY, True, False)], "asked for once, and for nothing else"
+        # a controller that starts on that store is another process, with a choice it reads as whole
+        assert LaneCenteringController(controller.params).enabled
 
-    # Lane centering turned off, with no leftover in the way, is the driver's plain choice, and is still eased out
+    # Lane centering turned off, with no leftover in the way, is the driver's plain choice, and is still eased out.
+    # Nothing was lost: nothing is stored for it, and turned on again it is selected again
     controller, settled = established()
     controller.params.values["LaneCenteringEnabled"] = False
     controller.get_params()
@@ -1728,6 +1742,9 @@ class TestLaneCentering(unittest.TestCase):
     assert fade[0] == approx(settled * decay, rel=1e-9) and fade[0] * speed ** 2 > 0.3
     assert all(after == approx(before * decay, rel=1e-9, abs=1e-18) for before, after in itertools.pairwise(fade))
     assert abs(fade[-1]) < 1e-6 * settled
+    controller.params.values["LaneCenteringEnabled"] = True
+    controller.get_params()
+    assert controller.enabled and controller.params.puts == []
 
   def test_a_car_it_is_not_offered_on_reads_no_settings(self):
     # On any other car nothing here is ever used, so the refresh that controlsd runs every few seconds reads nothing
@@ -2093,5 +2110,9 @@ class TestLaneCentering(unittest.TestCase):
       params = Declares()
       put_file(params, "LaneCenteringEnabled", None)
       assert not LaneCenteringController(params).enabled, declared
+      # the record of the parked choice beside a switch that is not there is a choice that is not whole: the store
+      # is asked to hold it off, and the switch put back beside that record is on for no controller after that
+      assert params.puts == [(HOLD_KEY, True, False)]
       put_file(params, "LaneCenteringEnabled", b"1")
-      assert LaneCenteringController(params).enabled, "stored on is on"
+      assert not LaneCenteringController(params).enabled, "put back is not chosen again"
+      assert LaneCenteringController(Declares()).enabled, "stored on as a parked choice is on, whatever is declared"

@@ -1280,7 +1280,8 @@ class TestAtAStart(OpenpilotTestCase):
       store = kind(self.params)
       assert settle_at_start(store, self.tuning, self.usable) == TURNED_OFF
       assert store.changes == [*SWITCH_OFF, ("remove", CENTERING_KEY), *CHOICE_GONE]
-      assert raw(self.params, CENTERING_KEY) is None and stored(self.params) == (True, False), "not stored is off"
+      assert raw(self.params, CENTERING_KEY) is None and stored(self.params) == (True, None), "not stored is not on, and no stored off"
+      assert not centering_selected(self.params) and lane_correction.off_in_store(self.params) is True
       assert raw(self.params, CHOICE_KEY) is None and raw(self.params, HOLD_KEY) is None and HOLD_ENV not in os.environ
       self.never_on()
 

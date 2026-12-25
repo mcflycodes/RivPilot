@@ -544,22 +544,39 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
 
   def test_a_mixed_remote_request_rechecks_parked_before_the_switch(self):
     self._car("rivian")
-    real_put = Params.put
+    real_put, real_put_bool = Params.put, Params.put_bool
     for stored in (True, False):
       with self.subTest(stored=stored):
         self._store(None, stored)
         self.params.remove("LongitudinalPersonality")
         self.device[0] = (False, 0.0)
+        order: list[str] = []
 
-        def put_then_start(params, name, value, block=False):
+        def put_then_start(params, name, value, block=False, order=order):
+          order.append(name)
           real_put(params, name, value, block)
           if name == "LongitudinalPersonality":
             self.device[0] = (True, 0.0)
 
-        with mock.patch.object(Params, "put", put_then_start), \
-             self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from LaneCenteringEnabled on"):
-          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0" if stored else "1")})
-        assert self.params.get("LongitudinalPersonality") == 2 and self._stored() == (False, stored)
+        def put_bool(params, name, value, block=False, order=order):
+          order.append(name)
+          real_put_bool(params, name, value, block)
+
+        request = {"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0" if stored else "1")}
+        with mock.patch.object(Params, "put", put_then_start), mock.patch.object(Params, "put_bool", put_bool):
+          if stored:
+            # review finding: off stood where the request held it, behind a setting that has nothing to do with
+            # lane centering. The drive started while that one was stored, and the off that was asked for while
+            # parked was refused, with lane centering left on. Off is the first thing a request stores
+            sunnylinkd.saveParams(request)
+            assert order.index("LaneCenteringEnabled") < order.index("LongitudinalPersonality")
+          else:
+            # turned on, it is the last thing stored, and a drive that started before it stops the request there
+            with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from LaneCenteringEnabled on"):
+              sunnylinkd.saveParams(request)
+            assert "LaneCenteringEnabled" not in order
+        assert self.params.get("LongitudinalPersonality") == 2 and self._stored() == (False, False), "off either way"
+        assert not lane_correction.centering_selected(self.params)
 
   def test_parked_only_on_every_car(self):
     # Unlike the camera speed settings there is no car on which the switch may change while driving: not a Rivian,
@@ -737,8 +754,8 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
       with self.subTest(value=value):
         self._store(None, not value)
         version = self._version()
-        # turned on it is written after everything else in the request, turned off where it stands in it
-        saved = "LongitudinalPersonality, IsMetric" if value else "LongitudinalPersonality"
+        # turned on it is written after everything else in the request, turned off before everything else in it
+        saved = "LongitudinalPersonality, IsMetric" if value else "nothing"
         self.params.remove("IsMetric")
         with mock.patch.object(Params, "put_bool", then_busy), \
              self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} was written and could not be read back, so it may or may not be " +

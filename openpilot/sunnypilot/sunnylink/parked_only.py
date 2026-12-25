@@ -581,11 +581,13 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   before the first of them, where it does not already read as off, so that a request that stops part way, or a
   device that loses power, leaves it off and not on beside some of them, and turn_on is told the values, turns
   it on only where each is stored as that value, and keeps it on only where all seven still read as they did
-  (`intended`). Where the request turns it off, that is stored before the first of its own settings, for the
-  same reason, and before any turn is waited for: off is the first thing the request stores of lane centering,
-  in a turn only where one is free that instant. Where another writer has the turn, a backup being put back
+  (`intended`). Where the request turns it off, that is the first thing the request stores at all, wherever
+  the request names it: before its own settings, for the same reason, before every other setting the request
+  holds, whatever that is, and before any turn is waited for, in a turn only where one is free that instant.
+  Where another writer has the turn, a backup being put back
   that is about to turn lane centering on, say, off is stored all the same and that writer is told
-  (lane_correction.turn_off). Waiting for its turn first would leave that writer the time to turn lane centering
+  (lane_correction.turn_off). Waiting for its turn first, or storing anything else first, would leave that
+  writer the time to turn lane centering
   on, and a drive the time to start, before an off that was asked for while parked was even tried. Only what
   the request holds beside off, settings of lane centering's own, then waits for a turn. A request that holds
   settings of its own and not the switch stores them one after the other
@@ -621,15 +623,11 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
                                "RivPilot. Turn Lane Centering on by itself, while parked")
     items = {**{k: v for k, v in items.items() if k != CENTERING_KEY}, CENTERING_KEY: items[CENTERING_KEY]}
   own = [key for key in items if key in PARKED_EVIDENCE_KEYS and key != CENTERING_KEY]
-  if own and items.get(CENTERING_KEY) is False and list(items).index(CENTERING_KEY) > list(items).index(own[0]):
-    # off before the first of its own settings: a request that stops part way leaves it off, not on beside some of them
-    off_first: dict[str, Any] = {}
-    for name, held in items.items():
-      if name == own[0]:
-        off_first[CENTERING_KEY] = False
-      if name != CENTERING_KEY:
-        off_first[name] = held
-    items = off_first
+  if items.get(CENTERING_KEY) is False:
+    # Off before everything else the request holds, of lane centering or not. Every write before it is time in
+    # which a drive can start, or another writer can turn lane centering on, with the off that was asked for while
+    # parked not yet tried. And a request that stops part way leaves it off, not on beside some of its settings
+    items = {CENTERING_KEY: False, **{name: held for name, held in items.items() if name != CENTERING_KEY}}
   lane = [key for key in items if key in PARKED_EVIDENCE_KEYS]
   turning_on = bool(own) and items.get(CENTERING_KEY) is True
   intended = {key: items[key] for key in own} if turning_on else None  # what it comes on with, or not at all

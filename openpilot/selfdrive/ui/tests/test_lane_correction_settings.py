@@ -421,7 +421,10 @@ class TestLaneCenteringSwitch(Screens):
             self.car(tinygrad=tinygrad)
             screen = self.open_on(small, None, stored)
             assert not screen.shown() and not lane_correction.stored_on()
-            assert self.stored() == (False, False) and core.selection(self.params) == core.NONE
+            # shown off either way. To a steering process only the stored one is somebody's off; no file is not on
+            assert self.stored() == (False, False if stored else None) and core.selection(self.params) == core.NONE
+            held = core.configuration(self.params)
+            assert held is not None and held.pair == (False, False), "as a screen reads it"
             assert screen.enabled() and not screen.says_to_restart() and lane_correction.notice() == ""
             for _ in range(3):
               screen.update()

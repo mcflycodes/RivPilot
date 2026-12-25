@@ -239,15 +239,22 @@ restore:
   and `turn_on` is told their values (`intended`): it stores nothing unless each is stored as that value, and
   leaves lane centering on only if all seven still read as they did once the switch has landed. A request that
   stops part way therefore leaves the switch off. Where the request turns the switch off, that is stored before
-  the first setting, and before any turn is waited for: `write_guarded` takes a turn for it only where one is
-  free that instant, and otherwise lets `turn_off` tell the writer that has it. Only the settings the request
+  everything else the request holds, of lane centering or not, and before any turn is waited for: no other write
+  of the request stands between the parked check it was sent under and the off. `write_guarded` takes a turn for
+  it only where one is free that instant, and otherwise lets `turn_off` tell the writer that has it. Only the settings the request
   holds beside off wait for a turn. With no turn to be had within a second, nothing of them is stored but off.
 - `turn_off` waits for no turn. Where another writer has it, the switch is stored off and one byte is added to
-  the lock file; the writer whose turn it is reads the file's length when its turn begins, again before it
-  stores the record and before it stores the switch, and again once the switch is stored, whether or not it
+  the lock file; the writer whose turn it is reads the file's length before it asks for the lock, again before
+  it stores the record and before it stores the switch, and again once the switch is stored, whether or not it
   could be read back (`Turn.turned_off_since`), stores the switch off again and answers `not saved`.
-  Where the byte cannot be added, `LaneCenteringHeldOff` is stored instead, and where neither can be done the
-  off is answered `not confirmed`.
+  `turn_off` answers saved only where the store keeps lane centering off without that writer's help: the byte
+  added and `LaneCenteringParkedChoice` read as gone, or `LaneCenteringHeldOff` stored, which it stores wherever
+  the byte could not be added or the record could not be taken away. Where none of that could be had the off
+  is answered `not confirmed`.
+- controlsd stores one thing: `LaneCenteringHeldOff`, by a write it does not wait for, when a settings refresh
+  finds the parked choice it was steering with no longer whole (the switch or the record gone, one of the seven
+  settings missing or not usable). It adds nothing for the rest of that drive, and a request that turns lane
+  centering on is answered `not saved` until a start has settled the hold.
 - A backup restore never puts `Blendful` back. It turns `LaneCenteringEnabled` on only as a chosen, whole
   configuration: the backup holds the switch on, `LaneCenteringParkedChoice` as on, each of lane centering's
   seven own settings as a value inside its range, none of the eight as something that is no value of it, and no

@@ -1256,29 +1256,38 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
   def test_a_drive_started_during_a_restore_stops_before_the_switch(self):
     real_put = Params.put
     last = list(TUNING)[-1]
-    # Turned on, the switch is written after everything else: after `last`. Turned off, it is written before the
-    # first of lane centering's own settings, so that a restore that stops part way leaves it off and not on beside
-    # some of them: after the setting the backup holds before those. A drive that starts straight before the
-    # switch stops the restore there, either way
-    for value, before_it in (("0", "LongitudinalPersonality"), ("1", last)):
+    # Turned on, the switch is written after everything else: after `last`, and a drive that starts straight
+    # before the switch stops the restore there. Turned off, it is written before everything else the backup
+    # holds, so that a restore that stops part way leaves it off and not on beside some of its settings.
+    # review finding: off stood behind the setting the backup holds before lane centering's own. A drive that
+    # started while that one was stored stopped the restore before the off, which was never tried. It is stored
+    # by then, and what the drive stops is the first of the settings that need the car parked
+    first = list(TUNING)[0]
+    for value, started_after, refusal in (("0", "LongitudinalPersonality", f"saved: {CENTERING_KEY}, LongitudinalPersonality; not saved from {first} on"),
+                                          ("1", last, f"saved: [^;]*{last}; not saved from {CENTERING_KEY} on")):
       with self.subTest(value=value):
         self._new_subscriber()
         self.receive()
         for key in (CENTERING_KEY, *TUNING, "LongitudinalPersonality", "Mads"):
           self.params.remove(key)
+        switch_then = []
 
-        def put_then_start(params, key, value, block=False, before_it=before_it):
+        def put_then_start(params, key, value, block=False, started_after=started_after, switch_then=switch_then):
+          switch_then.append((key, self.params.get(CENTERING_KEY)))
           real_put(params, key, value, block)
-          self.receive(started=key == before_it)  # the device state goes on arriving, and after that one it says a drive has started
+          self.receive(started=key == started_after)  # the device state goes on arriving, and after that one it says a drive has started
 
         config = {"LongitudinalPersonality": _b64("2"), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}, CENTERING_KEY: _b64(value)}
-        with mock.patch.object(Params, "put", put_then_start), \
-             self.assertRaisesRegex(RemoteWriteRefused, f"saved: [^;]*{before_it}; not saved from {CENTERING_KEY} on"):
+        with mock.patch.object(Params, "put", put_then_start), self.assertRaisesRegex(RemoteWriteRefused, refusal):
           self.manager._apply_config(config)
         assert self.params.get("LongitudinalPersonality") == 2
         # on: all seven were stored before the switch. Off: none of them was, the switch comes before them
         assert {key: self.params.get(key) for key in TUNING} == (TUNED if value == "1" else dict.fromkeys(TUNING))
-        assert self.params.get(CENTERING_KEY) is None
+        if value == "0":
+          assert switch_then[0] == ("LongitudinalPersonality", False), "off was stored before the first other write"
+          assert self.params.get(CENTERING_KEY) is False and not lane_correction.centering_selected(self.params)
+        else:
+          assert self.params.get(CENTERING_KEY) is None
 
     # A drive that starts after the last of its own settings, in a backup that turns lane centering off: off was
     # stored before the first of them, so nothing of the backup is left to store, and it is off

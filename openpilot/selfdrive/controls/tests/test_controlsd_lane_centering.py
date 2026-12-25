@@ -36,8 +36,11 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
                                                                           LOOKAHEAD_MAX, MAX_RAW_CORRECTION, PARAM_KEYS, RELEASE_TAU,
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY, CommandHistory, LaneCorrection, publish_command, stamp_command
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, leave, publish_as_a_build_with_blendful, put_file, put_folder, \
+from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, HOLD_KEY, RETIRED_KEY, CommandHistory, LaneCorrection, \
+                                                                         publish_command, stamp_command
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold as hold_off, is_held, leave, publish_as_a_build_with_blendful, \
+                                                                             put_file, put_folder, \
                                                                              record_choice, store_centering, store_switch, store_tuning
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
@@ -147,18 +150,38 @@ def away(side):
   return 1.0 if side == 1 else -1.0
 
 
+_PUT_BOOL = Params.put_bool
+
+
+class Noted:
+  """The store as controlsd's lane centering has it. The one write it ever asks for, the hold when it finds its
+  choice lost, is noted in `writes` as it was asked (not waited for) and landed before the test goes on, so that
+  none of them lands in the middle of a later step."""
+  def __init__(self, params, writes: list):
+    self.params, self.writes = params, writes
+
+  def put_bool(self, key, value, block=False):
+    self.writes.append((key, value, block))
+    _PUT_BOOL(self.params, key, value, True)
+
+  def __getattr__(self, name):
+    return getattr(self.params, name)
+
+
 def make_controls(rivian=True, angle=True, statements=True, started=True, **settings):
   """A controlsd with those settings stored. `Blendful` among them is what an earlier build left of that switch:
   this build's store has no such setting, and the file is put there as that build's store wrote it. Lane centering
-  stored on is stored as turning it on while parked leaves it, with the record of that choice. `started=False`
-  is one on its very first frame; otherwise it is one that has been running a while, past the wait a new controlsd
-  begins with (the tests of that wait ask for it)."""
+  stored on is stored as turning it on while parked leaves it, with the record of that choice, and with nothing
+  holding it off from an earlier controlsd of the same test, as the start before that choice left it.
+  `started=False` is one on its very first frame; otherwise it is one that has been running a while, past the
+  wait a new controlsd begins with (the tests of that wait ask for it)."""
   params = Params()
   for key, value in settings.items():
     assert key in PARAM_KEYS or key == RETIRED_KEY
     if key == RETIRED_KEY:
       leave(params, value)
     elif key == "LaneCenteringEnabled":
+      hold(params, None)
       store_centering(params, value)
     else:
       params.put(key, value, block=True)
@@ -172,7 +195,10 @@ def make_controls(rivian=True, angle=True, statements=True, started=True, **sett
     CP_SP = structs.CarParamsSP()
   params.put("CarParams", CP.to_bytes(), block=True)
   params.put("CarParamsSP", convert_to_capnp(CP_SP).to_bytes(), block=True)
-  controls = Controls()
+  writes: list[tuple] = []
+  with mock.patch.object(Params, "put_bool", lambda store, key, value, block=False: Noted(store, writes).put_bool(key, value, block)):
+    controls = Controls()  # what it finds lost as it starts is asked for there
+  controls.lane_centering.params = Noted(controls.lane_centering.params, writes)
   if started:
     controls.lane_centering.steer_hold_frames = 0
   sm = FakeSubMaster()
@@ -1230,9 +1256,12 @@ class TestCommandExclusion(OpenpilotTestCase):
         assert established * V_EGO ** 2 > 0.3 and controls.lane_centering.active
         leave(params, store[0])
         store_centering(params, store[1])
+        assert controls.lane_centering.params.writes == []
         with settings_read(unreadable=unreadable):
           refresh(controls)
         assert not controls.lane_centering.enabled
+        # the one thing controlsd ever stores for it: the store asked, once and without waiting, to hold it off
+        assert controls.lane_centering.params.writes == [(HOLD_KEY, True, False)] and is_held(params)
         prev = controls.desired_curvature
         first = run(controls, 1)
         assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active, "gone on the first frame"
@@ -1242,23 +1271,25 @@ class TestCommandExclusion(OpenpilotTestCase):
           prev = controls.desired_curvature
           assert run(controls, 1) == stock(sm, 1, prev)
           assert controls.lane_centering.correction == 0.0
-        # the driver steers while nothing is selected. When lane centering is selected again it still waits
-        sm['carState'].steeringPressed = True
-        run(controls, 5)
-        sm['carState'].steeringPressed = False
+        # review finding: with the settings put back, the next refresh selected lane centering again and it built
+        # up from nothing. Nobody chose it again, parked: this controlsd adds nothing from here on, also with
+        # nothing in the store holding it off
         leave(params, False)
         store_centering(params, True)
-        refresh(controls)
-        assert controls.lane_centering.enabled
-        for _ in range(hold):
-          self.offset(sm)
-          run(controls, 1)
-          assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
-        self.offset(sm)
-        run(controls, 1)
-        assert controls.lane_centering.active and 0.0 < controls.lane_centering.correction < 0.05 * established
+        hold_off(params, None)
+        assert lane_correction.centering_selected(params), "the store reads as the whole parked choice again"
+        for _ in range(2):
+          refresh(controls)
+          assert not controls.lane_centering.enabled
+          for _ in range(hold + 20):
+            self.offset(sm)
+            prev = controls.desired_curvature
+            assert run(controls, 1) == stock(sm, 1, prev)
+            assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
+        assert controls.lane_centering.params.writes == [(HOLD_KEY, True, False)], "asked for once, and nothing else stored"
 
-    # Lane centering turned off, with no leftover in the way, is a plain choice and is eased out as before
+    # Lane centering turned off, with no leftover in the way, is a plain choice and is eased out as before. Nothing
+    # is stored for it, and turned on again while parked it is selected again
     controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
     self.offset(sm)
     run(controls)
@@ -1271,6 +1302,64 @@ class TestCommandExclusion(OpenpilotTestCase):
       fade.append(controls.lane_centering.correction)
     assert math.isclose(fade[0], established * math.exp(-DT_CTRL / RELEASE_TAU), rel_tol=1e-9) and fade[0] * V_EGO ** 2 > 0.3
     assert all(0.0 <= after <= before for before, after in itertools.pairwise(fade)) and fade[-1] < 1e-5 * established
+    store_centering(params, True)
+    refresh(controls)
+    assert controls.lane_centering.enabled and controls.lane_centering.params.writes == []
+
+  def test_a_switch_that_goes_missing_is_found_at_the_next_refresh_and_dropped_inside_the_limits(self):
+    # review follow-up, from a synthetic run at the reviewed head: with a third of a m/s^2 established, the switch's file deleted, with its record
+    # or without, was eased out over 300 frames exactly as an off somebody stored, and the switch put back beside
+    # its record was steered with again. Through whole control cycles on recorded time, with nothing here asking
+    # for a refresh, two stretches measured apart. Detection: from the loss to the reading that finds it, which
+    # is the refresh controlsd makes every PARAMS_UPDATE_PERIOD and, while a write is in progress just then, the
+    # frames after it. Nothing changes for controlsd before that reading. Fade: from that reading on there is
+    # none. Nothing is added on the very next step, which goes through the same curvature limits as any other
+    # (run() checks them on every step), and the switch put back does not bring it back
+    params = Params()
+    period = round(PARAMS_UPDATE_PERIOD / DT_CTRL)
+    for record_kept, busy in ((True, 0), (False, 0), (True, 30), (False, 30)):
+      with self.subTest(record_kept=record_kept, busy_frames=busy), mock.patch.object(lane_correction, "REPLAY", True):
+        controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
+        lc = controls.lane_centering
+        self.offset(sm)
+        run(controls)
+        established = lc.correction
+        assert established * V_EGO ** 2 > 0.3
+
+        def cycle(recorded_s, controls=controls, sm=sm):
+          """One control cycle woken by a message recorded then: steered, then the settings read if due."""
+          sm.logMonoTime['selfdriveState'] = int(recorded_s * 1e9)
+          controls.update()
+          self.offset(sm)
+          prev = controls.desired_curvature
+          out = run(controls, 1)
+          controls.get_params_sp(sm)
+          return out == stock(sm, 1, prev) and controls.lane_centering.correction == 0.0
+
+        cycle(500.0)  # the first cycle reads the settings: lost straight after, it is as long as it can be until the next
+        put_file(params, "LaneCenteringEnabled", None)
+        if not record_kept:
+          put_file(params, CHOICE_KEY, None)
+        added = 0
+        for i in range(1, period):
+          added += not cycle(500.0 + i * DT_CTRL) and lc.correction > 0.99 * established
+        with store_busy() if busy else contextlib.nullcontext():
+          for i in range(busy + 1):  # the refresh falls due on the first of these, after its own step
+            added += not cycle(503.005 + i * DT_CTRL) and lc.correction > 0.99 * established
+          assert lc._selection.owed == (busy + 1 if busy else 0) and lc._selection.lost == (not busy) and lc.enabled == bool(busy)
+        assert added == period + busy, "detection: every step until the reading that finds it adds what it added before"
+        assert lc.params.writes == ([] if busy else [(HOLD_KEY, True, False)]), "a busy store is no loss: nothing is asked of it"
+        after = [cycle(503.005 + (busy + 1 + i) * DT_CTRL) for i in range(period + 20)]  # and through one more refresh
+        assert all(after), "fade: none. Stock inside the limits from the first step after that reading"
+        assert not lc.enabled and lc.no_fade and lc._selection.lost and lc.params.writes == [(HOLD_KEY, True, False)]
+        assert is_held(params), "and the store holds it off for every other process, until a start"
+        # the switch put back, with its record, and nothing holding it off: read at the next refresh, and not steered with
+        store_centering(params, True)
+        hold_off(params, None)
+        assert lane_correction.centering_selected(params)
+        last = 503.005 + (busy + period + 21) * DT_CTRL
+        assert all(cycle(last + i * DT_CTRL) for i in range(period + 20)) and not lc.enabled
+        assert lc.params.writes == [(HOLD_KEY, True, False)]
 
   def test_settings_read_while_old_settings_are_put_back_select_nothing(self):
     # Both stored off. Settings of an earlier build that hold both on are put back by something that still stores
@@ -1460,25 +1549,33 @@ class TestCommandExclusion(OpenpilotTestCase):
           assert controls.lane_centering.correction == 0.0 and not controls.lane_centering.active
         assert not controls.lane_centering.enabled
 
-  def test_settings_are_followed_at_each_refresh_and_never_written(self):
+  def test_settings_are_followed_at_each_refresh_until_the_choice_is_lost_and_only_a_hold_is_ever_written(self):
+    # Turned off and on, as parked choices, it is followed at each refresh and controlsd stores nothing. Once a
+    # refresh finds it on beside a leftover that is on, the choice is lost to this controlsd: it asks the store to
+    # hold lane centering off, once, and follows nothing that would select it after that
     params = Params()
-    controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=True)
+    controls, sm = make_controls(LaneCenteringEnabled=True, Blendful=False)
 
     def refresh():
       controls._param_update_time = 0.0
       controls.get_params_sp(controls.sm)
 
-    for blendful, centering in ((True, True), (False, True), (True, True), (True, False), (False, False), (False, True)):
+    lost = False
+    for blendful, centering in ((False, True), (False, False), (False, True), (True, True), (False, True), (True, False), (False, False), (False, True)):
       with self.subTest(blendful=blendful, centering=centering):
         leave(params, blendful)
         store_centering(params, centering)
+        if lost:
+          hold_off(params, None)  # even with nothing in the store holding it off
         refresh()
-        assert controls.lane_centering.enabled == (centering and not blendful)
+        lost = lost or blendful
+        assert controls.lane_centering.enabled == (centering and not blendful and not lost)
+        assert controls.lane_centering.params.writes == ([(HOLD_KEY, True, False)] if lost else [])
         for _ in range(SETTLE):
           self.offset(sm)
           run(controls, 1)
         # a setting turned off while parked is eased out by the controller, as before: gone well within the time
-        if centering and not blendful:
+        if centering and not blendful and not lost:
           assert controls.lane_centering.active and controls.lane_centering.correction > 1e-5
         else:
           assert not controls.lane_centering.active and abs(controls.lane_centering.correction) < 1e-9

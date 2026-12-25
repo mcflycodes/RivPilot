@@ -34,7 +34,7 @@ import numpy as np
 from openpilot.cereal import log
 from openpilot.common.realtime import DT_CTRL
 from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import SELECTION_PATIENCE, Selection, centering_choice
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import HOLD_KEY, SELECTION_PATIENCE, Selection, centering_choice
 
 LaneChangeState = log.LaneChangeState
 
@@ -158,9 +158,10 @@ class LaneCenteringController:
     self.available = available
     # On only when the settings select it: stored on as a parked choice, with nothing an earlier build's Blendful
     # switch left saying on and nothing holding it off.
-    # See lane_correction.py. no_fade: not selected, and not plainly turned off either. Read as off, with no such
-    # leftover, is the driver's plain choice of no correction, and what was being added is eased out. Any other way
-    # of not being selected (a leftover that says on, a setting that cannot be read) takes it away at once
+    # See lane_correction.py. no_fade: not selected, and not plainly turned off either. Read as stored off, with no
+    # such leftover, is the driver's plain choice of no correction, and what was being added is eased out. Any other
+    # way of not being selected (a leftover that says on, a setting that cannot be read, a switch that is not
+    # there at all) takes it away at once
     # The pair itself is read as the store held it at one moment, without ever waiting for the store: Selection.
     # cycle_time: the time of the control cycle in seconds, which the caller sets on every cycle from the one clock
     # it runs on (lane_correction.cycle_time: recorded time in a replay). Left None, the monotonic clock is read
@@ -177,6 +178,11 @@ class LaneCenteringController:
     self.single_line_enabled = False
     self.edge_line_distance = SINGLE_LINE_DEFAULT_DISTANCE
     self.lane_line_distance = SINGLE_LINE_DEFAULT_DISTANCE
+    # A reading that finds the choice no longer whole ends it for this process (Selection.lost): the switch gone
+    # or unreadable, the record gone, a setting of its own missing or not usable. What was being added is taken
+    # out on that frame, nothing read later selects it again, and the store is asked, once, to hold lane centering
+    # off until a start settles it (asked_to_hold): what is put back alone is no parked choice, for any process
+    self.asked_to_hold = False
     self._selection = Selection(params, round(SELECTION_PATIENCE / DT_CTRL), self._now()) if available else None
     self._follow_selection()
     self.correction = 0.0
@@ -217,6 +223,14 @@ class LaneCenteringController:
     pair that says on without them selects nothing, and is no plain off either."""
     if self._selection is None:
       return
+    if self._selection.lost and not self.asked_to_hold:
+      # Handed to the store and not waited for: this is the steering loop. Once, whatever becomes of it: this
+      # process selects nothing again either way, and a start that finds what was lost still lost stores it off
+      self.asked_to_hold = True
+      try:
+        self.params.put_bool(HOLD_KEY, True)
+      except Exception:
+        pass
     selected, plainly_off = centering_choice(self._selection.pair)
     own = self._steered_with(self._selection.own) if selected else None
     self.enabled = selected and own is not None

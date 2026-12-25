@@ -139,11 +139,14 @@ class TestSettings(OpenpilotTestCase):
         ask(RETIRED_KEY)
     assert RETIRED_KEY.encode() not in params.all_keys() and CENTERING_KEY.encode() in params.all_keys()
     assert not os.path.lexists(params.get_param_path(CENTERING_KEY)) and raw(params, RETIRED_KEY) is None
-    assert stored(params) == (False, False) and selection(params) == NONE and not held_off(params)
+    # not on, and not a stored off either: a steering process's pair says off only of a switch somebody stored off
+    assert reading(params) == Reading(False, False, False, False, missing=True)
+    assert stored(params) == (False, None) and selection(params) == NONE and not held_off(params)
+    assert lane_correction.centering_choice(stored(params)) == (False, False), "nothing to ease out: nobody turned it off"
     # What an earlier build left, on, beside a lane centering that was never stored: nothing. This build runs
     # nothing for the leftover, and a device that had Blendful on has not chosen lane centering
     leave(params, True)
-    assert stored(params) == (True, False) and selection(params) == NONE and not centering_selected(params) and not held_off(params)
+    assert stored(params) == (True, None) and selection(params) == NONE and not centering_selected(params) and not held_off(params)
     # Both stored on, where an earlier build ran neither: neither here. Nothing is rewritten to settle it by a read
     store_tuning(params)  # as every start leaves them: lane centering is on in a pair only beside all seven of its own settings
     store_centering(params, True)
@@ -194,8 +197,19 @@ class TestSettings(OpenpilotTestCase):
     # the record without the switch selects nothing, and a switch that is off is off whatever is beside it
     params.put_bool(CENTERING_KEY, False, block=True)
     assert stored(params) == (False, False) and not centering_selected(params)
-    params.remove(CENTERING_KEY)
-    assert stored(params) == (False, False) and not centering_selected(params)
+    assert lane_correction.centering_choice(stored(params)) == (False, True), "stored off: the one thing that is eased out"
+    # review finding: a switch that is not there read as off, the same as one somebody stored off, so what lane
+    # centering was adding was eased out when its switch went missing. It selects nothing, and it is no stored off
+    for record in (True, None):
+      with self.subTest(switch="not there", record=record):
+        record_choice(params, record)
+        params.remove(CENTERING_KEY)
+        assert reading(params) == Reading(False, False, record is True, False, missing=True)
+        assert stored(params) == (False, None) and not centering_selected(params) and selection(params) == NONE
+        assert lane_correction.centering_choice(stored(params)) == (False, False), "taken out at once, not eased out"
+        assert lane_correction.Selection(params, 100, 0.0).pair == (False, None)
+        params.put_bool(CENTERING_KEY, False, block=True)
+        assert reading(params) == Reading(False, False, record is True, False) and stored(params) == (False, False)
 
   def test_held_off_selects_nothing_whatever_else_is_stored(self):
     params = Params()
@@ -479,12 +493,18 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         self._store(retired, centering)
         assert os.path.lexists(os.path.join(values_folder(params), RETIRED_KEY)) != (retired is None)
         assert os.path.lexists(params.get_param_path(CENTERING_KEY)) != (centering is None)
-        expected = (False if retired is None else retired, False if centering is None else centering)
+        # a leftover that is not there is off: nothing an earlier build left. A switch that is not there is not
+        # on, and it is no stored off either: None in the pair a steering process acts on, False for a screen
+        expected = (False if retired is None else retired, centering)
         assert stored(params) == expected == lane_correction.snapshot(params)
         assert selection(params) == selected(*expected)
         assert centering_selected(params) == (centering is True and not retired), "only by its own stored on"
+        held = lane_correction.configuration(params)
+        assert held is not None and held.pair == (expected[0], False if centering is None else centering), "as a screen shows it"
+        assert held.read.missing is (centering is None)
     self._store(None, None)
-    assert stored(params) == (False, False) and selection(params) == NONE, "a fresh install: nothing"
+    assert stored(params) == (False, None) and selection(params) == NONE, "a fresh install: nothing"
+    assert lane_correction.centering_choice(stored(params)) == (False, False), "and nothing stored off"
 
     # not even off is taken when the folder the values are in could not be opened: nothing says the files are not there
     values = values_folder(params)
@@ -499,10 +519,10 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
       os.unlink(values)
     finally:
       os.rename(values + ".away", values)
-    assert stored(params) == (False, False)
+    assert stored(params) == (False, None)
 
-    # Never stored is off whatever is declared, or was declared by the build that last ran: no default, of this
-    # build or of another, turns lane centering on, and none stands in for the leftover
+    # Never stored is not on whatever is declared, or was declared by the build that last ran: no default, of this
+    # build or of another, turns lane centering on, none stands in for the leftover, and none makes a stored off
     class Declares:
       def __init__(self, declares):
         self.declares = declares
@@ -519,7 +539,7 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         return self.declares
 
     for declares in (None, True, b"1", "1", 1, 0, False, OSError("no defaults to be had")):
-      assert stored(Declares(declares)) == (False, False) and selection(Declares(declares)) == NONE, declares
+      assert stored(Declares(declares)) == (False, None) and selection(Declares(declares)) == NONE, declares
       assert not centering_selected(Declares(declares))
     params.put_bool(CENTERING_KEY, True, block=True)
     assert stored(Declares(False)) == (False, None) and not centering_selected(Declares(False)), "stored on by itself is no choice"
@@ -652,7 +672,7 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
          mock.patch.object(lane_correction, "configuration", side_effect=asked), mock.patch.object(lane_correction, "_read", side_effect=asked):
       for _ in range(10):
         chosen.frame(0.0)  # with nothing owed a frame does not go to the store at all
-    self._store(True, True)
+    self._store(False, False)
     assert chosen.pair == (False, True), "between refreshes it is the pair it read"
 
     with store_busy(params):
@@ -669,12 +689,13 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         assert chosen.pair == (None, None)
       assert time.monotonic() - start < 0.5, "and none of that waited for the store"
     chosen.frame(0.0)
-    assert chosen.pair == (True, True) and chosen.owed == 0, "the first frame the store can be read on"
+    assert chosen.pair == (False, False) and chosen.owed == 0, "the first frame the store can be read on"
 
-    # a refresh that comes round again while a pair is still owed does not start the count over: it is one more miss
+    # a refresh that comes round again while a pair is still owed does not start the count over: it is one more miss.
+    # A store that was busy, however long, is no loss of the choice: turned on again, it is read as on
     self._store(False, True)
     chosen.ask(0.0)
-    assert chosen.pair == (False, True)
+    assert chosen.pair == (False, True) and not chosen.lost
     with store_busy(params):
       chosen.ask(0.0)
       chosen.frame(0.0)
@@ -684,6 +705,9 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
       assert chosen.pair == (False, True) and chosen.owed == 5
       chosen.frame(0.0)
       assert chosen.pair == (None, None)
+    # and the store unchanged behind all that: the same choice, read as soon as it can be, with nothing lost
+    chosen.frame(0.0)
+    assert chosen.pair == (False, True) and chosen.owed == 0 and not chosen.lost
 
     # a process that starts while a write is in progress has nothing selected, and reads the pair once it can
     with store_busy(params):
@@ -803,10 +827,16 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
           assert chosen.owed == 0 and chosen.pair != (False, True) and selected(*chosen.pair) == NONE
           assert lane_correction.centering_choice(chosen.pair) == (False, False), "and not a plain off that is eased out"
           assert selection(params) == NONE and not centering_selected(params)
+          assert chosen.lost, "an answer, and not a store that is busy: the choice was read as not whole"
         finally:
           mend()
-        chosen.ask(2.0)
-        assert chosen.pair == (False, True)
+        # review finding: with what was wrong put right again, the next refresh selected lane centering as if
+        # nothing had been. Nobody chose it again, parked: this process selects nothing from the first such reading on
+        assert centering_selected(params), "the store reads as the whole choice again"
+        for later in (2.0, 3.0):
+          chosen.ask(later)
+          assert chosen.owed == 0 and chosen.lost and chosen.own is None and selected(*chosen.pair) == NONE
+          assert lane_correction.centering_choice(chosen.pair) == (False, False), "neither on nor a stored off"
 
   def test_the_clock_is_recorded_in_a_replay_and_the_one_that_only_runs_forward_on_the_road(self):
     assert lane_correction.REPLAY == ("REPLAY" in os.environ)

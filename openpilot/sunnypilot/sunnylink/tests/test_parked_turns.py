@@ -332,8 +332,8 @@ class TestABackupThatStopsPartWay(Device):
     assert self.a_start() == TURNED_OFF and stored(self.params) == (False, False)
 
   def test_a_request_that_turns_it_off_stores_that_before_its_settings(self):
-    # a remote request that holds settings of lane centering and its switch as off, in that order, and stops at one
-    # of the settings: off is not lost with what came after
+    # a remote request that holds another setting, settings of lane centering and its switch as off, in that order,
+    # and stops at one of the settings: off is not lost with what came after. It was stored before all of them
     self.device(True)
     real, written = Params.put, []
 
@@ -342,12 +342,61 @@ class TestABackupThatStopsPartWay(Device):
         real(params, key, value, block)
 
     with mock.patch.object(Params, "put", put), \
-         self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {DEADBAND} could not be stored; saved: IsMetric, {CENTERING_KEY}, {GAIN}; " +
+         self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {DEADBAND} could not be stored; saved: {CENTERING_KEY}, IsMetric, {GAIN}; " +
                                                     f"not saved from {DEADBAND} on"):
       parked_only.write_guarded({"IsMetric": True, GAIN: 0.8, DEADBAND: 0.1, CENTERING_KEY: False}, self.params, schema_rules(), "test", written,
                                 device=just_parked)
-    assert written == ["IsMetric", CENTERING_KEY, GAIN] and self.held() == {CENTERING_KEY: False, **OWN, GAIN: 0.8}
+    assert written == [CENTERING_KEY, "IsMetric", GAIN] and self.held() == {CENTERING_KEY: False, **OWN, GAIN: 0.8}
     self.off_and_stays_off()
+
+  def test_off_is_stored_before_anything_else_a_request_holds(self):
+    # review finding: off was moved in front of lane centering's own settings only. A setting that has nothing to
+    # do with lane centering still stood before it, and its write is time in which a drive can start or another
+    # writer can turn lane centering on. The off asked for while parked was then refused before it was tried, or
+    # stored over a choice made after the request, and lane centering was left on behind a request that said off
+    real = Params.put
+    for meanwhile in ("a drive starts", "another writer turns it on", "nothing"):
+      for behind in ({"IsMetric": True}, {"IsMetric": True, "LongitudinalPersonality": 2}, {"IsMetric": True, GAIN: 0.8}):
+        with self.subTest(meanwhile=meanwhile, behind=list(behind)):
+          self.device(True)
+          self.params.remove("IsMetric")
+          written, state, seen, others = [], [just_parked()], [], []
+
+          def put(params, key, value, block=False, meanwhile=meanwhile, state=state, seen=seen, others=others):
+            seen.append((key, self.params.get(CENTERING_KEY), self.params.get(CHOICE_KEY)))
+            real(params, key, value, block)
+            if key == "IsMetric" and meanwhile == "a drive starts":
+              state[0] = (True, 0.0)
+            elif key == "IsMetric" and meanwhile == "another writer turns it on":
+              with no_patience():
+                others.append(turn_on(Params(), PARKED))  # a choice made after the off, by somebody else, parked
+
+          request = {**behind, CENTERING_KEY: False}  # off last, as a page or a backup may hold it
+          refused = None
+          with mock.patch.object(Params, "put", put):
+            try:
+              parked_only.write_guarded(dict(request), self.params, schema_rules(), "test", written, device=lambda state=state: state[0])
+            except RemoteWriteRefused as e:
+              refused = str(e)
+          # off was stored, read back and counted before the first of the others was handed to the store
+          assert written[0] == CENTERING_KEY and seen[0] == ("IsMetric", False, None), (written, seen)
+          assert self.params.get("IsMetric") is True
+          if meanwhile == "another writer turns it on" and GAIN not in behind:
+            # after the off, so it stands: the request's off was not stored over a choice made after it
+            assert others == [CONFIRMED] and refused is None and centering_selected(self.params) and written == list(request)[-1:] + list(behind)
+          else:
+            # with a setting of lane centering still to store, the request has the writers' turn until that is
+            # stored, and nobody turns lane centering on in the middle of it
+            assert others == ([REJECTED] if meanwhile == "another writer turns it on" else [])
+            assert stored(self.params) == (False, False) and self.params.get(CHOICE_KEY) is None and not centering_selected(self.params)
+            if meanwhile == "a drive starts" and GAIN in behind:
+              # what still needs the car parked is stopped there, and off is not among what was not saved
+              assert refused is not None and f"saved: {CENTERING_KEY}, IsMetric; not saved from {GAIN} on" in refused, refused
+              assert self.params.get(GAIN) == OWN[GAIN]
+            else:
+              assert refused is None and written == list(request)[-1:] + list(behind)
+              assert GAIN not in behind or self.params.get(GAIN) == 0.8
+            self.off_and_stays_off()
 
 
 class TestARequestThatTurnsItOnWithSettings(Device):

@@ -237,10 +237,11 @@ class TestRivPilotMigration(OpenpilotTestCase):
         self.state.unlink(missing_ok=True)
         if known:
           self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
-        # before the first start: not stored, read as off by the store and by the steering processes alike
+        # before the first start: not stored. Read as off by the store, and by the steering processes as not on and
+        # as no stored off either, which only a switch somebody stored off is
         assert self.lane() == {} and self.params.get("LaneCenteringEnabled") is None
         assert self.params.get("LaneCenteringEnabled", return_default=True) is False and not self.params.get_bool("LaneCenteringEnabled")
-        assert self.selects() == ((False, False), "none")
+        assert self.selects() == ((False, None), "none")
         for _ in range(2):
           self.start()
           assert self.lane() == LANE_DEFAULTS
@@ -431,7 +432,7 @@ class TestRivPilotMigration(OpenpilotTestCase):
           if stored is not None:
             self.seed(LaneCenteringEnabled=stored.decode())
           self.left(b"1")
-          assert self.selects() == ((True, False), "none")
+          assert self.selects() == ((True, False if stored == b"0" else None), "none")
           for _ in range(3):
             self.start()
             assert self.lane() == (LANE_CHOSEN if whole else LANE_DEFAULTS) | {"LaneCenteringEnabled": b"0"}
@@ -470,7 +471,7 @@ class TestRivPilotMigration(OpenpilotTestCase):
         assert self.lane() == {}
         if not forward:
           self.params.remove("RivPilotSettingsMigrated")
-        assert self.selects() == ((False, False), "none"), "off before the start has stored anything"
+        assert self.selects() == ((False, None), "none"), "nothing selected before the start has stored anything"
         self.start()
         assert self.lane() == LANE_DEFAULTS and self.lane()["LaneCenteringEnabled"] == b"0"
         assert self.selects() == ((False, False), "none")
