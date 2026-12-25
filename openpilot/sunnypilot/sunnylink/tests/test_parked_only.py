@@ -296,11 +296,12 @@ class TestOneLaneCorrection(OpenpilotTestCase):
         put_file(params, key, held)
         assert both({turned_on: True}, params, rivian), (key, held)
         assert not both({turned_on: False}, params, rivian)
-    # never stored: its declared default, lane centering on and Blendful off
-    for key, turned_on, default_on in (("Blendful", "LaneCenteringEnabled", False), ("LaneCenteringEnabled", "Blendful", True)):
+    # never stored: off, for either of them
+    for key, turned_on in (("Blendful", "LaneCenteringEnabled"), ("LaneCenteringEnabled", "Blendful")):
       params = Stored(False, False)
       put_file(params, key, None)
-      assert both({turned_on: True}, params, rivian) == default_on
+      assert not both({turned_on: True}, params, rivian)
+      assert both({"Blendful": True, "LaneCenteringEnabled": True}, params, rivian)
     # another car, or a device that has not met one: not judged. A car that cannot be read: judged as a Rivian
     for brand in ("toyota", "honda", "mock", ""):
       assert not both({"Blendful": True}, Stored(False, True), Inputs(capabilities={"brand": brand}))

@@ -4,7 +4,8 @@ The driving model plans a path that tends to follow wherever the truck already i
 a truck that starts off to one side can stay there. Lane centering closes that loop. It reads the
 two lane lines the model sees, works out how far the truck sits from the middle between them, and
 adds a small steering correction toward the middle. It is ported from AdventurePilot, where
-RivPilot's earlier builds ran it, and it is on by default on a Rivian. Other cars never run it.
+RivPilot's earlier builds ran it. It runs on a Rivian only, and only where it has been turned on:
+the switch is off until you turn it on while parked. Other cars never run it.
 
 It is a correction, not a second steering system. It is added to the model's steering request
 before every limit: the planner's lateral jerk and lateral acceleration limits, the car port's own
@@ -82,8 +83,21 @@ same steering frame. On a Rivian that never happens:
   when it is exactly `0`. A value that is empty, holds anything else, or cannot be read is neither,
   and is never taken for a default or for off: neither feature runs. Only a save in progress is
   waited out as above. A store that cannot be read is an answer at once. A setting that was never
-  stored counts as its default, lane centering on and Blendful off, and only when the stored values
+  stored counts as off, lane centering and Blendful alike, and only when the stored values
   themselves could be opened and that setting is simply not among them.
+- **On only where it was turned on.** Lane centering runs only where its stored value is exactly
+  on, and the only things that store that are a settings screen, Sunnylink and a backup being put
+  back, each of which checks that the truck is parked. No default turns it on: where no value is
+  stored it is off, and that does not depend on what any build declares as its default. A stored
+  value can go missing without anyone choosing that. A build that does not have the setting
+  deletes it when it starts, so an update from such a build, or going back to one and forward
+  again, leaves nothing stored. RivPilot then starts with lane centering off and stores off, with
+  the archive of earlier settings left unread, and it stays off until you turn it on again while
+  parked. An empty value, which a write cut short can leave, is stored as off at the next start
+  too. Any other value that is not a plain on or off is left as it is: neither feature runs, both
+  screens show lane centering off, and turning it on while parked stores a plain on. Choosing the
+  setting is not the same as steering with it: everything under [When it acts](#when-it-acts)
+  still decides, frame by frame, whether anything is added.
 - **Chosen while parked.** On a Rivian both switches can be changed only while parked. A switch that
   is on can always be turned off. One that is off can be turned on only while the other is off: turn
   the other off first. This holds on both device screens and for Sunnylink, which refuses a remote
@@ -166,10 +180,14 @@ and each such request has one setting in hand at most. Reading the pair as one d
 order. It covers every change saved through the settings store. A file written into the store's
 folder by hand is not such a change. The check on every steering frame holds either way.
 
-**If you had Blendful on before updating to a build with lane centering:** lane centering is on by
-default, so both are now stored on and neither runs. Both settings screens show this. Turn off the
-one you do not want. Nothing is changed for you, and a restored backup that holds both on is put
-back as it is, with the same result.
+**If you had Blendful on before updating to a build with lane centering:** lane centering starts
+off, so Blendful goes on running as it did, and lane centering cannot be turned on until Blendful
+is turned off. The same holds after going back to a build without lane centering and forward again
+with Blendful stored on: that build keeps Blendful's stored value and deletes lane centering's, so
+afterwards Blendful runs, also where both had been on before and neither ran. If both are stored
+on, from values an earlier build left or a restored backup, neither runs. Both settings screens
+show this. Turn off the one you do not want. Nothing is changed for you, and a restored backup
+that holds both on is put back as it is, with the same result.
 
 Other cars are not affected. Lane centering never runs there and Blendful follows its own setting,
 which can still be changed while driving.
@@ -181,7 +199,7 @@ through Sunnylink.
 
 | Setting | Default | Meaning |
 |---|---|---|
-| Lane Centering | On | The whole feature. Off returns steering to the model's request alone. Runs only while Blendful is off, and cannot be turned on while Blendful is on. |
+| Lane Centering | Off | The whole feature. Off returns steering to the model's request alone. Runs only while Blendful is off, and cannot be turned on while Blendful is on. |
 | Centering Strength | 0.60 | Share of the computed correction that is applied. |
 | Close Enough To Center | 2 cm | Distance from the middle inside which nothing is added. |
 | Let the Model Sit Off Center | 1.0 | How far a confident model may override centering on a straight road. 0 never gives way. Has no effect in a curve or in One-Line Mode. |
@@ -189,21 +207,31 @@ through Sunnylink.
 | One-Line Mode | Off | Where only one line is visible, keep a set distance from it instead. It only ever steers away from that line, and only as far as the other side of the road leaves room. What it adds is taken away at once, not faded, when it stops acting. |
 | One-Line Mode distances | 1.5 m | How far One-Line Mode stays from an edge line, and from a center or lane line. |
 
-The defaults match what RivPilot's earlier builds ran. A stored value that is not a finite number
-is read as the setting's default.
+The tuning defaults match what RivPilot's earlier builds ran. The switch does not: those builds
+ran lane centering unless it was turned off, and here it is off until it is turned on. A stored
+tuning value that is not a finite number is read as the setting's default.
 
 What carries over from an earlier build depends on which build the truck ran last:
 
-- Updated straight from a RivPilot or AdventurePilot build that had lane centering: the on/off
-  choice and the tuning values are kept.
-- Updated from an earlier RivPilot 1.0 build: nothing carries over. Those builds had no lane
-  centering and removed its stored values the first time they started, so this build starts from
-  the defaults above, with lane centering on even if you had turned it off. The values from before
-  are still in `/data/params/d.rivpilot-v1.json`, the archive the first migration saved, but they
-  are not put back from it. Check the settings after updating.
+- Updated straight from a RivPilot or AdventurePilot build that had lane centering: what is
+  stored is kept, the switch on or off and the tuning values beside it. A switch found stored on
+  stays on whether you turned it on or that build stored it as its own default: the two cannot be
+  told apart afterwards. Check the switch after updating.
+- Updated from a RivPilot 1.0 build without lane centering, or returned to this build after going
+  back to one: nothing carries over. Those builds remove the stored values when they start, so
+  this build starts with lane centering off and the tuning at the defaults above, also if you had
+  it on before. The values the first migration found are still in
+  `/data/params/d.rivpilot-v1.json`, the archive it saved, but nothing is put back from it, and it
+  never held anything set on this build. Turn lane centering on again while parked if you want
+  it, and set the tuning again.
+- Going back to an earlier build that had lane centering on by default is outside what this
+  build controls: that build stores on where it finds no value, and this build keeps what it
+  finds stored.
 
 ## Differences from AdventurePilot
 
+- Off until it is turned on, and off again wherever its stored value has gone missing.
+  AdventurePilot ran it by default.
 - Runs on a Rivian only, and every setting is parked-only. AdventurePilot let strength and
   deadband change while driving.
 - No on-screen indicator and no logged telemetry. AdventurePilot published the correction in a

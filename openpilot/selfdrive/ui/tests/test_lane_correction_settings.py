@@ -355,9 +355,114 @@ class Screens(OpenpilotTestCase):
 
 
 class TestLaneCorrectionSettings(Screens):
-  def test_defaults_select_lane_centering_and_lock_blendful(self):
+  def open_on(self, small, blendful, centering):
+    """A screen opened on a store whose lane centering file holds exactly `centering`. None is no file at all: a
+    switch never stored, which is also how a start finds it after a build without the setting has deleted it."""
+    self.params.put_bool(BLENDFUL, blendful, block=True)
+    put_file(self.params, CENTERING, centering)
+    screen = Screen(small)
+    screen.update()
+    return screen
+
+  def held(self, key=CENTERING):
+    """Exactly what that switch's own file holds, or None for no file."""
+    path = self.params.get_param_path(key)
+    if not os.path.lexists(path):
+      return None
+    with open(path, "rb") as f:
+      return f.read()
+
+  def test_defaults_select_neither(self):
+    # As the manager stores them at a start that found nothing stored: both off. Neither runs, both switches show
+    # off, and either can be turned on. Looking at the screens stores nothing
+    assert self.params.get_default_value(BLENDFUL) is False and self.params.get_default_value(CENTERING) is False
     for small in (False, True):
-      screen = self.screen(small)
+      with self.subTest(small=small):
+        screen = self.screen(small)
+        assert self.stored() == (False, False) and core.selection(self.params) == core.NONE
+        assert not screen.shown(CENTERING) and screen.enabled(CENTERING)
+        assert not screen.shown(BLENDFUL) and screen.enabled(BLENDFUL)
+        for _ in range(3):
+          screen.update()
+        assert self.held() == b"0" and self.held(BLENDFUL) == b"0" and screen.store.writes == []
+        screen.press(CENTERING)  # the driver's own press, parked: the one thing a screen turns it on by
+        assert self.held() == b"1" and screen.shown(CENTERING) and core.selection(self.params) == core.CENTERING
+
+  def test_lane_centering_never_stored_is_off_until_pressed_on_while_parked(self):
+    # No file at all. Shown off, nothing selected, and nothing a screen does stores it but a press that turns it
+    # on, made while parked: not opening the screen, not redrawing it, not a touch while driving, and not a touch
+    # the store's own parked record does not bear out
+    for small in (False, True):
+      with self.subTest(small=small):
+        screen = self.open_on(small, False, None)
+        assert not screen.shown(CENTERING) and not lane_correction.stored_on(CENTERING)
+        assert core.stored(self.params) == (False, False) and core.selection(self.params) == core.NONE
+        assert screen.enabled(CENTERING) and screen.enabled(BLENDFUL) and not screen.shown(BLENDFUL)
+        for key in (BLENDFUL, CENTERING):
+          assert "first" not in screen.text(key).lower() and "both on" not in screen.text(key).lower()
+        for _ in range(3):
+          screen.update()
+        assert self.held() is None and screen.store.writes == []
+        with patch.object(self.ui_state, "started", True):  # driving: locked, and a touch that gets through stores nothing
+          screen.update()
+          assert not screen.enabled(CENTERING)
+          screen.press(CENTERING)
+          screen.press(CENTERING, force=True)
+          assert self.held() is None and not screen.shown(CENTERING)
+        screen.update()
+        self.params.put_bool("IsOffroad", False, block=True)  # the manager has recorded a drive: nothing is stored
+        screen.press(CENTERING, force=True)
+        assert self.held() is None and not screen.shown(CENTERING) and core.selection(self.params) == core.NONE
+        self.params.put_bool("IsOffroad", True, block=True)
+        screen.press(CENTERING)  # parked
+        assert self.held() == b"1" and screen.shown(CENTERING)
+        assert core.stored(self.params) == (False, True) and core.selection(self.params) == core.CENTERING
+        assert not screen.enabled(BLENDFUL) and "lane centering first" in screen.text(BLENDFUL).lower()
+        screen.press(CENTERING)  # and off again is stored as off, not removed
+        assert self.held() == b"0" and not screen.shown(CENTERING) and core.selection(self.params) == core.NONE
+
+  def test_blendful_stored_on_beside_lane_centering_never_stored(self):
+    # Blendful is the one stored on, and runs. Lane centering shows off and is locked like one stored off beside
+    # it: it is not turned on by a touch, and turning Blendful off does not turn it on either
+    for small in (False, True):
+      with self.subTest(small=small):
+        screen = self.open_on(small, True, None)
+        assert core.stored(self.params) == (True, False) and core.selection(self.params) == core.BLENDFUL
+        assert screen.shown(BLENDFUL) and screen.enabled(BLENDFUL)
+        assert not screen.shown(CENTERING) and not screen.enabled(CENTERING)
+        assert "blendful first" in screen.text(CENTERING).lower() and "both on" not in screen.text(CENTERING).lower()
+        screen.press(CENTERING)
+        screen.press(CENTERING, force=True)
+        assert self.held() is None and self.held(BLENDFUL) == b"1"
+        screen.press(BLENDFUL)
+        assert self.held(BLENDFUL) == b"0" and self.held() is None, "turning Blendful off stores nothing for lane centering"
+        assert core.selection(self.params) == core.NONE and not screen.shown(CENTERING) and screen.enabled(CENTERING)
+
+  def test_lane_centering_that_is_not_a_plain_on_shows_off_and_is_turned_on_only_by_a_press(self):
+    # Empty, as a write cut short leaves it, or anything else that is not exactly on or off: not on, shown off, and
+    # nothing runs. A press while parked stores a plain on. Nothing else stores anything
+    for small in (False, True):
+      for held in (b"", b"2", b"1\n", b"11", b"true"):
+        with self.subTest(small=small, held=held):
+          screen = self.open_on(small, False, held)
+          assert not screen.shown(CENTERING) and not lane_correction.stored_on(CENTERING)
+          assert core.stored(self.params) == (False, None) and core.selection(self.params) == core.NONE
+          assert not screen.enabled(BLENDFUL), "Blendful is not turned on beside a switch nobody can read"
+          for _ in range(3):
+            screen.update()
+          assert self.held() == held and screen.store.writes == [], "showing it stores nothing"
+          with patch.object(self.ui_state, "started", True):
+            screen.update()
+            screen.press(CENTERING, force=True)
+            assert self.held() == held and not screen.shown(CENTERING)
+          screen.update()
+          assert self.held() == held and screen.enabled(CENTERING)
+          screen.press(CENTERING)
+          assert self.held() == b"1" and screen.shown(CENTERING) and core.selection(self.params) == core.CENTERING
+
+  def test_lane_centering_on_locks_blendful(self):
+    for small in (False, True):
+      screen = self.screen(small, False, True)
       assert self.stored() == (False, True)
       assert screen.shown(CENTERING) and screen.enabled(CENTERING)
       assert not screen.shown(BLENDFUL) and not screen.enabled(BLENDFUL)
@@ -369,7 +474,7 @@ class TestLaneCorrectionSettings(Screens):
 
   def test_choosing_the_other_one_takes_two_presses_by_the_driver(self):
     for small in (False, True):
-      screen = self.screen(small)
+      screen = self.screen(small, False, True)
       screen.press(CENTERING)
       assert self.stored() == (False, False)
       assert screen.enabled(BLENDFUL) and screen.enabled(CENTERING)
@@ -442,7 +547,7 @@ class TestLaneCorrectionSettings(Screens):
         assert not lane_correction.presses.busy(), "nothing was handed over to be stored"
 
   def test_a_switch_whose_stored_value_is_not_a_plain_on_or_off_locks_the_other(self):
-    # The store gives a value it cannot read as its default, or as off. Off would let the other be turned on
+    # The store gives a value it cannot read as its default, which is off. Off would let the other be turned on
     for small in (False, True):
       for key in (BLENDFUL, CENTERING):
         for spoil in (lambda key: put_folder(self.params, key), lambda key: put_file(self.params, key, b""),
@@ -460,12 +565,12 @@ class TestLaneCorrectionSettings(Screens):
             put_file(self.params, key, b"0")
 
   def test_another_car_is_as_before(self):
-    # lane centering is not shown there and its stored value, on by default, does not lock Blendful
+    # lane centering is not shown there and its stored value, here on, does not lock Blendful
     for small in (False, True):
       for offroad in (True, False):
         with self.subTest(small=small, offroad=offroad):
           self.car(brand="toyota", offroad=offroad, tinygrad=True)
-          screen = self.screen(small)
+          screen = self.screen(small, False, True)
           assert not screen.shown(BLENDFUL) and screen.enabled(BLENDFUL)
           assert "lane centering" not in screen.text(BLENDFUL).lower() and "parked" not in screen.text(BLENDFUL).lower()
           screen.press(BLENDFUL)

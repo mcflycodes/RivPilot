@@ -19,7 +19,15 @@ holds while it changes any value, so no write of either setting, by any writer, 
 pair put together from two moments could be one that was never stored, and select a correction nobody chose.
 Each is read from its own file and counts as on or off only when that file holds exactly that. A file that
 cannot be read, or holds anything else, is not known, which selects nothing: it is never taken for the default,
-as the store itself takes it. Only a switch that was never stored counts as its declared default.
+as the store itself takes it. Only a switch that was never stored counts as something it does not hold, and that
+is off, for both of them: Blendful by its declared default, lane centering whatever is declared for it.
+
+Lane centering is on only where it was turned on. Nothing but a stored value of exactly on selects it, and the
+only things that store one are the writers below, each of which asks that the car is parked: a screen, a remote
+write, a backup being put back. A switch that is missing is not a choice, and neither is what an earlier build
+ran by default. Stored values go missing without anyone choosing that: a build that does not have the setting
+deletes it when it starts, and going back to one and forward again leaves nothing stored. What is found then is
+off, here and in the default the manager stores at the next start, until it is turned on again, parked.
 
 The two steering processes never wait for that lock. While a write is in progress the pair read last stands,
 for a second at most on the clock of the process's own cycle, or the same in frames if that comes first
@@ -39,7 +47,7 @@ take.
 Whether a write can land during a read at all. The pair is read for steering only by controlsd and the model
 process, which run only during a drive. Every writer this tree has checks that the car is parked right before
 each write of either setting: the screens, a remote write, a backup being put back (sunnylink/parked_only.py), and
-the manager sets a missing value to its default before any drive. So a write reaches a running reader only when
+the manager sets a missing value to its default, off for both, before any drive. So a write reaches a running reader only when
 its check passed while parked and the write itself was held up past the start of the drive, and each such
 operation has one write in flight at most: several writes inside one read would take as many operations, all
 held up at once. Nothing here leans on that. The pair is one moment's whatever is written, by however many
@@ -170,14 +178,23 @@ def _file(values: int, key: str) -> bool | str:
   return True if held == b"1" else False if held == b"0" else _NOT_PLAIN
 
 
+def never_stored(params, key: str) -> bool | None:
+  """What a switch that was never stored counts as. Lane centering: off, and not by its declared default, so
+  that no default declared for it, here or by another build, can turn it on. It runs only where it is stored
+  on. Blendful: its declared default, which is off."""
+  if key == CENTERING_KEY:
+    return False
+  return _declared(params, key)
+
+
 def _switch(params, values: int, key: str) -> bool | None:
   """One switch, from its own file in the opened folder of values. On is a regular file that holds exactly 1,
-  off one that holds exactly 0. A file that is not there, in a folder that was opened, is a switch never stored:
-  its declared default. Anything else is not known, and never taken for a default: a file that cannot be opened
-  or read, a link, a folder, an empty file, any other contents."""
+  off one that holds exactly 0. A file that is not there, in a folder that was opened, is a switch never stored
+  (never_stored): off, for lane centering. Anything else is not known, and never taken for a default or for
+  off: a file that cannot be opened or read, a link, a folder, an empty file, any other contents."""
   held = _file(values, key)
   if held is _ABSENT:
-    return _declared(params, key)
+    return never_stored(params, key)
   return held if isinstance(held, bool) else None
 
 

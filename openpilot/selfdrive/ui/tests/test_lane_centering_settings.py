@@ -55,7 +55,7 @@ class TestLaneCenteringSettings(OpenpilotTestCase):
 
     layout = steering.SteeringLayout()
     rows = (layout._lane_centering_toggle, layout._lane_centering_settings_button, layout._lane_centering_separator)
-    assert layout._lane_centering_toggle.action_item.get_state(), "on by default"
+    assert not layout._lane_centering_toggle.action_item.get_state(), "off until it is turned on"
     for brand, shown in (("rivian", True), ("toyota", False), (None, False)):
       for offroad in (True, False):
         with self.subTest(brand=brand, offroad=offroad), \
@@ -88,7 +88,7 @@ class TestLaneCenteringSettings(OpenpilotTestCase):
 
     layout = driving.DrivingLayoutMici()
     toggle = dict(layout._refresh_toggles)["LaneCenteringEnabled"]
-    assert toggle._checked, "on by default"
+    assert not toggle._checked, "off until it is turned on"
     for brand, shown in (("rivian", True), ("toyota", False), (None, False)):
       for offroad in (True, False):
         with self.subTest(brand=brand, offroad=offroad), \

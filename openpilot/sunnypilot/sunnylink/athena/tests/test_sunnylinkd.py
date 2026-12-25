@@ -360,14 +360,29 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
         assert self._stored() == stored, "nothing saved, and the other one not turned off"
         assert self.params.get("ParamsVersion") is None
 
-  def test_an_untouched_setting_is_read_as_its_default(self):
-    # a device that never stored lane centering has it on by default
+  def test_lane_centering_never_stored_is_off(self):
+    # A device that never stored lane centering, or whose stored value a build without the setting deleted, has
+    # it off. Blendful is saved beside it like beside one stored off, and nothing stores lane centering for that
     self._car("rivian")
     self.params.remove("LaneCenteringEnabled")
     self.params.put_bool("Blendful", False, block=True)
-    with self.assertRaises(RemoteWriteRefused):
-      self._save(Blendful=True)
-    assert self.params.get("Blendful") is False and self.params.get("LaneCenteringEnabled") is None
+    self._save(Blendful=True)
+    assert self.params.get("Blendful") is True and self.params.get("LaneCenteringEnabled") is None
+    assert lane_correction.stored(self.params) == (True, False) and lane_correction.selection(self.params) == lane_correction.BLENDFUL
+    # lane centering is then turned on only by a request that says so, and not beside Blendful
+    with self.assertRaisesRegex(RemoteWriteRefused, "only one of Blendful and Lane Centering"):
+      self._save(LaneCenteringEnabled=True)
+    assert self.params.get("LaneCenteringEnabled") is None
+    self._save(Blendful=False)
+    assert self.params.get("LaneCenteringEnabled") is None and lane_correction.selection(self.params) == lane_correction.NONE
+    # and only while parked: with a drive started nothing is stored
+    self.device[0] = (True, 0.0)
+    with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled"):
+      self._save(LaneCenteringEnabled=True)
+    assert self.params.get("LaneCenteringEnabled") is None and lane_correction.selection(self.params) == lane_correction.NONE
+    self.device[0] = (False, 0.0)
+    self._save(LaneCenteringEnabled=True)
+    assert self.params.get("LaneCenteringEnabled") is True and lane_correction.selection(self.params) == lane_correction.CENTERING
 
   def test_choosing_the_other_one(self):
     self._car("rivian")
@@ -476,7 +491,7 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     assert self.params.get("LongitudinalPersonality") == 2
 
   def test_another_car_is_as_before(self):
-    # lane centering never runs there, and its stored value, on by default, does not hold Blendful back
+    # lane centering never runs there, and its stored value, on here, does not hold Blendful back
     for brand in ("toyota", "honda"):
       self._car(brand, this_drive=True)
       for onroad in (False, True):

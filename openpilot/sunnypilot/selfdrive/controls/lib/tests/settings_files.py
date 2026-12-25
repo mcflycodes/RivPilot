@@ -12,7 +12,7 @@ import time
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS
 
-DEFAULTS = {BLENDFUL_KEY: False, CENTERING_KEY: True}  # as declared in common/params_keys.h
+DEFAULTS = {BLENDFUL_KEY: False, CENTERING_KEY: False}  # as declared in common/params_keys.h: neither is on until it is turned on
 
 
 def values_folder(params) -> str:

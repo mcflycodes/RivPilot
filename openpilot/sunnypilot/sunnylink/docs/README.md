@@ -194,7 +194,8 @@ restore:
 - On a Rivian only one of `Blendful` and `LaneCenteringEnabled` runs, and both on runs neither (see
   [RIVIAN_LANE_CENTERING.md](../../../../docs/RIVIAN_LANE_CENTERING.md)). `saveParams` refuses, whole and before
   anything is written, a request that would leave both on: a value written, or stored where the request does not
-  write it, counts as on unless it is a plain off. It does not turn the other one off. Turning either off is
+  write it, counts as on unless it is a plain off. One that was never stored is off: lane centering is on only
+  where it was stored on, and a start stores off where it finds no value. It does not turn the other one off. Turning either off is
   always saved, whatever model is selected, and when one request turns one off and the other on, the off is
   written first. The one turned on is stored by `lane_correction.turn_on`, under a lock file beside the params
   store's own that the device's screens take for the same thing: the drive state and the other setting are read

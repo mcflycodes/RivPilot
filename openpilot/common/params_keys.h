@@ -259,10 +259,12 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LagdToggle", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"LagdToggleDelay", {PERSISTENT | BACKUP, FLOAT, "0.2"}},
     {"LagdValueCache", {PERSISTENT, FLOAT, "0.2"}},
-    // Lane centering, read on a Rivian only. Defaults are the values settled by road testing.
+    // Lane centering, read on a Rivian only. Tuning defaults are the values settled by road testing.
     {"LaneCenteringDeadband", {PERSISTENT | BACKUP, FLOAT, "0.02"}},  // m, how far off center is close enough
     {"LaneCenteringE2EAuthority", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // 0 = always center, 1 = defer to a confident model
-    {"LaneCenteringEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
+    // Off until somebody turns it on, parked. The manager stores this default wherever no value is stored, which is
+    // also what a start finds after a build without the setting has deleted it: it must never be on
+    {"LaneCenteringEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"LaneCenteringGain", {PERSISTENT | BACKUP, FLOAT, "0.60"}},  // fraction of the geometric demand applied
     {"LaneCenteringOffset", {PERSISTENT | BACKUP, FLOAT, "0.0"}},  // meters, positive is to the right
     {"LaneCenteringSingleLine", {PERSISTENT | BACKUP, BOOL, "0"}},  // keep clear of the one trusted line when the other is not trusted

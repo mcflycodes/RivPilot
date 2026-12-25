@@ -167,7 +167,7 @@ class TestCommandStatement(OpenpilotTestCase):
     assert all(s.modelDataV2SP.command.laneCorrection == "none" for s, _ in a)
 
   def test_another_car_runs_blendful_from_its_own_setting(self):
-    # lane centering never runs there, and its stored value, on by default, does not hold Blendful back
+    # lane centering never runs there, and its stored value, on or off, does not hold Blendful back
     for centering in (True, False):
       process = ModelProcess(TINYGRAD, brand="toyota", settings=Settings(blendful=True, centering=centering))
       frames = process.run(300, center=0.5)

@@ -1899,20 +1899,29 @@ class TestLaneCentering(unittest.TestCase):
         assert controller._selection.pair != (False, True)
         assert _update(controller, model) == 0.0 and controller.correction == 0.0 and not controller.active
 
-  def test_a_switch_never_stored_counts_as_its_declared_default(self):
-    # Only that: a file that is not there, in a folder of values that was opened. Lane centering is on by default
-    # and Blendful off, so a store that holds neither selects lane centering, as one that holds 1 and 0 does
-    for blendful, centering, selects in ((None, None, True), (None, b"1", True), (b"0", None, True), (None, b"0", False),
-                                         (b"1", None, False), (b"", None, False), (None, b"", False)):
+  def test_a_switch_never_stored_is_off(self):
+    # A file that is not there, in a folder of values that was opened: off, for both switches. So a store that
+    # holds neither selects nothing, and lane centering runs only where its own file holds exactly 1 beside a
+    # Blendful that is off, stored so or never stored
+    for blendful, centering, selects in ((None, None, False), (b"0", None, False), (b"1", None, False), (b"", None, False),
+                                         (None, b"0", False), (None, b"", False), (None, b"2", False), (None, b"1\n", False),
+                                         (None, b"1", True), (b"0", b"1", True), (b"1", b"1", False), (b"", b"1", False)):
       params = FakeParams()
       put_file(params, "Blendful", blendful)
       put_file(params, "LaneCenteringEnabled", centering)
-      assert LaneCenteringController(params).enabled is selects, (blendful, centering)
+      controller = LaneCenteringController(params)
+      assert controller.enabled is selects, (blendful, centering)
+      controller.get_params()  # and the same at every refresh of the settings
+      assert controller.enabled is selects, (blendful, centering)
 
-    class NoDefaults(FakeParams):
-      def get_default_value(self, key):
-        return None
+    # whatever default is declared for it, and where none is: never stored is not on
+    for declared in (True, False, None, b"1", 1):
+      class Declares(FakeParams):
+        def get_default_value(self, key, declared=declared):
+          return False if key == "Blendful" else declared
 
-    params = NoDefaults()
-    put_file(params, "LaneCenteringEnabled", None)
-    assert not LaneCenteringController(params).enabled, "a switch with no declared default and no file is not known"
+      params = Declares()
+      put_file(params, "LaneCenteringEnabled", None)
+      assert not LaneCenteringController(params).enabled, declared
+      put_file(params, "LaneCenteringEnabled", b"1")
+      assert LaneCenteringController(params).enabled, "stored on is on"

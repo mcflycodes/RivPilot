@@ -308,9 +308,9 @@ def stock(sm, frames=SETTLE, start=0.0):
 
 class TestControlsdLaneCentering(OpenpilotTestCase):
   def test_defaults(self):
-    # On, with the values settled by road testing, and nothing else enabled
+    # Off until it is turned on, parked. Its tuning is the values settled by road testing, and nothing else enabled
     params = Params()
-    assert params.get_default_value("LaneCenteringEnabled") is True
+    assert params.get_default_value("LaneCenteringEnabled") is False
     assert params.get_default_value("LaneCenteringGain") == DEFAULT_GAIN
     assert params.get_default_value("LaneCenteringDeadband") == 0.02
     assert params.get_default_value("LaneCenteringE2EAuthority") == 1.0
@@ -356,11 +356,46 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
     assert run(controls) == stock(sm)
     assert controls.lane_centering.correction == 0.0
 
-  def test_off_stays_off(self):
-    # The default is on, so a stored "off" is the driver's choice. It is read as off at start and at every refresh
-    # of the settings, and nothing in controlsd writes it back.
+  def test_never_stored_or_not_a_plain_on_is_stock(self):
+    # A truck whose lane centering switch is not stored, as a start finds it after a build without the setting has
+    # deleted it, or holds something that is not a plain on. Steered as the model sent it, from the first frame
+    # and at every refresh of the settings, with Blendful stored off or never stored either, and nothing in
+    # controlsd stores the switch
     params = Params()
-    assert params.get_default_value("LaneCenteringEnabled") is True
+    for blendful in (False, None):
+      for held in (None, b"", b"2", b"1\n", b"11", b"true", b"0"):
+        with self.subTest(blendful=blendful, held=held):
+          put_file(params, BLENDFUL_KEY, None if blendful is None else b"0")
+          put_file(params, "LaneCenteringEnabled", held)
+          controls, sm = make_controls()
+          set_model(sm, path_y=-0.3, command=0.0004)
+          assert not controls.lane_centering.enabled
+          assert run(controls) == stock(sm)
+          for _ in range(3):
+            controls._param_update_time = 0.0
+            controls.get_params_sp(controls.sm)
+            start = controls.desired_curvature
+            assert run(controls, 50) == stock(sm, 50, start)
+            assert not controls.lane_centering.enabled and not controls.lane_centering.active
+            assert controls.lane_centering.correction == 0.0
+          path = params.get_param_path("LaneCenteringEnabled")
+          if held is None:
+            assert not os.path.lexists(path), "nothing in controlsd stored it"
+          else:
+            with open(path, "rb") as f:
+              assert f.read() == held
+    # the same truck with the switch stored on is centered: only that differs
+    put_file(params, BLENDFUL_KEY, b"0")
+    put_file(params, "LaneCenteringEnabled", b"1")
+    controls, sm = make_controls()
+    set_model(sm, path_y=-0.3, command=0.0004)
+    assert controls.lane_centering.enabled and run(controls) != stock(sm) and controls.lane_centering.correction > 0.0
+
+  def test_off_stays_off(self):
+    # A stored "off" is read as off at start and at every refresh of the settings, and nothing in controlsd
+    # writes it back.
+    params = Params()
+    assert params.get_default_value("LaneCenteringEnabled") is False
     controls, sm = make_controls(LaneCenteringEnabled=False)
     set_model(sm, path_y=-0.3)
     for _ in range(3):
@@ -856,6 +891,11 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
 class TestCommandExclusion(OpenpilotTestCase):
   """Lane centering is added only to a command the model process has said holds nothing of Blendful: the exact
   command controlsd is about to steer to, named frame by frame. Everything else is steered as the model sent it."""
+
+  def setup_method(self):
+    # Every test here is about a truck with lane centering turned on: stored on, as turning it on while parked
+    # leaves it. It is not on anywhere it was not stored on (test_never_stored_or_not_a_plain_on_is_stock)
+    Params().put_bool("LaneCenteringEnabled", True, block=True)
 
   def offset(self, sm, **kwargs):
     set_model(sm, path_y=-0.3, command=0.0004, **kwargs)

@@ -138,18 +138,32 @@ class TestSettings(OpenpilotTestCase):
           assert selection(params) == NONE
 
   def test_the_real_store_with_its_declared_defaults(self):
-    # A fresh install: lane centering is declared on and Blendful off, so lane centering is the one selected
+    # A fresh install, or a store a build without lane centering has cleaned out: both are declared off, so nothing
+    # is selected. Lane centering is on only where it was turned on
     params = Params()
-    assert stored(params) == (False, True)
-    assert selection(params) == CENTERING
+    assert params.get_default_value(BLENDFUL_KEY) is False and params.get_default_value(CENTERING_KEY) is False
+    assert not os.path.lexists(params.get_param_path(CENTERING_KEY)) and not os.path.lexists(params.get_param_path(BLENDFUL_KEY))
+    assert stored(params) == (False, False)
+    assert selection(params) == NONE and not in_conflict(params)
+    assert not centering_selected(params) and not blendful_selected(params, "rivian")
+    # Blendful stored on beside a lane centering that was never stored: Blendful, as beside one stored off. A
+    # device that had Blendful on is not held up by a lane centering nobody turned on
     params.put_bool(BLENDFUL_KEY, True, block=True)
-    # A device that already had Blendful on meets the new lane centering default: both on, so neither, until the
-    # driver turns one off. Nothing is rewritten to settle it.
+    assert stored(params) == (True, False)
+    assert selection(params) == BLENDFUL and blendful_selected(params, "rivian") and not in_conflict(params)
+    assert not centering_selected(params)
+    # Both stored on: neither, until the driver turns one off. Nothing is rewritten to settle it.
+    params.put_bool(CENTERING_KEY, True, block=True)
     assert stored(params) == (True, True)
     assert selection(params) == NONE and in_conflict(params)
     assert not centering_selected(params) and not blendful_selected(params, "rivian")
     params.put_bool(CENTERING_KEY, False, block=True)
     assert selection(params) == BLENDFUL and blendful_selected(params, "rivian")
+    # and lane centering only by its own stored on, with Blendful off
+    params.put_bool(BLENDFUL_KEY, False, block=True)
+    assert selection(params) == NONE
+    params.put_bool(CENTERING_KEY, True, block=True)
+    assert stored(params) == (False, True) and selection(params) == CENTERING and centering_selected(params)
 
   def test_nothing_here_writes_a_setting(self):
     for blendful, centering in itertools.product((True, False), repeat=2):
@@ -339,8 +353,8 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
     assert not read_back(params, key, True) and not read_back(params, key, False)
 
   def test_a_switch_that_cannot_be_read_is_not_its_default_and_not_off(self):
-    # Through the store, a value that cannot be read is given as if it had never been stored: lane centering's as
-    # its default, on. With Blendful off that selected lane centering from a value nobody could read
+    # Through the store, a value that cannot be read is given as if it had never been stored: as its default, off.
+    # Off would let the other one be turned on, and run, beside a value nobody could read
     params = Params()
     ran = set()
     for key, others in ((CENTERING_KEY, (False, True)), (BLENDFUL_KEY, (False, True))):
@@ -358,7 +372,8 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
     # what the store itself makes of one of them, which is why it is not asked
     self._store(False, False)
     put_folder(params, CENTERING_KEY)
-    assert params.get(CENTERING_KEY, return_default=True) is True and params.get_bool(BLENDFUL_KEY) is False
+    assert params.get(CENTERING_KEY, return_default=True) is False and params.get_bool(CENTERING_KEY) is False
+    assert params.get_bool(BLENDFUL_KEY) is False
     assert stored(params) == (False, None)
     put_file(params, CENTERING_KEY, b"0")
 
@@ -386,7 +401,8 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
       assert stored(params) == (params.get_bool(BLENDFUL_KEY), params.get_bool(CENTERING_KEY))
 
   def test_an_empty_switch_is_not_known(self):
-    # An empty file is what a write cut short leaves. The store gives it as never stored: for lane centering, on
+    # An empty file is what a write cut short leaves. The store gives it as never stored, which is off. It is not
+    # known here: not on, and not an off that lets the other one run
     params = Params()
     for key in (BLENDFUL_KEY, CENTERING_KEY):
       for value in (False, True):
@@ -397,12 +413,14 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
           self._selects_nothing(params, key)
     self._store(False, False)
     put_file(params, CENTERING_KEY, b"")
-    assert params.get(CENTERING_KEY, return_default=True) is True, "as the store reads it"
+    assert params.get(CENTERING_KEY, return_default=True) is False, "as the store reads it"
     assert stored(params) == (False, None) and not centering_selected(params)
+    params.put_bool(BLENDFUL_KEY, True, block=True)
+    assert stored(params) == (True, None) and selection(params) == NONE, "Blendful does not run beside it either"
 
-  def test_a_switch_never_stored_is_its_declared_default_only_when_the_values_were_opened(self):
+  def test_a_switch_never_stored_is_off_and_only_when_the_values_were_opened(self):
     params = Params()
-    assert params.get_default_value(BLENDFUL_KEY) is False and params.get_default_value(CENTERING_KEY) is True
+    assert params.get_default_value(BLENDFUL_KEY) is False and params.get_default_value(CENTERING_KEY) is False
     for blendful, centering in itertools.product((None, False, True), repeat=2):
       with self.subTest(blendful=blendful, centering=centering):
         self._store(bool(blendful), bool(centering))
@@ -411,14 +429,15 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         if centering is None:
           params.remove(CENTERING_KEY)
         assert os.path.lexists(params.get_param_path(BLENDFUL_KEY)) != (blendful is None)
-        expected = (False if blendful is None else blendful, True if centering is None else centering)
+        expected = (False if blendful is None else blendful, False if centering is None else centering)
         assert stored(params) == expected == lane_correction.snapshot(params)
         assert selection(params) == selected(*expected)
+        assert centering_selected(params) == (centering is True and not blendful), "only by its own stored on"
     params.remove(BLENDFUL_KEY)
     params.remove(CENTERING_KEY)
-    assert stored(params) == (False, True) and centering_selected(params), "a fresh install: lane centering"
+    assert stored(params) == (False, False) and selection(params) == NONE, "a fresh install: neither"
 
-    # no default is taken when the folder the values are in could not be opened: nothing says the files are not there
+    # not even off is taken when the folder the values are in could not be opened: nothing says the files are not there
     values = values_folder(params)
     os.rename(values, values + ".away")
     try:
@@ -431,9 +450,10 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
       os.unlink(values)
     finally:
       os.rename(values + ".away", values)
-    assert stored(params) == (False, True)
+    assert stored(params) == (False, False)
 
-    # and none for a switch that declares none: not there is then not known
+    # Blendful never stored is its declared default, and not known where it declares none. Lane centering never
+    # stored is off whatever is declared for it: no default, of this build or of another, turns it on
     class Undeclared:
       def __init__(self, declares):
         self.declares = declares
@@ -447,8 +467,15 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         return self.declares
 
     for declares in (None, b"1", "1", 1, 0, OSError("no defaults to be had")):
-      assert stored(Undeclared(declares)) == (None, None), declares
-    assert stored(Undeclared(True)) == (True, True) and stored(Undeclared(False)) == (False, False)
+      assert stored(Undeclared(declares)) == (None, False), declares
+      assert lane_correction.never_stored(Undeclared(declares), CENTERING_KEY) is False
+    assert stored(Undeclared(True)) == (True, False) and stored(Undeclared(False)) == (False, False)
+    assert lane_correction.never_stored(Undeclared(True), CENTERING_KEY) is False, "declared on, and still off"
+    assert lane_correction.never_stored(Undeclared(True), BLENDFUL_KEY) is True
+    assert selection(Undeclared(True)) == BLENDFUL and not centering_selected(Undeclared(True))
+    params.put_bool(CENTERING_KEY, True, block=True)
+    assert stored(Undeclared(False)) == (False, True), "stored on is on"
+    params.remove(CENTERING_KEY)
 
   def test_a_read_that_fails_does_not_wait_and_a_busy_store_is_nothing_else(self):
     # The two are told apart: None is a write in progress and nothing else, and only that is ever waited for
@@ -875,10 +902,10 @@ class TestTurningOneOn(OpenpilotTestCase):
       assert not turn_on(self.params, other) and self.params.get(other) is False
       self.store(True, True)
       assert not turn_on(self.params, key) and stored(self.params) == (True, True), "never turns the other off"
-      # the other never stored: read as its declared default
+      # the other never stored: off, for either of them, and it stays not stored
       self.store(False, False)
       self.params.remove(other)
-      assert bool(turn_on(self.params, key)) == (other == BLENDFUL_KEY)
+      assert turn_on(self.params, key) and self.params.get(key) is True
       assert self.params.get(other) is None
 
   def test_the_callers_own_check_is_made_under_the_lock(self):
@@ -1019,7 +1046,7 @@ class TestTurningOneOn(OpenpilotTestCase):
         with self.subTest(key=key, other_holds=contents):
           self.store(False, False)
           put_file(self.params, other, contents)
-          allowed = contents is None and other == BLENDFUL_KEY  # never stored: its default, and Blendful's is off
+          allowed = contents is None  # never stored: off, for either of them
           assert may_turn_on(self.params, key) == allowed and bool(turn_on(self.params, key)) == allowed
           assert (self.params.get(key) is True) == allowed
       self.store(False, False)
@@ -1102,9 +1129,9 @@ class TestTurningOneOn(OpenpilotTestCase):
     with store_busy(self.params):  # a write in progress: not waited for, and the value read as it is
       start = time.monotonic()
       assert stored_now(self.params, "IsOffroad") is True and time.monotonic() - start < 0.2
-    for key, default in ((BLENDFUL_KEY, False), (CENTERING_KEY, True)):
+    for key in (BLENDFUL_KEY, CENTERING_KEY):  # never stored: off to what reads the pair, and no value here
       put_file(self.params, key, None)
-      assert read_switches(self.params, (key,)) == (default,) and stored_now(self.params, key) is None
+      assert read_switches(self.params, (key,)) == (False,) and stored_now(self.params, key) is None
       put_file(self.params, key, b"0")
 
     class Nowhere:
@@ -1114,19 +1141,21 @@ class TestTurningOneOn(OpenpilotTestCase):
     assert stored_now(Nowhere(), "IsOffroad") is None
 
   def test_a_write_is_confirmed_only_by_the_byte_the_store_holds(self):
-    # A switch that was never stored reads as its declared default wherever the pair is read. Not here: a write that
-    # never landed would be confirmed by a default that happens to match it
-    for key, default in ((BLENDFUL_KEY, False), (CENTERING_KEY, True)):
+    # A switch that was never stored reads as off wherever the pair is read. Not here: a write of off that never
+    # landed would be confirmed by a switch that is merely not there
+    for key in (BLENDFUL_KEY, CENTERING_KEY):
       with self.subTest(key=key):
         self.store(False, False)
         put_file(self.params, key, None)
-        assert read_switches(self.params, (key,)) == (default,), "its default, to anything that reads the pair"
-        assert read_back(self.params, key, default) == REJECTED and read_back(self.params, key, not default) == REJECTED
+        assert read_switches(self.params, (key,)) == (False,), "off, to anything that reads the pair"
+        assert read_back(self.params, key, False) == REJECTED and read_back(self.params, key, True) == REJECTED
         store = self.Dropped(self.params)
-        change = turn_on if default else turn_off
-        assert change(store, key) == REJECTED and store.asked == [(key, default)], "written, dropped, and not confirmed by the default"
+        assert turn_off(store, key) == REJECTED and store.asked == [(key, False)], "written, dropped, and not confirmed by its not being there"
         assert not os.path.lexists(self.params.get_param_path(key))
-        assert change(self.params, key) == CONFIRMED and read_back(self.params, key, default) == CONFIRMED
+        store = self.Dropped(self.params)
+        assert turn_on(store, key) == REJECTED and store.asked == [(key, True)], "a turning on that never landed is not on"
+        assert not os.path.lexists(self.params.get_param_path(key)) and read_switches(self.params, (key,)) == (False,)
+        assert turn_off(self.params, key) == CONFIRMED and read_back(self.params, key, False) == CONFIRMED
     # everything else a switch's file can be
     key = BLENDFUL_KEY
     for contents, on, off in ((b"1", CONFIRMED, REJECTED), (b"0", REJECTED, CONFIRMED), (b"", REJECTED, REJECTED), (b"1\n", REJECTED, REJECTED),
