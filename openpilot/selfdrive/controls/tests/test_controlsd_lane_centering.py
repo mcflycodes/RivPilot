@@ -37,8 +37,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
                                                                           SMOOTH_TAU, STEER_HOLD_OFF)
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY, CommandHistory, LaneCorrection, publish_command, stamp_command
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import leave, publish_as_a_build_with_blendful, put_file, put_folder, \
-                                                                             store_switch
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, leave, publish_as_a_build_with_blendful, put_file, put_folder, \
+                                                                             record_choice, store_centering, store_switch
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
@@ -149,7 +149,8 @@ def away(side):
 
 def make_controls(rivian=True, angle=True, statements=True, started=True, **settings):
   """A controlsd with those settings stored. `Blendful` among them is what an earlier build left of that switch:
-  this build's store has no such setting, and the file is put there as that build's store wrote it. `started=False`
+  this build's store has no such setting, and the file is put there as that build's store wrote it. Lane centering
+  stored on is stored as turning it on while parked leaves it, with the record of that choice. `started=False`
   is one on its very first frame; otherwise it is one that has been running a while, past the wait a new controlsd
   begins with (the tests of that wait ask for it)."""
   params = Params()
@@ -157,6 +158,8 @@ def make_controls(rivian=True, angle=True, statements=True, started=True, **sett
     assert key in PARAM_KEYS or key == RETIRED_KEY
     if key == RETIRED_KEY:
       leave(params, value)
+    elif key == "LaneCenteringEnabled":
+      store_centering(params, value)
     else:
       params.put(key, value, block=True)
   if rivian:
@@ -396,12 +399,34 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
           else:
             with open(path, "rb") as f:
               assert f.read() == held
-    # the same truck with the switch stored on is centered: only that differs
+    # The switch stored as a plain on, and nothing that says it was turned on while parked: what a build that
+    # declared it on by default left, or a write that is not the parked choice. Stock as well, and so is one whose
+    # record is there while a start that could not store it off holds it off
     put_file(params, RETIRED_KEY, b"0")
     put_file(params, "LaneCenteringEnabled", b"1")
+    for record, held in ((None, None), (b"0", None), (b"", None), (b"2", None), (b"1", True), (b"1", b"")):
+      with self.subTest(record=record, held=held):
+        put_file(params, lane_correction.CHOICE_KEY, record)
+        hold(params, held)
+        controls, sm = make_controls()
+        set_model(sm, path_y=-0.3, command=0.0004)
+        assert not controls.lane_centering.enabled and run(controls) == stock(sm)
+        controls._param_update_time = 0.0
+        controls.get_params_sp(controls.sm)
+        assert not controls.lane_centering.enabled and controls.lane_centering.correction == 0.0
+        with open(params.get_param_path("LaneCenteringEnabled"), "rb") as f:
+          assert f.read() == b"1", "nothing in controlsd stored it"
+    hold(params, None)
+    # the same truck with the switch stored on beside the record of a parked choice is centered: only that differs
+    record_choice(params, True)
     controls, sm = make_controls()
     set_model(sm, path_y=-0.3, command=0.0004)
     assert controls.lane_centering.enabled and run(controls) != stock(sm) and controls.lane_centering.correction > 0.0
+    # and held off for the processes of a start by its environment, with everything stored as a parked choice
+    with mock.patch.dict(os.environ, {lane_correction.HOLD_ENV: "1"}):
+      controls, sm = make_controls()
+      set_model(sm, path_y=-0.3, command=0.0004)
+      assert not controls.lane_centering.enabled and run(controls) == stock(sm)
 
   def test_off_stays_off(self):
     # A stored "off" is read as off at start and at every refresh of the settings, and nothing in controlsd
@@ -910,7 +935,7 @@ class TestCommandExclusion(OpenpilotTestCase):
   def setup_method(self):
     # Every test here is about a truck with lane centering turned on: stored on, as turning it on while parked
     # leaves it. It is not on anywhere it was not stored on (test_never_stored_or_not_a_plain_on_is_stock)
-    Params().put_bool("LaneCenteringEnabled", True, block=True)
+    store_centering(Params(), True)
 
   def offset(self, sm, **kwargs):
     set_model(sm, path_y=-0.3, command=0.0004, **kwargs)
@@ -1114,7 +1139,7 @@ class TestCommandExclusion(OpenpilotTestCase):
         established = controls.lane_centering.correction
         assert established * V_EGO ** 2 > 0.3 and controls.lane_centering.active
         leave(params, store[0])
-        params.put_bool("LaneCenteringEnabled", store[1], block=True)
+        store_centering(params, store[1])
         with settings_read(unreadable=unreadable):
           refresh(controls)
         assert not controls.lane_centering.enabled
@@ -1132,7 +1157,7 @@ class TestCommandExclusion(OpenpilotTestCase):
         run(controls, 5)
         sm['carState'].steeringPressed = False
         leave(params, False)
-        params.put_bool("LaneCenteringEnabled", True, block=True)
+        store_centering(params, True)
         refresh(controls)
         assert controls.lane_centering.enabled
         for _ in range(hold):
@@ -1148,7 +1173,7 @@ class TestCommandExclusion(OpenpilotTestCase):
     self.offset(sm)
     run(controls)
     established = controls.lane_centering.correction
-    params.put_bool("LaneCenteringEnabled", False, block=True)
+    store_centering(params, False)
     refresh(controls)
     fade = []
     for _ in range(300):
@@ -1197,7 +1222,7 @@ class TestCommandExclusion(OpenpilotTestCase):
 
     # A controlsd that starts while those writes are landing reads the pair the same way: both off, then both on
     leave(params, False)
-    params.put_bool("LaneCenteringEnabled", False, block=True)
+    store_centering(params, False)
     with settings_read(written=[[(RETIRED_KEY, True), ("LaneCenteringEnabled", True)]]) as held:
       new = Controls()
     assert (False, True) not in held and not new.lane_centering.enabled
@@ -1356,7 +1381,7 @@ class TestCommandExclusion(OpenpilotTestCase):
     for blendful, centering in ((True, True), (False, True), (True, True), (True, False), (False, False), (False, True)):
       with self.subTest(blendful=blendful, centering=centering):
         leave(params, blendful)
-        params.put_bool("LaneCenteringEnabled", centering, block=True)
+        store_centering(params, centering)
         refresh()
         assert controls.lane_centering.enabled == (centering and not blendful)
         for _ in range(SETTLE):

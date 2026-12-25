@@ -22,7 +22,7 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.ui.sunnypilot import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction as core
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CONFIRMED, REJECTED, RETIRED_KEY, UNCONFIRMED
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, leave, put_file, put_folder, store_busy, store_pair, \
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold_store, leave, put_file, put_folder, store_busy, store_pair, \
                                                                              values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import RemoteWriteRefused
 from openpilot.system.ui.lib.application import MousePos
@@ -68,10 +68,16 @@ class Asked:
 
   def __enter__(self):
     read, lock, put_bool, store = core.read_switches, core.selection_lock, Params.put_bool, lane_correction.store
+    whole = core.reading
 
     def read_switches(params, keys, wait=0.0):
       self.of_the_store.append((threading.current_thread().name, "read", wait))
       return read(params, keys, wait)
+
+    def reading(params=None, wait=0.0):
+      # the pair, the record of the parked choice and the hold, in one read: what a frame and turning it on ask for
+      self.of_the_store.append((threading.current_thread().name, "read", wait))
+      return whole(params, wait)
 
     def selection_lock(params, timeout=None):
       self.of_the_store.append((threading.current_thread().name, "lock", timeout))
@@ -91,6 +97,7 @@ class Asked:
         self.storing -= 1
 
     self.patchers = [patch.object(core, "read_switches", read_switches), patch.object(core, "selection_lock", selection_lock),
+                     patch.object(core, "reading", reading), patch.object(lane_correction, "reading", reading),
                      patch.object(Params, "put_bool", put), patch.object(lane_correction, "store", one_press)]
     for patcher in self.patchers:
       patcher.start()
@@ -494,6 +501,76 @@ class TestLaneCenteringSwitch(Screens):
           screen.press(force=True)
           assert self.file() == b"0" and core.selection(self.params) == core.NONE
 
+  def test_stored_on_without_the_record_of_a_parked_choice_is_shown_off_and_a_press_chooses_it(self):
+    # What a build that declared it on by default left until the first start has stored it off, or any write that
+    # is not the parked choice: the switch file says on and nothing runs. The screen shows off, says nothing of a
+    # restart, and a press while parked turns it on as a choice. Looking at the screen stores nothing
+    for small in (False, True):
+      for left in (None, False):
+        with self.subTest(small=small, left=left):
+          store_pair(self.params, left, True, chosen=False)
+          screen = Screen(small)
+          for _ in range(3):
+            screen.update()
+          assert self.file() == b"1" and self.file(core.CHOICE_KEY) is None and screen.store.writes == []
+          assert self.stored() == (False, None) and core.selection(self.params) == core.NONE
+          assert not screen.shown() and screen.enabled() and not screen.says_to_restart() and lane_correction.notice() == ""
+          assert not lane_correction.stored_on() and lane_correction.changeable()
+          with patch.object(self.ui_state, "started", True):  # and not while driving
+            screen.update()
+            screen.press()
+            screen.press(force=True)
+            assert self.file(core.CHOICE_KEY) is None and not screen.shown()
+          screen.update()
+          screen.press()
+          assert lane_correction.presses.results[-1] == (CENTERING, True, CONFIRMED)
+          assert self.file() == b"1" and self.file(core.CHOICE_KEY) == b"1" and screen.shown()
+          assert self.stored() == (False, True) and core.selection(self.params) == core.CENTERING
+          screen.press()
+          assert self.file() == b"0" and self.file(core.CHOICE_KEY) is None and not screen.shown(), "and off takes the record with it"
+
+  def test_held_off_is_shown_off_and_locked_until_a_start_settles_it(self):
+    # A start that had to store lane centering off and could not holds it off: in the store, or for the processes
+    # of that start. Whatever the switch and its record say, nothing runs, the screen shows off and says to
+    # restart, and no touch turns it on. Nothing a screen does lifts the hold: a start does, and after it the
+    # switch can be turned on
+    ways = (("in the store", lambda: hold(self.params, True), lambda: hold(self.params, None)),
+            ("in the store, as something that is no plain value", lambda: hold(self.params, b""), lambda: hold(self.params, None)),
+            ("for the processes of this start", lambda: os.environ.__setitem__(core.HOLD_ENV, "1"), lambda: os.environ.pop(core.HOLD_ENV)))
+    for small in (False, True):
+      for name, hold_it, lift in ways:
+        for centering in (True, False):
+          with self.subTest(small=small, held=name, centering=centering):
+            screen = self.screen(small, centering=centering)
+            hold_it()
+            screen.update()
+            assert core.selection(self.params) == core.NONE and lane_correction.held()
+            assert not screen.shown() and not screen.enabled() and screen.says_to_restart()
+            assert lane_correction.notice() == lane_correction.HELD and lane_correction.short_notice() == "restart while parked"
+            assert lane_correction.refused(True) and not lane_correction.changeable()
+            before = self.file(), self.file(core.CHOICE_KEY), self.file(core.HOLD_KEY)
+            screen.press()
+            screen.press(force=True)
+            assert self.press(True) == (False, False), "nor a press that reached the helper itself"
+            lane_correction.presses.submit(self.params, CENTERING, True)  # nor one handed straight to the thread that stores
+            landed()
+            assert lane_correction.presses.results[-1] == (CENTERING, True, REJECTED)
+            assert (self.file(), self.file(core.CHOICE_KEY), self.file(core.HOLD_KEY)) == before, "the screen changes none of it"
+            assert core.selection(self.params) == core.NONE
+            # the start: it stores the switch off, takes the record away and lifts the hold. Then a press turns it on
+            lift()
+            store_pair(self.params, None, False)
+            screen.update()
+            assert not screen.shown() and screen.enabled() and not screen.says_to_restart() and lane_correction.notice() == ""
+            screen.press()
+            assert self.file() == b"1" and screen.shown() and core.selection(self.params) == core.CENTERING
+    # beside a leftover the screen says what the leftover says: either way it is a restart
+    screen = self.screen(False, left=True, centering=False)
+    hold(self.params, True)
+    screen.update()
+    assert lane_correction.notice() == lane_correction.LEFTOVER and not screen.enabled()
+    hold(self.params, None)
+
   def test_locked_while_driving(self):
     for left, centering in ((None, True), (None, False), (True, False), (True, True), (False, True)):
       for small in (False, True):
@@ -642,7 +719,10 @@ class TestLaneCenteringSwitch(Screens):
             screen.press()
           assert self.params.get(CENTERING) is turned_to
           assert [name for name, _ in screen.store.writes] == [CENTERING], "the widget did come to write"
-          assert stored_by == [(CENTERING, turned_to, PRESSES)], "one write reached the store, and the widget's own was not it"
+          # turned on, the record that it was chosen while parked is stored straight before it, by the press as well
+          record = [(core.CHOICE_KEY, True, PRESSES)] if turned_to else []
+          assert stored_by == [*record, (CENTERING, turned_to, PRESSES)], "one write reached the store, and the widget's own was not it"
+          assert self.file(core.CHOICE_KEY) == (b"1" if turned_to else None)
 
 
 class TestPressesOffTheLoop(Screens):
@@ -767,11 +847,22 @@ class TestPressesAreReadBack(Screens):
   """Nothing is shown as stored, by a screen, until it has been read back from the store: a write that fails does
   not say so."""
 
-  def _press_does_not_land(self, screen, turning_on):
-    before = self.stored()
+  def _press_does_not_land(self, screen, turning_on, nothing_lands=False):
+    path = self.params.get_param_path(CENTERING)
+    before, held = self.stored(), None if os.path.isdir(path) else self.file()
     screen.press(force=True)
     assert lane_correction.presses.results[-1] == (CENTERING, turning_on, REJECTED)
-    assert self.stored() == before and screen.shown() is (not turning_on)
+    assert os.path.isdir(path) or self.file() == held, "the switch holds what it held"
+    if turning_on:
+      assert self.stored() == before and not screen.shown() and self.file(core.CHOICE_KEY) is None
+    elif nothing_lands:
+      # a store that takes no write and no removal at all: everything is as it was, and that is what is shown
+      assert self.stored() == before == (False, True) and screen.shown() and self.file(core.CHOICE_KEY) == b"1"
+    else:
+      # Off was asked for while parked, and the switch could not be stored off. It still says on, and is no choice
+      # any more: the record of the parked choice was taken away, so nothing is selected and the screen shows off
+      assert before == (False, True) and self.stored() == (False, None) and self.file(core.CHOICE_KEY) is None
+      assert not core.centering_choice(self.stored())[0] and not screen.shown()
 
   def test_a_write_the_store_drops_is_not_shown(self):
     real = Params.put_bool
@@ -786,8 +877,10 @@ class TestPressesAreReadBack(Screens):
 
           with patch.object(Params, "put_bool", dropped):
             self._press_does_not_land(screen, turning_on)
+          # either way the screen shows off now, and a press turns it on, parked, as a choice
           screen.press()
-          assert lane_correction.presses.results[-1] == (CENTERING, turning_on, CONFIRMED) and screen.shown() is turning_on
+          assert lane_correction.presses.results[-1] == (CENTERING, True, CONFIRMED) and screen.shown()
+          assert self.stored() == (False, True)
 
   def test_a_write_the_real_store_cannot_make_is_not_shown(self):
     for small in (False, True):
@@ -807,7 +900,7 @@ class TestPressesAreReadBack(Screens):
           screen = self.screen(small, centering=not turning_on)
           os.chmod(folder, 0o555)
           try:
-            self._press_does_not_land(screen, turning_on)
+            self._press_does_not_land(screen, turning_on, nothing_lands=True)
           finally:
             os.chmod(folder, 0o775)
 
@@ -974,7 +1067,7 @@ class TestTheScreensOwnLoop(Screens):
           self.params.put_bool("IsOffroad", True, block=True)
           self.loop(False)
           screen = self.screen(small)
-          there, go_on, patcher = self._held_during(core, "read_switches", lambda params, keys, wait=0.0: keys == (RETIRED_KEY,) and wait > 0.0)
+          there, go_on, patcher = self._held_during(core, "reading", lambda params=None, wait=0.0: wait > 0.0)
           try:
             screen.touch()
             assert there.wait(20), "the leftover is read, by a read that may wait"
@@ -1047,10 +1140,14 @@ class TestTheScreensOwnLoop(Screens):
           assert lane_correction.presses.results[-1] == (CENTERING, turning_on, UNCONFIRMED)
           assert self.params.get(CENTERING) is turning_on, "it landed"
           self.loop(False, screen)
-          # the store is busy: a frame goes by what was read last. The small screen's switch has re-read its own
-          # value on the way, as it does when its panel is shown, and that read waits for nothing: it shows it
-          assert lane_correction.stored_on() is (not turning_on) and lane_correction.presses.busy() is False
-          assert screen.shown() is (turning_on if small else not turning_on)
+          assert lane_correction.presses.busy() is False
+          if turning_on:
+            # the store is busy: a frame goes by what was read last, and so does the small screen's switch when it
+            # re-reads its own value, as it does when its panel is shown
+            assert lane_correction.stored_on() is False
+            assert not screen.shown()
+          # turned off, the press went on to take the record of the parked choice away, which waits for the store
+          # like any write: by the time it is done the store may be read again, and off is what a frame reads
           for holder in holders:
             holder.join(10)
           self.loop(False, screen)

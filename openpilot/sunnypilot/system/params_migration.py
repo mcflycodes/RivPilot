@@ -296,28 +296,55 @@ def migrate_rivpilot(params):
 
 
 def settle_lane_centering(params) -> str:
-  """Run at every start, before clear_all deletes unknown keys. This build has no Blendful, and clear_all deletes
-  the file an earlier build stored that switch in. Lane centering must not come on because it went away, and a
-  switch found stored on is kept only as the whole configuration that was in effect before: see
-  lane_correction.settle_at_start, which does it. It only ever stores lane centering off. Never raises."""
+  """Run at every start, before clear_all deletes unknown keys and before the manager stores the default of every
+  setting that is missing. This build has no Blendful, and clear_all deletes the file an earlier build stored that
+  switch in. Lane centering must not come on because it went away, nor because a missing setting of its own got
+  its default, and a switch found stored on is kept only as the whole configuration that was chosen while
+  parked: see lane_correction.settle_at_start, which does it. It only ever stores lane centering off. Where it
+  could not, lane centering is held off instead, in the store and in the environment of every process this one
+  goes on to start, so the rest of the start goes on as it would. Never raises."""
   try:
     # lazy: keeps the controls library out of this module's import
-    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, tuning_usable
     from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import NOT_SETTLED, TURNED_OFF, settle_at_start
-    outcome = settle_at_start(params, TUNING_KEYS)
+    outcome = settle_at_start(params, TUNING_KEYS, tuning_usable)
     if outcome == TURNED_OFF:
-      cloudlog.warning("params_migration: lane centering was stored on beside an earlier build's Blendful switch, or without " +
-                       "its own settings. Stored off until it is turned on while parked")
+      cloudlog.warning("params_migration: lane centering was stored on without the record of a parked choice, without its own " +
+                       "settings, or beside an earlier build's Blendful switch. Stored off until it is turned on while parked")
     elif outcome == NOT_SETTLED:
-      cloudlog.error("params_migration: lane centering's stored switch could not be read or settled at this start")
+      cloudlog.error("params_migration: lane centering's stored switch could not be read or stored off at this start. " +
+                     "Held off until a start settles it")
     return str(outcome)
   except Exception:
     cloudlog.exception("params_migration: settling lane centering failed")
-  try:  # what could not be verified is not kept on
-    params.put_bool("LaneCenteringEnabled", False, block=True)
+  # What could not be verified is not kept on. Said in the environment first, which needs nothing else to work
+  os.environ["RIVPILOT_LANE_CENTERING_HELD_OFF"] = "1"
+  try:
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import latch_off
+    latch_off(params)
   except Exception:
-    cloudlog.exception("params_migration: lane centering could not be stored off")
+    cloudlog.exception("params_migration: lane centering could not be held off in the store")
+    try:
+      params.put_bool("LaneCenteringEnabled", False, block=True)
+    except Exception:
+      cloudlog.exception("params_migration: lane centering could not be stored off")
   return "failed"
+
+
+def hold_lane_centering_off(params) -> None:
+  """Run once more at the end of a start's work on the store, after clear_all and after the defaults are stored.
+  A start that could not store lane centering off says so in its environment, and may have found a store in
+  which nothing at all could be stored, removed or made at that moment. By now the leftover may be gone and a
+  missing setting may have its default, so what is stored could read as a whole configuration at the next start,
+  with nothing in the store holding it off. So everything that keeps it off is tried again here
+  (lane_correction.latch_off). A start that settled lane centering does nothing here. Never raises."""
+  try:
+    if not os.environ.get("RIVPILOT_LANE_CENTERING_HELD_OFF"):
+      return
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import latch_off
+    latch_off(params)
+  except Exception:
+    cloudlog.exception("params_migration: lane centering could not be held off in the store after the cleanup")
 
 
 def _validate_rivian_models(params):

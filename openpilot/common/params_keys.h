@@ -266,7 +266,13 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     // also what a start finds after a build without the setting has deleted it: it must never be on
     {"LaneCenteringEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"LaneCenteringGain", {PERSISTENT | BACKUP, FLOAT, "0.60"}},  // fraction of the geometric demand applied
+    // Lane centering held off whatever its switch says: stored where it had to be stored off and could not be, and
+    // lifted only by a start that has settled it (lane_correction.py). No default: nothing but that stores it
+    {"LaneCenteringHeldOff", {PERSISTENT, BOOL}},
     {"LaneCenteringOffset", {PERSISTENT | BACKUP, FLOAT, "0.0"}},  // meters, positive is to the right
+    // The record that the switch was turned on while parked, stored by lane_correction.turn_on alone. A switch
+    // stored on without it is no choice. It must never have a default: a default is what it tells a choice from
+    {"LaneCenteringParkedChoice", {PERSISTENT | BACKUP, BOOL}},
     {"LaneCenteringSingleLine", {PERSISTENT | BACKUP, BOOL, "0"}},  // keep clear of the one trusted line when the other is not trusted
     {"LaneCenteringSingleLineEdgeDist", {PERSISTENT | BACKUP, FLOAT, "1.5"}},  // m in model units, from a line at the road edge
     {"LaneCenteringSingleLineLaneDist", {PERSISTENT | BACKUP, FLOAT, "1.5"}},  // m in model units, from a center or lane line

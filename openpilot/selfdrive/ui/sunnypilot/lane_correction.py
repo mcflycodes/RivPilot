@@ -4,13 +4,19 @@ that customizes it.
 
 Lane centering is chosen while parked. It is on only where it was turned on: a press while parked is the one way
 a screen stores it on, and nothing else in this build does for the screen. A switch that is on can always be
-turned off, while parked.
+turned off, while parked. The switch shows on only for a stored on that has the record of such a choice beside
+it (lane_correction.CHOICE_KEY in the controls library): a switch stored on without it, as an earlier build's
+default left it, is not running and shows as off.
 
 An earlier build had a second switch, Blendful, and this build has none. Where the file that build stored it in
 is still in the settings store and does not say off, lane centering is not running and cannot be turned on: with
 both on neither ran there, and its going away must not start one. The next start settles that and stores lane
 centering off (lane_correction.settle_at_start in the controls library), so the screen says to restart, and the
 switch can be turned on after that.
+
+Where lane centering had to be stored off and could not be, it is held off until a start settles it
+(lane_correction.HOLD_KEY). It is not running then, shows as off and cannot be turned on, and the screen says to
+restart, as for a leftover.
 
 The screen's own loop never waits for the settings store. What it shows is read without waiting, and a press is
 handed to a thread of its own, which stores it and reads it back. The switch shows what is stored, so it moves
@@ -34,14 +40,17 @@ from typing import Any
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, tuning_value
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device  # noqa: F401
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, UNCONFIRMED, Outcome, snapshot, store_value, stored_now, \
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, UNCONFIRMED, Outcome, reading, store_value, stored_now, \
                                                                          turn_off, turn_on
 
 LEFTOVER = "A setting an earlier build left is still stored, so Lane Centering is not running and cannot be turned on. " + \
            "Restart the device while parked, then turn it on."
+HELD = "Lane Centering is held off and cannot be turned on, because its setting could not be saved as off at the last start. " + \
+       "Restart the device while parked, then turn it on."
 PARKED_KEY = "IsOffroad"  # the store's own record that no drive has started, which the manager keeps
 
 _shown: tuple[bool | None, bool | None] = (None, None)  # the pair last read, shown while the store is busy
+_held: bool = False  # whether lane centering was held off in that same reading
 
 
 def is_rivian() -> bool:
@@ -49,14 +58,21 @@ def is_rivian() -> bool:
 
 
 def pair() -> tuple[bool | None, bool | None]:
-  """What an earlier build left and the switch, as stored, for the screen to show, read without waiting. While
-  something is being stored the pair read last is shown. One that cannot be read is None, which shows as off and
-  allows nothing."""
-  global _shown
-  held = snapshot(ui_state.params)
-  if held is not None:
-    _shown = held
+  """What an earlier build left and lane centering, as stored, for the screen to show, read without waiting.
+  Lane centering is on only for its switch stored on as a parked choice with nothing holding it off
+  (lane_correction.Reading.pair). While something is being stored the pair read last is shown. One that cannot
+  be read is None, which shows as off and allows nothing."""
+  global _shown, _held
+  read = reading(ui_state.params)
+  if read is not None:
+    _shown, _held = read.pair, read.held
   return _shown
+
+
+def held() -> bool:
+  """Lane centering is held off until a start settles it, by the reading the pair shown came from."""
+  pair()
+  return _held
 
 
 def stored_on() -> bool:
@@ -64,8 +80,9 @@ def stored_on() -> bool:
 
 
 def _may_turn_on() -> bool:
-  """Only while what an earlier build left is known to be not there or off: not known is not off."""
-  return pair()[0] is False
+  """Only while what an earlier build left is known to be not there or off, and nothing holds lane centering off:
+  not known is not off."""
+  return pair()[0] is False and not _held
 
 
 def changeable() -> bool:
@@ -81,21 +98,27 @@ def _leftover_in_the_way() -> bool:
   return retired is True or (retired is None and centering is not None)
 
 
+def _held_off() -> bool:
+  """Held off until a start settles it, in a store that could be read: one that could not says nothing of it."""
+  retired, centering = pair()
+  return _held and (retired is not None or centering is not None)
+
+
 def notice() -> str:
   """What to tell the driver beside the switch. Empty when there is nothing to say."""
-  return LEFTOVER if _leftover_in_the_way() else ""
+  return LEFTOVER if _leftover_in_the_way() else HELD if _held_off() else ""
 
 
 def short_notice() -> str:
   """The same, for the small screen's one line beside the switch."""
-  return "restart while parked" if _leftover_in_the_way() else ""
+  return "restart while parked" if _leftover_in_the_way() or _held_off() else ""
 
 
 def refused(turning_on: bool) -> bool:
   """Whether a press may not go through, by what the screen knows: while driving, or off to on while an earlier
-  build's leftover is not known to be out of the way. The screens also lock the switch, from the stored values,
-  but those can change between two frames. What is asked here is asked again, of the store, right before anything
-  is stored."""
+  build's leftover is not known to be out of the way or lane centering is held off. The screens also lock the
+  switch, from the stored values, but those can change between two frames. What is asked here is asked again, of
+  the store, right before anything is stored."""
   return bool(not ui_state.is_offroad() or (turning_on and not _may_turn_on()))
 
 
@@ -203,11 +226,13 @@ presses = Presses()
 
 
 class OwnWrite:
-  """The store the lane centering switch writes its own value to. A switch calls back when it is pressed, and
-  afterwards stores the value it was pressed to. The press is stored by the presses' thread alone, under the
-  lock, and that is the only write a screen makes of it: the switch's own, made with a value that was judged
-  earlier, could land after a remote change and undo it, and would store on without asking that the car is
-  parked. It is dropped here, on every car."""
+  """The store the lane centering switch writes its own value to, and reads it from. A switch calls back when it
+  is pressed, and afterwards stores the value it was pressed to. The press is stored by the presses' thread
+  alone, under the lock, and that is the only write a screen makes of it: the switch's own, made with a value
+  that was judged earlier, could land after a remote change and undo it, and would store on without asking that
+  the car is parked. It is dropped here, on every car. A switch also reads its own value when it is made and
+  when its panel is shown. What it is given is what the screen shows everywhere else (stored_on): the switch
+  file alone says on for a switch that is no choice, or that is held off."""
   def __init__(self, params):
     self._params = params
 
@@ -215,6 +240,11 @@ class OwnWrite:
     if key == CENTERING_KEY:
       return
     self._params.put_bool(key, value, block)
+
+  def get_bool(self, key: str, *args, **kwargs) -> bool:
+    if key == CENTERING_KEY:
+      return stored_on()
+    return self._params.get_bool(key, *args, **kwargs)
 
   def __getattr__(self, name):
     return getattr(self._params, name)

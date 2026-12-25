@@ -1,7 +1,11 @@
 """For tests: stand-ins for the settings store whose lane centering switch, and the Blendful switch an earlier
 build left, are real files, since lane_correction reads the two from their files and not through the store, and
 ways to put a real store's files into the states a read has to tell apart. And what the model process of a build
-that had Blendful said with a command, which nothing in this build says."""
+that had Blendful said with a command, which nothing in this build says.
+
+Lane centering stored on here means stored on as turn_on() leaves it: the switch, and beside it the record that
+it was turned on while parked (CHOICE_KEY). A switch stored on without the record, as a default once stored it,
+is asked for by name: `chosen=False`, or the switch's own file put in place."""
 import contextlib
 import fcntl
 import os
@@ -11,7 +15,8 @@ import threading
 import time
 
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, KEYS, RETIRED_KEY, LaneCorrection, stamp_command
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CHOICE_KEY, HOLD_ENV, HOLD_KEY, KEYS, RETIRED_KEY, \
+                                                                         LaneCorrection, reading, stamp_command
 
 DEFAULTS = {CENTERING_KEY: False}  # as declared in common/params_keys.h. The store declares nothing for the leftover
 
@@ -54,13 +59,37 @@ def leave(params, value: bool | bytes | None) -> None:
     put_file(params, RETIRED_KEY, value if value is None or isinstance(value, bytes) else b"1" if value else b"0")
 
 
-def store_pair(params, retired: bool | bytes | None, centering: bool | None) -> None:
-  """The pair as stored: the leftover as an earlier build stored it, lane centering's switch through the store."""
-  leave(params, retired)
+def record_choice(params, chosen: bool | bytes | None) -> None:
+  """The record that lane centering was turned on while parked, as stored: True as turn_on() stores it, None for
+  none, or those very bytes."""
+  if chosen is None:
+    params.remove(CHOICE_KEY)
+  elif isinstance(chosen, bytes):
+    with store_busy(params):
+      put_file(params, CHOICE_KEY, chosen)
+  else:
+    params.put_bool(CHOICE_KEY, chosen, block=True)
+
+
+def store_centering(params, centering: bool | None, chosen: bool | bytes | None = None) -> None:
+  """Lane centering's switch through the store, and the record of the parked choice as turn_on() and turn_off()
+  leave it beside that switch: there for on, none otherwise. `chosen` says otherwise: False for a switch that is
+  on with no record, as a default once stored it."""
+  record = (True if centering is True else None) if chosen is None else None if chosen is False else chosen
+  if record is not None:  # in their order: the record before a switch that is on, and after one that is off
+    record_choice(params, record)
   if centering is None:
     params.remove(CENTERING_KEY)
   else:
     params.put_bool(CENTERING_KEY, centering, block=True)
+  if record is None:
+    record_choice(params, None)
+
+
+def store_pair(params, retired: bool | bytes | None, centering: bool | None, chosen: bool | bytes | None = None) -> None:
+  """The pair as stored: the leftover as an earlier build stored it, lane centering as store_centering stores it."""
+  leave(params, retired)
+  store_centering(params, centering, chosen)
 
 
 def store_switch(params, key: str, value: bool) -> None:
@@ -68,7 +97,33 @@ def store_switch(params, key: str, value: bool) -> None:
   if key == RETIRED_KEY:
     leave(params, value)
   else:
-    params.put_bool(key, value, block=True)
+    store_centering(params, value)
+
+
+def hold(params, value: bool | bytes | None = True) -> None:
+  """Lane centering held off in the store, as a start that could not store it off leaves it. None: no hold."""
+  with store_busy(params):
+    put_file(params, HOLD_KEY, value if value is None or isinstance(value, bytes) else b"1" if value else b"0")
+
+
+def is_held(params) -> bool:
+  """Whether lane centering is held off, by a reading of a store that is not busy."""
+  read = reading(params)
+  assert read is not None
+  return read.held
+
+
+@contextlib.contextmanager
+def start_environment():
+  """The environment as a start finds it and leaves it: nothing in it holds lane centering off going in, and
+  whatever the start said there is taken out again afterwards, so no later test runs as a process of that start."""
+  before = os.environ.pop(HOLD_ENV, None)
+  try:
+    yield
+  finally:
+    os.environ.pop(HOLD_ENV, None)
+    if before is not None:
+      os.environ[HOLD_ENV] = before
 
 
 def put_folder(params, key: str) -> None:
@@ -85,7 +140,8 @@ def put_link(params, key: str, to: str) -> None:
 class Switches(dict):
   """The values of a stand-in store. The two switches are kept as files as well, written as the store writes them:
   True as 1, False as 0. Any other value, a 0 or a 1 that is not a bool included, is written as something no read
-  can take for either."""
+  can take for either. Lane centering's switch set to True is stored as a parked choice, with its record beside
+  it, and set to anything else with none. The record and the hold are kept as files too when set by name."""
   def __init__(self, params, values):
     super().__init__()
     self._params = params
@@ -95,6 +151,10 @@ class Switches(dict):
     super().__setitem__(key, value)
     if key in KEYS:
       put_file(self._params, key, b"1" if value is True else b"0" if value is False else b"not a switch: " + repr(value).encode())
+      if key == CENTERING_KEY:
+        put_file(self._params, CHOICE_KEY, b"1" if value is True else None)
+    elif key in (CHOICE_KEY, HOLD_KEY):
+      put_file(self._params, key, None if value is None else b"1" if value is True else b"0" if value is False else bytes(value))
 
   def update(self, *args, **kwargs):
     for key, value in dict(*args, **kwargs).items():
@@ -171,3 +231,31 @@ class BusyOnceWritten:
 
   def __getattr__(self, name):
     return getattr(self.params, name)
+
+
+def PARKED() -> bool:
+  """The caller's own check that the car is parked, for a test that is not about it: it is, exactly."""
+  return True
+
+
+def raw(params, key: str) -> bytes | None:
+  """That setting's file as it is: None when there is none."""
+  try:
+    with open(os.path.join(values_folder(params), key), "rb") as f:
+      return f.read()
+  except FileNotFoundError:
+    return None
+
+
+def raw_or_none(params, key: str) -> bytes | None:
+  """The same, with None for anything that is not a file that can be read."""
+  try:
+    return raw(params, key)
+  except OSError:
+    return None
+
+
+# lane centering's own settings, each with its declared default and another value of its type, as the store writes them
+TUNING = {"LaneCenteringOffset": (0.0, 0.29, b"0.29"), "LaneCenteringE2EAuthority": (1.0, 0.3, b"0.3"), "LaneCenteringGain": (0.6, 0.2, b"0.2"),
+          "LaneCenteringDeadband": (0.02, 0.1, b"0.1"), "LaneCenteringSingleLine": (False, True, b"1"),
+          "LaneCenteringSingleLineEdgeDist": (1.5, 1.7, b"1.7"), "LaneCenteringSingleLineLaneDist": (1.5, 1.3, b"1.3")}

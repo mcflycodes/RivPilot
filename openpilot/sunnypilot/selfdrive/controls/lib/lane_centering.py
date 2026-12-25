@@ -91,8 +91,9 @@ SINGLE_LINE_MIN_WIDTH = 2.6         # m, stricter than MIN_LANE_WIDTH because th
 FAR_EDGE_MIN_DISTANCE = 1.8         # m, car center to the far road edge after the push, about 0.8 m from the tire
 
 # Every setting of its own this controller reads. All of them can only change while parked: on the device's screens
-# and, through sunnylink/parked_only.py, remotely. Beside its switch it reads what an earlier build's Blendful switch
-# left in the store, if anything: lane centering is not selected while that says on (lane_correction.py).
+# and, through sunnylink/parked_only.py, remotely. Beside its switch it reads the record that the switch was turned
+# on while parked, without which a stored on is no choice, whether it is held off, and what an earlier build's
+# Blendful switch left in the store, if anything: lane centering is not selected while that says on (lane_correction.py).
 PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
               "LaneCenteringDeadband", "LaneCenteringSingleLine", "LaneCenteringSingleLineEdgeDist",
               "LaneCenteringSingleLineLaneDist")
@@ -125,6 +126,27 @@ def tuning_value(key: str, stored) -> float:
   return float(np.clip(value, low, high))
 
 
+RANGE_SLACK = 1e-6  # how far past an end of its range a number may be and still be that end: a control that
+                    # steps to 0.3 in hundredths stores 0.30000000000000004, which is no other value
+
+
+def tuning_usable(key: str, value) -> bool:
+  """Whether `value` is one that setting can be stored as and used as it is: exactly of the setting's own type
+  and within its own range. For a switch among lane centering's own settings, a plain True or False. For a
+  number, a float, as the store holds every one of them: never a bool, an int or text, and one that is finite
+  and within the range tuning_value() holds it to (RANGE_SLACK allowed for at either end), so what is stored is
+  what is used. Anything else is not, any other key included. What decides whether a stored or backed up
+  configuration is whole goes by this (lane_correction.settle_at_start, sunnylink/parked_only.py)."""
+  if key not in TUNING_KEYS:
+    return False
+  if key not in TUNING_RANGES:
+    return type(value) is bool
+  if type(value) is not float or not math.isfinite(value):
+    return False
+  _, low, high = TUNING_RANGES[key]
+  return bool(low - RANGE_SLACK <= value <= high + RANGE_SLACK)
+
+
 class LaneCenteringController:
   def __init__(self, params, available: bool = True, hold_at_start: bool = False, cycle_time: float | None = None):
     # Takes the caller's Params rather than making its own, so this module stays importable
@@ -132,7 +154,8 @@ class LaneCenteringController:
     self.params = params
     # Where it is not available (a car it has not been validated on) the setting is never read as on
     self.available = available
-    # On only when the settings select it: stored on, with nothing an earlier build's Blendful switch left saying on.
+    # On only when the settings select it: stored on as a parked choice, with nothing an earlier build's Blendful
+    # switch left saying on and nothing holding it off.
     # See lane_correction.py. no_fade: not selected, and not plainly turned off either. Read as off, with no such
     # leftover, is the driver's plain choice of no correction, and what was being added is eased out. Any other way
     # of not being selected (a leftover that says on, a setting that cannot be read) takes it away at once

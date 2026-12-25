@@ -37,8 +37,10 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, decode_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
-from openpilot.sunnypilot.sunnylink.parked_only import device_seen, retired_value, schema_rules, write_guarded
+from openpilot.sunnypilot.sunnylink.parked_only import DEVICE_KEPT_KEYS, RemoteWriteRefused, device_seen, lane_centering_sent, named_twice, \
+                                                       retired_sent, schema_rules, sent_bytes, write_guarded
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -81,6 +83,8 @@ BLOCKED_PARAMS = {
   "IsReleaseBranch",
   "IsReleaseSpBranch",
   "ModelRunnerTypeCache",
+  # The record that lane centering was turned on while parked, and its hold: only the device itself stores them
+  *DEVICE_KEPT_KEYS,
 }
 
 # deviceState.started as handle_long_poll last saw it, for the parked-only check; None until the first message
@@ -282,6 +286,12 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 @dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
   params = Params()
+  # The request is judged as it was sent, before anything is made of its values. One that names a setting more than
+  # once, in whatever case, is refused whole: the store has one setting for those names, and which was meant
+  # cannot be told. That includes the Blendful switch of an earlier build
+  if twice := named_twice(params_to_update):
+    cloudlog.warning(f"sunnylinkd.saveParams.named_twice: refused, named more than once: {', '.join(twice)}")
+    raise RemoteWriteRefused(f"refused, nothing was saved: the request names a setting more than once: {', '.join(twice)}")
   to_save: dict[str, str] = {}
   retired: bool | None = None
   for key, value in params_to_update.items():
@@ -289,25 +299,34 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
       continue
-    if key == RETIRED_KEY:
+    if key.lower() == RETIRED_KEY.lower():
       # An earlier build's Blendful switch, from a page that still shows it. This build has no such setting and
-      # stores nothing for it. What the request says of it is kept only to refuse turning lane centering on beside it
+      # stores nothing for it. What the request says of it is kept only to refuse turning lane centering on beside
+      # it, and only base64 text of a spelling of off says off
       cloudlog.warning(f"sunnylinkd.saveParams.retired: '{key}' is not a setting of this build, nothing is saved for it")
-      try:
-        raw = base64.b64decode(value)
-        retired = retired_value(gzip.decompress(raw) if compression else raw)
-      except Exception:
-        retired = retired_value(value)
+      retired = retired_sent(value, compression)
       continue
     to_save[key] = value
 
   # Decode every value first, so that only the drive-state check sits between it and its write
   decoded: dict[str, Any] = {}
+  malformed: list[str] = []
   for key, value in to_save.items():
     try:
-      decoded[key] = decode_param_from_base64_encoded_string(key, value, compression, params)
+      if key in LANE_CENTERING_KEYS:
+        # as the bytes that were sent: a switch exactly spelled on or off, a number within the setting's own range
+        decoded[key] = lane_centering_sent(key, sent_bytes(value, compression))
+      else:
+        decoded[key] = decode_param_from_base64_encoded_string(key, value, compression, params)
     except Exception as e:
+      if key in LANE_CENTERING_KEYS:
+        malformed.append(key)
       cloudlog.error(f"sunnylinkd.saveParams.exception {e}")
+  if malformed:
+    # Nothing is made of such a value, off included, and nothing else of the request is saved beside it: lane
+    # centering's settings are saved as the whole of what a request asks for them, or not at all
+    cloudlog.warning(f"sunnylinkd.saveParams.malformed: refused, no value of the setting: {', '.join(malformed)}")
+    raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(malformed)} was sent as something that is no value of that setting")
 
   # The page grays parked-only settings out while driving, but a stale page or a crafted request can still send
   # them: the device refuses the request itself, before anything is written, and re-checks before each write.

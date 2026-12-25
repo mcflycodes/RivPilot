@@ -6,6 +6,7 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -79,6 +80,9 @@ LANE_DEFAULTS = {
   "LaneCenteringE2EAuthority": b"1.0", "LaneCenteringSingleLine": b"0", "LaneCenteringSingleLineEdgeDist": b"1.5",
   "LaneCenteringSingleLineLaneDist": b"1.5",
 }
+# The record that the switch was turned on while parked, and the hold a start leaves where it could not store the
+# switch off. Neither is one of the eight, neither has a default, and a build before this one has neither
+PARKED_CHOICE, HELD_OFF, HELD_OFF_AT_THIS_START = "LaneCenteringParkedChoice", "LaneCenteringHeldOff", "RIVPILOT_LANE_CENTERING_HELD_OFF"
 # The eight as somebody set them, each one different from its default, and the switch on
 LANE_CHOSEN = {
   "LaneCenteringEnabled": b"1", "LaneCenteringGain": b"0.45", "LaneCenteringDeadband": b"0.05", "LaneCenteringOffset": b"-0.1",
@@ -113,8 +117,10 @@ class TestRivPilotMigration(OpenpilotTestCase):
     """A whole start, as the device makes one: manager_init itself, in its own order. boot() above stops short of
     it. After the migration and the cleanup the manager stores the declared default of every setting that holds
     no value, so on a device a setting is missing only until the next start. The lane centering tests go by this:
-    what they are about is what a start leaves stored, and what that selects."""
+    what they are about is what a start leaves stored, and what that selects. Each is a new manager process:
+    nothing a start before it said in its environment is there."""
     from openpilot.system.manager import manager
+    os.environ.pop(HELD_OFF_AT_THIS_START, None)
     with (patch.object(manager, "save_bootlog"), patch.object(manager, "register", return_value="test"),
           patch.object(manager, "PC", False)):
       manager.manager_init()
@@ -126,21 +132,45 @@ class TestRivPilotMigration(OpenpilotTestCase):
     return {f.name: f.read_bytes() for f in self.active.iterdir() if f.is_file()}
 
   def choose(self, values):
-    """Those of the eight stored through the store, each as its own type, as a screen or a remote write stores them."""
+    """Those of the eight stored as a screen or a remote write stores them, parked: each as its own type, and the
+    switch through turn_on and turn_off, which is the only way it is turned on."""
+    from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
     for key, held in values.items():
       default = self.params.get_default_value(key)
-      self.params.put(key, held == b"1" if isinstance(default, bool) else float(held), block=True)
+      if key == "LaneCenteringEnabled":
+        change = lane_correction.turn_on if held == b"1" else lane_correction.turn_off
+        assert change(self.params, lambda: True) == lane_correction.CONFIRMED
+      else:
+        self.params.put(key, held == b"1" if isinstance(default, bool) else float(held), block=True)
     assert {key: held for key, held in self.lane().items() if key in values} == values
+
+  def parked_choice(self, chosen=True):
+    """The record that the switch was turned on while parked, as turn_on stores it beside the switch, or none."""
+    path = self.active / PARKED_CHOICE
+    path.unlink(missing_ok=True)
+    if chosen:
+      path.write_bytes(b"1")
 
   def earlier_build(self, marker=True):
     """What a start of a build without lane centering leaves of the eight: nothing. Imitated, not run: such a
-    build declares none of them, and its cleanup of stored values it does not declare deletes all eight files.
-    Everything else stays as it is. `marker` False is the same with the migration marker gone as well, as a
-    rollback can leave it."""
-    for key in LANE_DEFAULTS:
+    build declares none of them, and its cleanup of stored values it does not declare deletes all eight files,
+    and the record of the parked choice with them. Everything else stays as it is. `marker` False is the same
+    with the migration marker gone as well, as a rollback can leave it."""
+    for key in (*LANE_DEFAULTS, PARKED_CHOICE, HELD_OFF):
       (self.active / key).unlink(missing_ok=True)
     if not marker:
       self.params.remove("RivPilotSettingsMigrated")
+
+  def build_that_declared_it_on(self):
+    """What a start of an earlier build that had lane centering, declared on by default, leaves. Imitated, not
+    run: it has all eight settings and keeps what is stored of them, stores its default, on, for a switch it
+    finds no value for, and its defaults for the rest. It has no setting for the record of the parked choice or
+    for the hold, and its cleanup deletes both."""
+    for key in (PARKED_CHOICE, HELD_OFF):
+      (self.active / key).unlink(missing_ok=True)
+    for key, default in (LANE_DEFAULTS | {"LaneCenteringEnabled": b"1"}).items():
+      if not (self.active / key).is_file():
+        (self.active / key).write_bytes(default)
 
   def selects(self):
     """The pair the two steering processes read, and what it selects."""
@@ -223,11 +253,11 @@ class TestRivPilotMigration(OpenpilotTestCase):
           assert not self.backup.exists() and not self.state.exists()
 
   def test_lane_centering_stored_values_are_kept(self):
-    # Updated straight from a build that had the setting, or started again on this one. What is stored stays, the
-    # switch on or off and all seven values beside it, all eight byte for byte, through the migration, the cleanup
+    # Started again on this build, with the switch off, or on as it was turned on while parked. What is stored
+    # stays, the switch and all seven values beside it, all eight byte for byte, through the migration, the cleanup
     # of unknown keys, the storing of defaults and further starts, with the migration marker in place or gone, and
-    # with that build's Blendful switch stored off beside them or not stored. The archive records what the first
-    # start found.
+    # with an earlier build's Blendful switch stored off beside them or not stored. The archive records what the
+    # first start found.
     for enabled in (b"1", b"0"):
       for marker in (True, False):
         for left in (None, b"0"):
@@ -240,10 +270,12 @@ class TestRivPilotMigration(OpenpilotTestCase):
             assert len(kept) == 8 and kept["LaneCenteringOffset"] == b"-0.1" and all(kept[key] != LANE_DEFAULTS[key] or key == "LaneCenteringEnabled"
                                                                                        for key in kept)
             self.seed(SpeedLimitMode=1, **{key: held.decode() for key, held in kept.items()})
+            self.parked_choice(enabled == b"1")
             self.left(left)
             for _ in range(3):
               self.start()
               assert self.lane() == kept
+              assert (self.active / PARKED_CHOICE).is_file() == (enabled == b"1") and not (self.active / HELD_OFF).exists()
               assert self.params.get("LaneCenteringEnabled") is (enabled == b"1")
               assert self.selects() == ((False, enabled == b"1"), "centering" if enabled == b"1" else "none")
               assert not (self.active / self.BLENDFUL).exists(), "deleted by the first start: this build has no such setting"
@@ -252,6 +284,81 @@ class TestRivPilotMigration(OpenpilotTestCase):
             archive = json.loads(self.backup.read_bytes())
             assert archive["LaneCenteringEnabled"] == enabled.hex() and archive["LaneCenteringGain"] == b"0.45".hex()
             assert archive["LaneCenteringOffset"] == b"-0.1".hex() and self.BLENDFUL not in archive
+            assert PARKED_CHOICE not in archive and HELD_OFF not in archive, "the record of the choice is never archived"
+
+  def test_lane_centering_left_on_by_a_build_that_declared_it_on_comes_up_off(self):
+    # Updated straight from a build that declared the switch on by default. Its store holds the switch on and all
+    # seven values beside it, each one valid: all eight, whether anybody chose any of them or the build stored
+    # every one as its default. Nothing in them says it was chosen, so it is not: off is stored, the seven values
+    # are kept byte for byte, and it stays off through every start until it is turned on, parked. The same with
+    # the migration marker in place or gone, and with that build's Blendful switch stored off or not stored.
+    for seven in (LANE_CHOSEN, LANE_DEFAULTS):
+      for marker in (True, False):
+        for left in (None, b"0"):
+          with self.subTest(defaults=seven is LANE_DEFAULTS, marker=marker, left=left):
+            self.params.clear_all()
+            self.backup.unlink(missing_ok=True)
+            self.state.unlink(missing_ok=True)
+            self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+            found = seven | {"LaneCenteringEnabled": b"1"}
+            self.seed(SpeedLimitMode=1, **{key: held.decode() for key, held in found.items()})
+            self.left(left)
+            assert self.lane() == found and not (self.active / PARKED_CHOICE).exists()
+            assert self.selects()[1] == "none", "before the start has done anything: on with no record selects nothing"
+            for _ in range(3):
+              self.start()
+              assert self.lane() == found | {"LaneCenteringEnabled": b"0"}
+              assert self.selects() == ((False, False), "none")
+              assert not (self.active / PARKED_CHOICE).exists() and not (self.active / HELD_OFF).exists()
+              if not marker:
+                self.params.remove("RivPilotSettingsMigrated")
+            assert json.loads(self.backup.read_bytes())["LaneCenteringEnabled"] == b"1".hex(), "the archive records the on it found"
+            # and it is on again only by being turned on, parked: every start after that keeps it
+            self.choose({"LaneCenteringEnabled": b"1"})
+            for _ in range(2):
+              self.start()
+              assert self.lane() == found and self.selects() == ((False, True), "centering")
+
+  def test_lane_centering_turned_off_is_not_turned_on_again_by_a_trip_to_a_build_that_declared_it_on(self):
+    # Turned on while parked here, or left off, or turned on and then off. Then back to a build that had lane
+    # centering on by default, and forward again. That build keeps what is stored of the eight, stores on where it
+    # finds no switch, and deletes the record of the parked choice, which it has no setting for
+    # (build_that_declared_it_on). Coming back, the switch may be on with all seven values valid beside it, and
+    # there is no record: off is stored. Nothing a build in between stored turns it on again.
+    for chosen in ("on", "off", "on then off", "never stored"):
+      for lost in (False, True):  # the switch's own file lost on the way, so that build stored its default, on
+        with self.subTest(chosen=chosen, lost=lost):
+          self.params.clear_all()
+          self.backup.unlink(missing_ok=True)
+          self.state.unlink(missing_ok=True)
+          self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
+          self.seed(SpeedLimitMode=1)
+          self.start()
+          seven = {key: held for key, held in LANE_CHOSEN.items() if key != "LaneCenteringEnabled"}
+          self.choose(seven)
+          if chosen != "never stored":
+            self.choose({"LaneCenteringEnabled": b"1" if chosen.startswith("on") else b"0"})
+          if chosen == "on then off":
+            self.start()
+            assert self.selects()[1] == "centering"
+            self.choose({"LaneCenteringEnabled": b"0"})
+          self.start()
+          assert self.selects()[1] == ("centering" if chosen == "on" else "none")
+
+          if lost:
+            (self.active / "LaneCenteringEnabled").unlink()
+          self.build_that_declared_it_on()
+          on_there = lost or chosen == "on"
+          assert self.lane() == LANE_CHOSEN | {"LaneCenteringEnabled": b"1" if on_there else b"0"}
+          assert self.selects()[1] == "none", "nothing is selected by what that build left, before any start here"
+          for _ in range(3):
+            self.start()
+            assert self.lane() == LANE_CHOSEN | {"LaneCenteringEnabled": b"0"}, "off, and the seven values as they were"
+            assert self.selects() == ((False, False), "none")
+            assert not (self.active / PARKED_CHOICE).exists() and not (self.active / HELD_OFF).exists()
+          self.choose({"LaneCenteringEnabled": b"1"})
+          self.start()
+          assert self.selects() == ((False, True), "centering")
 
   def test_lane_centering_on_without_all_of_its_own_settings_comes_up_off(self):
     # The switch stored on and one of its seven settings not stored, as after an update from a build that did not
@@ -267,10 +374,12 @@ class TestRivPilotMigration(OpenpilotTestCase):
           self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
           self.seed(SpeedLimitMode=1, **{key: held.decode() for key, held in LANE_CHOSEN.items() if key not in (missing, "LaneCenteringEnabled")},
                     LaneCenteringEnabled=enabled.decode())
+          self.parked_choice(enabled == b"1")  # chosen while parked, so that only the missing setting is in the way
           for _ in range(2):
             self.start()
             assert self.lane() == LANE_CHOSEN | {"LaneCenteringEnabled": b"0", missing: LANE_DEFAULTS[missing]}
             assert self.selects() == ((False, False), "none")
+            assert not (self.active / PARKED_CHOICE).exists(), "the record went with the switch: the default changes nothing"
     # and it is on again only by being turned on: every start after that keeps it, whole now
     self.choose({"LaneCenteringEnabled": b"1"})
     for _ in range(2):
@@ -289,13 +398,14 @@ class TestRivPilotMigration(OpenpilotTestCase):
         self.state.unlink(missing_ok=True)
         self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
         self.seed(SpeedLimitMode=1, **{key: held.decode() for key, held in LANE_CHOSEN.items()})
+        self.parked_choice()  # even with the record of a parked choice beside it
         self.left(left)
         assert self.selects()[1] == "none", "before the start has done anything: held off by the leftover"
         for _ in range(3):
           self.start()
           assert self.lane() == LANE_CHOSEN | {"LaneCenteringEnabled": b"0"}
           assert self.selects() == ((False, False), "none")
-          assert not (self.active / self.BLENDFUL).exists()
+          assert not (self.active / self.BLENDFUL).exists() and not (self.active / PARKED_CHOICE).exists()
         assert self.BLENDFUL not in json.loads(self.backup.read_bytes()), "and it is not archived either"
     # a folder there is not something the cleanup deletes. Lane centering is off all the same, and stays held off
     self.choose({"LaneCenteringEnabled": b"1"})
@@ -371,9 +481,9 @@ class TestRivPilotMigration(OpenpilotTestCase):
         assert self.backup.read_bytes() == saved and self.state.read_bytes() == MIGRATION_COMPLETE
         assert self.params.get("SPStopDistance") == 50
 
-  def test_lane_centering_is_turned_on_again_only_by_storing_it(self):
-    # After coming back off it stays off through any number of starts, and a value stored afterwards, on or
-    # off, is kept like any other. Storing it is what the screens and a remote write do, parked.
+  def test_lane_centering_is_turned_on_again_only_by_turning_it_on_while_parked(self):
+    # After coming back off it stays off through any number of starts, and what is chosen afterwards, on or off,
+    # is kept like any other. Choosing it is what the screens and a remote write do, parked.
     self.seed(SpeedLimitMode=1, LaneCenteringEnabled=1)
     self.start()
     self.earlier_build()
@@ -386,6 +496,13 @@ class TestRivPilotMigration(OpenpilotTestCase):
         self.start()
         assert self.lane() == LANE_DEFAULTS | {"LaneCenteringEnabled": chosen}
         assert self.selects()[1] == ("centering" if chosen == b"1" else "none")
+    # a plain write of on is not that: whatever stored it, it selects nothing and the next start stores it off
+    self.choose({"LaneCenteringEnabled": b"0"})
+    for _ in range(2):
+      self.params.put_bool("LaneCenteringEnabled", True, block=True)
+      assert self.lane() == LANE_DEFAULTS | {"LaneCenteringEnabled": b"1"} and self.selects()[1] == "none"
+      self.start()
+      assert self.lane() == LANE_DEFAULTS and self.selects() == ((False, False), "none")
 
   def test_lane_centering_archive_never_turns_it_on(self):
     # Whatever the archive holds for the switch, on included, none of it is written: with the migration finished,
@@ -433,6 +550,8 @@ class TestRivPilotMigration(OpenpilotTestCase):
             switch.rmdir()
           switch.unlink(missing_ok=True)
           make()
+          self.parked_choice()  # as it was beside the switch that was turned on, each time
+          (self.active / HELD_OFF).unlink(missing_ok=True)
           self.left(blendful)
           left = beside if blendful == b"1" else alone
           for _ in range(2):
@@ -464,6 +583,7 @@ class TestRivPilotMigration(OpenpilotTestCase):
           self.state.unlink(missing_ok=True)
           self.params.put("CarPlatformBundle", {"brand": "rivian"}, block=True)
           self.seed(SpeedLimitMode=1, **{key: held.decode() for key, held in LANE_CHOSEN.items()})
+          self.parked_choice()
           self.left(before)
           self.start()
           assert not (self.active / self.BLENDFUL).exists(), "nothing of it is left for the earlier build to find"

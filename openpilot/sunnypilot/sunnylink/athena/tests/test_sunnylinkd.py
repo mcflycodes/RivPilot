@@ -19,7 +19,7 @@ from openpilot.common.params import Params, UnknownKeyName
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, leave, put_file, put_folder, store_pair, \
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, hold_store, is_held, leave, put_file, put_folder, store_pair, \
                                                                              values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import DeviceRuleInputs, RemoteWriteRefused
 from openpilot.common.test import OpenpilotTestCase
@@ -572,15 +572,16 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
       order.append(key)
       real(params, key, value, block)
 
-    for value, expected in ((True, ["LongitudinalPersonality", "LaneCenteringGain", "IsMetric", "LaneCenteringEnabled"]),
+    # turned on, the record that it was chosen while parked is stored straight before it, by turn_on as well
+    for value, expected in ((True, ["LongitudinalPersonality", "LaneCenteringGain", "IsMetric", lane_correction.CHOICE_KEY, "LaneCenteringEnabled"]),
                             (False, ["LaneCenteringEnabled", "LongitudinalPersonality", "LaneCenteringGain", "IsMetric"])):
       self._store(None, not value)
       del order[:]
       with mock.patch.object(Params, "put", put), mock.patch.object(Params, "put_bool", lambda *a, **k: put(*a, **k, real=real_put_bool)):
         sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1" if value else "0"), "LongitudinalPersonality": _b64("2"),
                                "LaneCenteringGain": _b64("0.2"), "IsMetric": _b64("1")})
-      assert order[:4] == expected, order
-      assert self.params.get("LaneCenteringEnabled") is value
+      assert order[:len(expected)] == expected, order
+      assert self.params.get("LaneCenteringEnabled") is value and self._stored() == (False, value)
     # and only turn_on stores it on, only turn_off off: a request that names neither goes near neither
     with mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_on", side_effect=AssertionError("turn_on")), \
          mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_off", side_effect=AssertionError("turn_off")):
@@ -646,7 +647,10 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
       version = self._version()
       with dropping, self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
         self._save(**{key: False})
-      assert self._stored() == (False, True) and self._version() == version
+      # Off was asked for while parked. The switch still says on and is no choice any more: the record of the
+      # parked choice was taken away with the request, so nothing is selected, and it is not reported saved
+      assert self.params.get(key) is True and self._stored() == (False, None) and self._version() == version
+      assert lane_correction.selection(self.params) == lane_correction.NONE
     with self.subTest(request="another setting, then this one on"):
       self._store(None, False)
       version = self._version()
@@ -661,42 +665,36 @@ class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
     # Turning it on reads what an earlier build left as out of the way first, under the lock, and that read may
     # wait for a write in progress. The drive starts during it: the device says so, or the manager has stored it
     self._car("rivian", this_drive=True)
-    read, write = lane_correction.read_switches, lane_correction._write
+    read = lane_correction.reading
     key = "LaneCenteringEnabled"
     for how in ("the device says so", "the manager stored it", "it does not start"):
       with self.subTest(how=how):
         self.params.put_bool("IsOffroad", True, block=True)
         self._store(None, False)
         version = self._version()
-        started, writing, during = [None], [False], []
+        started, during = [None], []
 
-        def one_write(*args, write=write, writing=writing, **kwargs):
-          writing[0] = True
-          try:
-            return write(*args, **kwargs)
-          finally:
-            writing[0] = False
-
-        def reading(params, keys, wait=0.0, read=read, writing=writing, during=during, started=started, how=how):
-          held = read(params, keys, wait)
-          if writing[0]:
-            during.append((keys, wait))
+        def reading(params, wait=0.0, read=read, during=during, started=started, how=how):
+          held = read(params, wait)
+          if wait > 0.0:  # the one read that may wait: turn_on's own, of the leftover and of the hold
+            during.append(wait)
             if how == "the device says so":
               started[0] = True
             elif how == "the manager stored it":
               params.put_bool("IsOffroad", False, block=True)
           return held
 
-        with mock.patch.object(lane_correction, "read_switches", reading), mock.patch.object(lane_correction, "_write", one_write), \
+        with mock.patch.object(lane_correction, "reading", reading), \
              mock.patch.object(sunnylinkd, "device_started", lambda started=started: started[0]):
           if how == "it does not start":
             self._save(**{key: True})
           else:
             with self.assertRaisesRegex(RemoteWriteRefused, f"drive started during the request; saved: nothing; not saved from {key} on"):
               self._save(**{key: True})
-        assert during == [((RETIRED_KEY,), lane_correction.WRITER_WAIT)]
+        assert during == [lane_correction.WRITER_WAIT]
         stored_it = how == "it does not start"
         assert self.params.get(key) is stored_it and self._version() == version + stored_it
+        assert (lane_correction.stored_now(self.params, lane_correction.CHOICE_KEY) is True) == stored_it, "nor is the record of a choice"
 
   def test_a_write_that_lands_while_the_store_stays_busy_is_not_reported_unsaved(self):
     # The write lands, and other writers keep the store's lock for longer than the request waits to read its value
@@ -1102,9 +1100,162 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
           continue
         with self.subTest(key=key, text=text):
           before, version = self._held(), self._version()
-          with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
+          with self.assertRaisesRegex(RemoteWriteRefused, f"refused, nothing was saved: {key} was sent as something that is no value"):
             sunnylinkd.saveParams({key: _b64(text)})
           assert self._held() == before and self._version() == version
+
+  # Each of the seven with values that are no value of it: text that is no plain number, and numbers outside the
+  # range the setting has on every screen. Then the ends of the range, which are values of it
+  NO_NUMBER = ("", " ", "abc", "0.3x", "0x1", "1_0", "0.2 ", " 0.2", "0.2\n", "1e", "--1", "٠.٢", "True", "[0.2]", '"0.2"')
+  OUT_OF_RANGE = {"LaneCenteringOffset": ("-0.31", "0.5", "1e3"), "LaneCenteringE2EAuthority": ("-0.1", "1.1"), "LaneCenteringGain": ("-0.1", "1.01", "5"),
+                  "LaneCenteringDeadband": ("-0.01", "0.16"), "LaneCenteringSingleLineEdgeDist": ("1.19", "1.81", "0"),
+                  "LaneCenteringSingleLineLaneDist": ("1.19", "1.81", "-1.5")}
+  ENDS = {"LaneCenteringOffset": ("-0.3", "0.3", "0.30000000000000004", "3e-1"), "LaneCenteringE2EAuthority": ("0", "1", "1.0", ".5"),
+          "LaneCenteringGain": ("0.0", "1.0"), "LaneCenteringDeadband": ("0", "0.15", "0.15000000000000002"),
+          "LaneCenteringSingleLineEdgeDist": ("1.2", "1.8", "+1.5"), "LaneCenteringSingleLineLaneDist": ("1.2", "1.8")}
+
+  def test_a_value_that_is_no_value_of_the_setting_refuses_the_whole_request(self):
+    # judged as the bytes that were sent, before anything is made of them: nothing of the request is saved, not
+    # the settings named before it, not those after it, and not lane centering's switch
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_RANGES
+    assert set(self.OUT_OF_RANGE) == set(self.ENDS) == set(TUNING_RANGES) == set(TUNING) - {"LaneCenteringSingleLine"}
+    cases = [(key, text) for key in TUNING_RANGES for text in (*self.NO_NUMBER, *self.OUT_OF_RANGE[key])]
+    cases += [("LaneCenteringSingleLine", text) for text in ("", "2", "on", "off", "t", "f", "y", "1 ", " 1", "1\n", "0.0", "1.0", "None", "é")]
+    self.params.put("LongitudinalPersonality", 1, block=True)
+    for key, text in cases:
+      for compression in (False, True):
+        with self.subTest(key=key, text=text, compression=compression):
+          before, version = self._held(), self._version()
+          raw = gzip.compress(text.encode()) if compression else text.encode()
+          request = {"LongitudinalPersonality": _b64("2"), key: base64.b64encode(raw).decode(), "IsMetric": _b64("1"),
+                     "LaneCenteringEnabled": base64.b64encode(gzip.compress(b"1") if compression else b"1").decode()}
+          if compression:
+            request["LongitudinalPersonality"] = base64.b64encode(gzip.compress(b"2")).decode()
+            request["IsMetric"] = base64.b64encode(gzip.compress(b"1")).decode()
+          for names in (list(request), list(reversed(request))):
+            with self.assertRaisesRegex(RemoteWriteRefused, f"refused, nothing was saved: {key} was sent as something that is no value"):
+              sunnylinkd.saveParams({name: request[name] for name in names}, compression)
+            assert self._held() == before and self._version() == version
+            assert self.params.get("LongitudinalPersonality") == 1 and not self.params.get_bool("LaneCenteringEnabled")
+    # text that is not base64 from end to end, and a value that is not text at all
+    for sent in ("###", "MC4y!", "MC4y\nMC4y", "MC4", 0.2, 1, True, None, b"MC4y", ["MC4y"]):
+      for key in ("LaneCenteringGain", "LaneCenteringSingleLine"):
+        with self.subTest(key=key, sent=sent):
+          before, version = self._held(), self._version()
+          with self.assertRaisesRegex(RemoteWriteRefused, f"refused, nothing was saved: {key} was sent as something that is no value"):
+            sunnylinkd.saveParams({"IsMetric": _b64("1"), key: sent})  # type: ignore[dict-item]
+          assert self._held() == before and self._version() == version
+    # the ends of each range, and every spelling of a switch, are values and are saved as what they say
+    for key, texts in self.ENDS.items():
+      for text in texts:
+        with self.subTest(key=key, text=text):
+          sunnylinkd.saveParams({key: _b64(text)})
+          _, low, high = TUNING_RANGES[key]
+          assert isinstance(self.params.get(key), float) and low - 1e-6 <= self.params.get(key) <= high + 1e-6
+          assert abs(self.params.get(key) - float(text)) < 1e-12
+    for text, value in (("1", True), ("0", False), ("true", True), ("False", False), ("TRUE", True), ("no", False), ("Yes", True)):
+      sunnylinkd.saveParams({"LaneCenteringSingleLine": _b64(text)})
+      assert self.params.get("LaneCenteringSingleLine") is value
+
+  def test_a_request_that_names_a_setting_twice_in_any_case_is_refused_whole(self):
+    # The store has one setting for a name whatever its case, so a request that holds two values for it does not
+    # say which it means. Nothing of it is saved. That goes for every setting, and for the Blendful switch of an
+    # earlier build, which a request could otherwise name as off in one spelling and on in another
+    self.params.put("LongitudinalPersonality", 1, block=True)
+    store_pair(self.params, None, False)
+    for request, twice in (({"LaneCenteringGain": _b64("0.2"), "lanecenteringgain": _b64("0.9")}, "lanecenteringgain"),
+                           ({"LaneCenteringEnabled": _b64("0"), "LANECENTERINGENABLED": _b64("1")}, "LANECENTERINGENABLED"),
+                           ({"lanecenteringenabled": _b64("1"), "LaneCenteringEnabled": _b64("0")}, "LaneCenteringEnabled"),
+                           ({"LaneCenteringEnabled": _b64("1"), RETIRED_KEY: _b64("0"), RETIRED_KEY.lower(): _b64("1")}, RETIRED_KEY.lower()),
+                           ({"LaneCenteringEnabled": _b64("1"), RETIRED_KEY.upper(): _b64("1"), RETIRED_KEY: _b64("0")}, RETIRED_KEY),
+                           ({"IsMetric": _b64("1"), "ismetric": _b64("0"), "LongitudinalPersonality": _b64("2")}, "ismetric"),
+                           ({"LaneCenteringSingleLine": _b64("1"), "LaneCenteringsingleline": _b64("1")}, "LaneCenteringsingleline")):
+      for names in (list(request), list(reversed(request))):
+        with self.subTest(names=names):
+          before, version = self._held(), self._version()
+          # of the two spellings, the one that comes second in the request is the one the refusal names
+          second = [name for name in names if [other.lower() for other in names].count(name.lower()) == 2][1]
+          assert second == twice or names != list(request)
+          with self.assertRaisesRegex(RemoteWriteRefused, f"refused, nothing was saved: the request names a setting more than once: {second}$"):
+            sunnylinkd.saveParams({name: request[name] for name in names})
+          assert self._held() == before and self._version() == version and self.params.get("LongitudinalPersonality") == 1
+          assert lane_correction.stored(self.params) == (False, False)
+    # one name in a case of its own is still one setting, and the Blendful switch is known in any case: on in any
+    # spelling beside turning lane centering on, the request is refused whole
+    for name in (RETIRED_KEY.lower(), RETIRED_KEY.upper(), RETIRED_KEY):
+      with self.subTest(name=name):
+        with self.assertRaisesRegex(RemoteWriteRefused, "refused, nothing was saved: the request also turns on Blendful"):
+          sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1"), name: _b64("1"), "LongitudinalPersonality": _b64("2")})
+        assert lane_correction.stored(self.params) == (False, False) and self.params.get("LongitudinalPersonality") == 1
+        sunnylinkd.saveParams({name: _b64("1"), "LongitudinalPersonality": _b64("2")})
+        assert self.params.get("LongitudinalPersonality") == 2, "named alone it is nothing to save, and nothing to refuse"
+        assert not os.path.lexists(self.params.get_param_path(name)), "and nothing is stored for it, in any case"
+        self.params.put("LongitudinalPersonality", 1, block=True)
+
+  def test_a_malformed_switch_is_neither_on_nor_off(self):
+    # Text for lane centering's switch that is no spelling of on or of off. The general decoding takes every such
+    # text for off. Here nothing is made of it: the request is refused whole, and the switch stays what it was
+    for stored in (False, True):
+      for text in ("", " ", "2", "-1", "on", "off", "t", "f", "y", "truee", "1 ", " 1", "1\n", "\n0", "0.0", "1.0", "None", "null", "é", "１", "yes!", "0;1"):
+        with self.subTest(stored=stored, text=text):
+          store_pair(self.params, None, stored)
+          self.params.put("LongitudinalPersonality", 1, block=True)
+          version = self._version()
+          for request in ({"LaneCenteringEnabled": _b64(text)}, {"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64(text)},
+                          {"LaneCenteringEnabled": _b64(text), "LongitudinalPersonality": _b64("2")}):
+            with self.assertRaisesRegex(RemoteWriteRefused, "refused, nothing was saved: LaneCenteringEnabled was sent as something that is no value"):
+              sunnylinkd.saveParams(request)
+            assert lane_correction.stored(self.params) == (False, stored) and self.params.get("LongitudinalPersonality") == 1
+            assert self._version() == version
+    # The switch under a name in another case is no setting of the store, which goes by the exact name: nothing is
+    # stored for it, on or off, and the rest of the request is saved
+    for name in ("lanecenteringenabled", "LANECENTERINGENABLED", "Lanecenteringenabled"):
+      for stored in (False, True):
+        with self.subTest(name=name, stored=stored):
+          store_pair(self.params, None, stored)
+          sunnylinkd.saveParams({name: _b64("0" if stored else "1"), "LongitudinalPersonality": _b64("2")})
+          assert lane_correction.stored(self.params) == (False, stored) and self.params.get("LongitudinalPersonality") == 2
+          assert not os.path.lexists(self.params.get_param_path(name))
+          self.params.put("LongitudinalPersonality", 1, block=True)
+    # every spelling of on and of off is taken as that, in any case
+    for text, value in (("1", True), ("0", False), ("true", True), ("false", False), ("True", True), ("FALSE", False), ("yes", True), ("No", False)):
+      with self.subTest(text=text):
+        store_pair(self.params, None, not value)
+        sunnylinkd.saveParams({"LaneCenteringEnabled": _b64(text)})
+        assert lane_correction.stored(self.params) == (False, value)
+
+  def test_the_record_of_the_parked_choice_and_the_hold_are_never_written_by_a_request(self):
+    # Neither is a setting anybody sends. A request that names one, in the store's own spelling or another case,
+    # changes nothing of it: lane centering is not made a choice by a request, and a hold is not lifted by one
+    from openpilot.sunnypilot.sunnylink import parked_only
+    record, hold_key = lane_correction.CHOICE_KEY, lane_correction.HOLD_KEY
+    assert {record, hold_key} == set(parked_only.DEVICE_KEPT_KEYS) and {record, hold_key} <= set(sunnylinkd.BLOCKED_PARAMS)
+    store_pair(self.params, None, True, chosen=False)  # stored on with no record: what a default left
+    assert lane_correction.stored(self.params) == (False, None)
+    for name in (record, record.lower(), record.upper()):
+      for said in ("1", "true", "0"):
+        with self.subTest(name=name, said=said):
+          sunnylinkd.saveParams({name: _b64(said), "IsMetric": _b64("1")})
+          assert not os.path.lexists(self.params.get_param_path(record)) and lane_correction.stored(self.params) == (False, None)
+          assert lane_correction.selection(self.params) == lane_correction.NONE
+    hold(self.params, True)
+    store_pair(self.params, None, True)
+    for name in (hold_key, hold_key.lower()):
+      for said in ("0", "false", ""):
+        with self.subTest(name=name, said=said):
+          sunnylinkd.saveParams({name: _b64(said), "IsMetric": _b64("0")})
+          assert is_held(self.params) and lane_correction.selection(self.params) == lane_correction.NONE
+    # and with a hold in the store a request does not turn it on: only a start lifts the hold
+    store_pair(self.params, None, False)
+    with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled could not be stored"):
+      sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1")})
+    assert lane_correction.stored(self.params) == (False, False)
+    # the general writer drops them as well, whoever calls it
+    hold(self.params, None)
+    written: list[str] = []
+    parked_only.write_guarded({record: True, hold_key: False, "IsMetric": True}, self.params, parked_only.schema_rules(), "test", written,
+                              device=lambda: (False, 0.0))
+    assert written == ["IsMetric"] and not os.path.lexists(self.params.get_param_path(record))
 
   def test_its_own_device_state_ages_on_its_own(self):
     with mock.patch.object(sunnylinkd, "_device_seen", None):

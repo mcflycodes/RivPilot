@@ -6,7 +6,6 @@ import collections
 import fcntl
 import itertools
 import math
-import multiprocessing
 import os
 import random
 import re
@@ -24,16 +23,14 @@ from openpilot.cereal import custom, log
 from openpilot.common.params import ParamKeyFlag, Params, UnknownKeyName
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (CENTERING, CENTERING_KEY, CONFIRMED, KEPT, KEYS, NONE, NOT_ON,
-                                                                          NOT_SETTLED, REJECTED, RETIRED_KEY, TURNED_OFF, UNCONFIRMED,
-                                                                          CommandHistory, CommandProofs, LaneCorrection,
-                                                                          centering_selected, held_off, publish_command, read_back,
-                                                                          read_back_value, read_switches, selected, selection,
-                                                                          selection_lock, settle_at_start, stamp_command, store_value,
-                                                                          stored, turn_off, turn_on)
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import BusyOnceWritten, SwitchFiles, hold_store, leave, put_file, \
-                                                                             put_folder, put_link, store_busy, store_pair, \
-                                                                             store_switch, values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (CENTERING, CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_ENV, HOLD_KEY, KEYS,
+                                                                         NONE, REJECTED, RETIRED_KEY, UNCONFIRMED, CommandHistory, CommandProofs,
+                                                                         LaneCorrection, Reading, centering_selected, held_off, publish_command,
+                                                                         read_back, read_back_value, read_switches, reading, selected, selection,
+                                                                         stamp_command, store_value, stored, turn_on)
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import (PARKED, TUNING, BusyOnceWritten, SwitchFiles, hold, leave, put_file,
+                                                                              put_folder, put_link, raw, record_choice, start_environment, store_busy,
+                                                                              store_centering, store_pair, store_switch, values_folder)
 
 
 class FakeParams(SwitchFiles):
@@ -95,23 +92,6 @@ def restarted(model_v2_msg):
   return command(model_v2_msg.modelV2.frameId, model_v2_msg.modelV2.action.desiredCurvature, model_v2_msg.modelV2.timestampEof)
 
 
-def raw(params, key: str) -> bytes | None:
-  """That setting's file as it is: None when there is none."""
-  try:
-    with open(os.path.join(values_folder(params), key), "rb") as f:
-      return f.read()
-  except FileNotFoundError:
-    return None
-
-
-def raw_or_none(params, key: str) -> bytes | None:
-  """The same, with None for anything that is not a file that can be read."""
-  try:
-    return raw(params, key)
-  except OSError:
-    return None
-
-
 class TestSettings(OpenpilotTestCase):
   def test_only_a_plain_on_beside_a_plain_off_selects_lane_centering(self):
     values = (True, False, None, 1, 0, "1", "0", b"1", 1.0)
@@ -165,18 +145,94 @@ class TestSettings(OpenpilotTestCase):
     leave(params, True)
     assert stored(params) == (True, False) and selection(params) == NONE and not centering_selected(params) and not held_off(params)
     # Both stored on, where an earlier build ran neither: neither here. Nothing is rewritten to settle it by a read
-    params.put_bool(CENTERING_KEY, True, block=True)
+    store_centering(params, True)
     assert stored(params) == (True, True) and selection(params) == NONE and held_off(params) and not centering_selected(params)
     assert raw(params, RETIRED_KEY) == b"1" and raw(params, CENTERING_KEY) == b"1"
-    params.put_bool(CENTERING_KEY, False, block=True)
+    store_centering(params, False)
     assert selection(params) == NONE
-    # lane centering only by its own stored on, beside a leftover that is off or not there
+    # lane centering only by its own stored on, as a parked choice, beside a leftover that is off or not there
     leave(params, False)
     assert selection(params) == NONE
-    params.put_bool(CENTERING_KEY, True, block=True)
+    store_centering(params, True)
     assert stored(params) == (False, True) and selection(params) == CENTERING and centering_selected(params) and not held_off(params)
     leave(params, None)
     assert stored(params) == (False, True) and centering_selected(params)
+
+  def test_a_switch_stored_on_is_a_choice_only_beside_the_record_that_it_was_turned_on_while_parked(self):
+    # The store declares the record and the hold, and no default for either: a start stores neither
+    params = Params()
+    for key in (CHOICE_KEY, HOLD_KEY):
+      assert key.encode() in params.all_keys() and params.get_default_value(key) is None and params.get(key) is None
+    assert CHOICE_KEY.encode() in params.all_keys(ParamKeyFlag.BACKUP) and HOLD_KEY.encode() not in params.all_keys(ParamKeyFlag.BACKUP)
+    # the switch on by itself, as a build that declared it on stored it by default: not known to be a choice
+    for leftover in (None, False):
+      leave(params, leftover)
+      params.put_bool(CENTERING_KEY, True, block=True)
+      assert reading(params) == Reading(False, True, False, False)
+      assert stored(params) == (False, None) and selection(params) == NONE and not centering_selected(params) and not held_off(params)
+      assert lane_correction.centering_choice(stored(params)) == (False, False), "not selected, and not plainly turned off either"
+      assert lane_correction.Selection(params, 100, 0.0).pair == (False, None)
+    # every setting of its own stored beside it changes nothing: a start stores each of their defaults
+    for key in params.all_keys():
+      if (default := params.get_default_value(key)) is not None and params.get(key) is None:
+        params.put(key, default, block=True)
+    assert params.get(CHOICE_KEY) is None and params.get(HOLD_KEY) is None, "no default was stored for either"
+    assert stored(params) == (False, None) and not centering_selected(params)
+    # only exactly on is the record
+    for contents in (b"0", b"", b"2", b"1\n", b"11", b"true", b"on", b"\x01"):
+      with self.subTest(record=contents):
+        record_choice(params, contents)
+        assert stored(params) == (False, None) and not centering_selected(params)
+    for spoil in (lambda: put_folder(params, CHOICE_KEY), lambda: put_link(params, CHOICE_KEY, CENTERING_KEY),
+                  lambda: put_link(params, CHOICE_KEY, "nowhere")):
+      spoil()
+      assert stored(params) == (False, None) and not centering_selected(params), "a record that cannot be read is no record"
+    put_file(params, CHOICE_KEY, None)
+    record_choice(params, True)
+    assert reading(params) == Reading(False, True, True, False) and stored(params) == (False, True) and centering_selected(params)
+    # the record without the switch selects nothing, and a switch that is off is off whatever is beside it
+    params.put_bool(CENTERING_KEY, False, block=True)
+    assert stored(params) == (False, False) and not centering_selected(params)
+    params.remove(CENTERING_KEY)
+    assert stored(params) == (False, False) and not centering_selected(params)
+
+  def test_held_off_selects_nothing_whatever_else_is_stored(self):
+    params = Params()
+    store_pair(params, False, True)
+    assert centering_selected(params)
+    # anything in the hold's file but a plain off holds: a hold that cannot be read is not taken for none
+    for contents in (b"1", b"", b"2", b"1\n", b"true", b"00"):
+      with self.subTest(hold=contents):
+        hold(params, contents)
+        assert reading(params) == Reading(False, True, True, True)
+        assert stored(params) == (False, None) and selection(params) == NONE and not centering_selected(params)
+        assert lane_correction.centering_choice(stored(params)) == (False, False), "taken out at once, not eased out"
+    for spoil in (lambda: put_folder(params, HOLD_KEY), lambda: put_link(params, HOLD_KEY, "nowhere")):
+      spoil()
+      assert stored(params) == (False, None) and not centering_selected(params)
+    put_file(params, HOLD_KEY, None)
+    for contents in (b"0", None):
+      hold(params, contents)
+      assert stored(params) == (False, True) and centering_selected(params), "a plain off, or no file, holds nothing"
+    # said in the environment by the start this process came from: the same, with nothing in the store
+    with start_environment():
+      os.environ[HOLD_ENV] = "1"
+      assert lane_correction.held_at_this_start() and reading(params) == Reading(False, True, True, True)
+      assert stored(params) == (False, None) and not centering_selected(params)
+      assert lane_correction.Selection(params, 100, 0.0).pair == (False, None)
+      assert turn_on(params, PARKED) == REJECTED
+    assert centering_selected(params)
+    # a switch that is off stays plainly off while held: there is nothing to take out
+    hold(params, True)
+    store_centering(params, False)
+    assert stored(params) == (False, False)
+    # a store that cannot be read at all gives nothing as known, and held
+
+    class Nowhere:
+      def get_param_path(self, key=""):
+        return os.path.join("/no/such/folder/d", key)
+
+    assert reading(Nowhere()) == Reading(None, None, False, True) and stored(Nowhere()) == (None, None)
 
   def test_nothing_here_writes_a_setting(self):
     for retired, centering in itertools.product((True, False), repeat=2):
@@ -342,7 +398,7 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
     assert None in lane_correction.Selection(params, 100, 0.0).pair
     if key == RETIRED_KEY:
       before = raw(params, CENTERING_KEY)
-      assert turn_on(params) == REJECTED and raw(params, CENTERING_KEY) == before, "not known is not off"
+      assert turn_on(params, PARKED) == REJECTED and raw(params, CENTERING_KEY) == before, "not known is not off"
     assert not read_back(params, key, True) and not read_back(params, key, False)
 
   def test_a_switch_that_cannot_be_read_is_not_its_default_and_not_off(self):
@@ -458,8 +514,10 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
       assert stored(Declares(declares)) == (False, False) and selection(Declares(declares)) == NONE, declares
       assert not centering_selected(Declares(declares))
     params.put_bool(CENTERING_KEY, True, block=True)
-    assert stored(Declares(False)) == (False, True) and centering_selected(Declares(False)), "stored on is on"
-    params.remove(CENTERING_KEY)
+    assert stored(Declares(False)) == (False, None) and not centering_selected(Declares(False)), "stored on by itself is no choice"
+    record_choice(params, True)
+    assert stored(Declares(False)) == (False, True) and centering_selected(Declares(False)), "stored on as a parked choice is on"
+    store_centering(params, None)
 
   def test_a_read_that_fails_does_not_wait_and_a_busy_store_is_nothing_else(self):
     # The two are told apart: None is a write in progress and nothing else, and only that is ever waited for
@@ -786,8 +844,9 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         writer.start()
         params = Params()
         seen: collections.Counter = collections.Counter()
-        deadline = time.monotonic() + 0.6
-        while time.monotonic() < deadline:
+        # for a while, and on a busy machine for as long as it takes the writer to go round a few times
+        deadline, latest = time.monotonic() + 0.6, time.monotonic() + 30.0
+        while time.monotonic() < deadline or (rounds[0] < 3 and time.monotonic() < latest):
           seen[lane_correction.snapshot(params)] += 1
           seen[lane_correction.snapshot(params, 0.05)] += 1
         stop.set()
@@ -795,740 +854,6 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
         assert never not in seen, seen
         assert set(seen) <= {None, (False, False), (True, True), (not never[0], not never[1])}, seen
         assert sum(n for pair, n in seen.items() if pair is not None) > 50 and rounds[0] >= 3, (seen, rounds)
-
-
-class HeldBeforeWrite:
-  """The store as one writer uses it. Its write that turns lane centering on is held, after everything it read,
-  until every writer sharing `barrier` is at its own such write, or until it has waited as long as the barrier
-  allows."""
-  def __init__(self, barrier):
-    self.params = Params()
-    self.barrier = barrier
-    self.together: bool | None = None  # whether the others were at their writes too. None: never got to its write
-
-  def put_bool(self, key, value, block=False):
-    if value:
-      try:
-        self.barrier.wait()
-        self.together = True
-      except threading.BrokenBarrierError:
-        self.together = False
-    self.params.put_bool(key, value, block=True)
-
-  def __getattr__(self, name):
-    return getattr(self.params, name)
-
-
-def _turn_on_in_this_process(name, barrier, results):
-  store = HeldBeforeWrite(barrier)
-  results.put((name, str(turn_on(store)), store.together))
-
-
-class Watched:
-  """The real store, with every change asked of it through this handle noted, in order, before it is made."""
-  def __init__(self, params):
-    self.params, self.changes = params, []
-
-  def put_bool(self, key, value, block=False):
-    self.changes.append(("put_bool", key, value))
-    self.params.put_bool(key, value, block=True)
-
-  def put(self, key, value, block=False):
-    self.changes.append(("put", key, value))
-    self.params.put(key, value, block=True)
-
-  def remove(self, key):
-    self.changes.append(("remove", key))
-    self.params.remove(key)
-
-  def __getattr__(self, name):
-    return getattr(self.params, name)
-
-
-class TestTurningItOn(OpenpilotTestCase):
-  """A screen, a remote write and a backup being put back turn lane centering on through turn_on, in different
-  processes, and nothing else stores it on."""
-
-  def setup_method(self):
-    self.params = Params()
-    self.store(False, False)
-
-  def store(self, retired, centering):
-    store_pair(self.params, retired, centering)
-
-  def test_stored_only_while_nothing_an_earlier_build_left_says_otherwise(self):
-    # Not through the store, which has no such setting and would give a value it cannot read as off
-    for left, allowed in ((None, True), (b"0", True), (b"1", False), (b"", False), (b"2", False), (b"0\n", False), (b"1\n", False),
-                          (b"00", False), (b"true", False), (b"off", False)):
-      with self.subTest(left=left):
-        self.store(left, False)
-        store = Watched(self.params)
-        outcome = turn_on(store)
-        assert outcome == (CONFIRMED if allowed else REJECTED) and bool(outcome) == allowed
-        assert self.params.get(CENTERING_KEY) is allowed and raw(self.params, CENTERING_KEY) == (b"1" if allowed else b"0")
-        assert store.changes == ([("put_bool", CENTERING_KEY, True)] if allowed else []), "nothing else is ever stored by it"
-        assert raw(self.params, RETIRED_KEY) == left, "the leftover is not written, and not removed: the next start settles it"
-        if allowed:
-          assert turn_on(self.params) == CONFIRMED and centering_selected(self.params), "on already: stored again, nothing changes"
-        else:
-          assert not centering_selected(self.params)
-    for spoil in (lambda: put_folder(self.params, RETIRED_KEY), lambda: put_link(self.params, RETIRED_KEY, CENTERING_KEY),
-                  lambda: put_link(self.params, RETIRED_KEY, "nowhere")):
-      self.store(None, False)
-      spoil()
-      assert turn_on(self.params) == REJECTED and self.params.get(CENTERING_KEY) is False
-    put_file(self.params, RETIRED_KEY, None)
-    self.store(False, False)
-    with store_busy(self.params), mock.patch.object(lane_correction, "WRITER_WAIT", 0.05):
-      store = Watched(self.params)
-      assert turn_on(store) == REJECTED and store.changes == [], "busy for as long as a writer waits: not known to be off"
-
-  def test_the_callers_own_check_is_made_under_the_lock(self):
-    lock_file = lane_correction._lock_path(self.params)
-    seen = []
-
-    def parked():
-      # nobody else can have the lock while this runs
-      with self.assertRaises(TimeoutError), selection_lock(self.params, timeout=0.02):
-        pass
-      seen.append(stored(self.params))
-      return len(seen) > 1
-
-    assert not turn_on(self.params, parked) and stored(self.params) == (False, False)
-    assert turn_on(self.params, parked) and stored(self.params) == (False, True)
-    assert seen == [(False, False), (False, False)]
-    with selection_lock(self.params):  # given up afterwards, both times
-      pass
-    assert os.path.exists(lock_file)
-
-  def test_nothing_is_stored_when_it_cannot_be_done_safely(self):
-    # the lock held elsewhere for longer than a writer waits
-    with mock.patch.object(lane_correction, "LOCK_TIMEOUT", 0.05), selection_lock(self.params):
-      assert not turn_on(self.params)
-    assert stored(self.params) == (False, False)
-    assert turn_on(self.params)
-    self.store(False, False)
-
-    class Broken:
-      def __init__(self, params, fail):
-        self.params, self.fail = params, fail
-
-      def __getattr__(self, name):
-        if name == self.fail:
-          raise OSError(name)
-        return getattr(self.params, name)
-
-    for fail in ("put_bool", "get_param_path"):  # the write failing, no place for the lock
-      assert not turn_on(Broken(self.params, fail)), fail
-      assert stored(self.params) == (False, False)
-    put_folder(self.params, RETIRED_KEY)  # the leftover unreadable
-    assert not turn_on(self.params) and self.params.get(CENTERING_KEY) is False
-    put_file(self.params, RETIRED_KEY, b"0")
-
-    def fails():
-      raise RuntimeError("cannot tell whether parked")
-    assert not turn_on(self.params, fails) and stored(self.params) == (False, False)
-
-  # --- review follow-up: a write that failed does not say so, so nothing counts as stored until it is read back
-
-  class Dropped:
-    """The store when its writes fail: the write is asked for and nothing is stored, and nothing says so. That is
-    all the store's caller is ever told about a write that could not be made."""
-    def __init__(self, params):
-      self.params, self.asked = params, []
-
-    def put_bool(self, key, value, block=False):
-      self.asked.append((key, value))
-
-    def __getattr__(self, name):
-      return getattr(self.params, name)
-
-  def test_a_write_that_does_not_land_is_not_reported_as_stored(self):
-    self.store(False, False)
-    store = self.Dropped(self.params)
-    assert not turn_on(store) and store.asked == [(CENTERING_KEY, True)] and stored(self.params) == (False, False)
-    self.store(False, True)
-    store = self.Dropped(self.params)
-    assert not turn_off(store) and store.asked == [(CENTERING_KEY, False)] and stored(self.params) == (False, True)
-    assert turn_off(self.params) and self.params.get(CENTERING_KEY) is False, "and one that lands is"
-
-  def test_the_real_store_failing_to_write_is_not_reported_as_stored(self):
-    # Something in the way of the value's file that the store cannot replace: its write fails, and it says nothing
-    with self.subTest(way="a folder where the file goes"):
-      put_folder(self.params, CENTERING_KEY)
-      self.params.put_bool(CENTERING_KEY, True, block=True)  # the store's own write: no error, and nothing stored
-      assert os.path.isdir(self.params.get_param_path(CENTERING_KEY))
-      assert not turn_on(self.params) and not turn_off(self.params)
-      assert os.path.isdir(self.params.get_param_path(CENTERING_KEY))
-      put_file(self.params, CENTERING_KEY, b"0")
-      assert turn_on(self.params) and stored(self.params) == (False, True)
-    if os.geteuid() == 0:
-      return  # whoever may write anywhere cannot be kept from writing the values
-    folder = os.path.realpath(values_folder(self.params))
-    with self.subTest(way="values that may not be written"):
-      self.store(False, False)
-      os.chmod(folder, 0o555)
-      try:
-        assert not turn_on(self.params)
-        assert stored(self.params) == (False, False)
-      finally:
-        os.chmod(folder, 0o775)
-      assert turn_on(self.params)
-      os.chmod(folder, 0o555)
-      try:
-        assert not turn_off(self.params)
-        assert stored(self.params) == (False, True)
-      finally:
-        os.chmod(folder, 0o775)
-      assert turn_off(self.params) and stored(self.params) == (False, False)
-
-  def test_turning_it_off(self):
-    # never refused for what an earlier build left: on, not known, or not there
-    for left in (b"1", b"0", b"", b"2", None):
-      with self.subTest(left=left):
-        self.store(left, True)
-        store = Watched(self.params)
-        assert turn_off(store) == CONFIRMED and store.changes == [("put_bool", CENTERING_KEY, False)]
-        assert self.params.get(CENTERING_KEY) is False and raw(self.params, RETIRED_KEY) == left
-        assert turn_off(self.params), "off already: stored again, nothing changes"
-    put_folder(self.params, RETIRED_KEY)
-    self.params.put_bool(CENTERING_KEY, True, block=True)
-    assert turn_off(self.params) and self.params.get(CENTERING_KEY) is False
-    put_file(self.params, RETIRED_KEY, b"1")
-    # the lock a writer turning it on holds taken elsewhere: off is stored all the same, and waits for nobody
-    self.params.put_bool(CENTERING_KEY, True, block=True)
-    with selection_lock(self.params):
-      start = time.monotonic()
-      assert turn_off(self.params) and time.monotonic() - start < 0.5
-    # the caller's own check comes first, and decides
-    self.store(True, True)
-    seen = []
-    assert not turn_off(self.params, lambda seen=seen: bool(seen.append(stored(self.params))))
-    assert seen == [(True, True)] and stored(self.params) == (True, True)
-
-    def fails():
-      raise RuntimeError("cannot tell whether parked")
-    assert not turn_off(self.params, fails) and stored(self.params) == (True, True)
-    assert turn_off(self.params, lambda: True) and self.params.get(CENTERING_KEY) is False
-
-  def test_the_stores_read_lock_is_not_held_while_a_value_is_written(self):
-    # A write needs the store's lock to itself. Held here across one, shared, the write would never finish
-    for change in (turn_on, turn_off):
-      self.store(False, False)
-      done = []
-      writer = threading.Thread(target=lambda change=change, done=done: done.append(change(self.params)))
-      start = time.monotonic()
-      writer.start()
-      writer.join(10)
-      assert done == [CONFIRMED] and time.monotonic() - start < 5.0
-
-  # --- review follow-up: the caller's check comes last of all, after everything a write waits for, and what became
-  # --- of a write is told by the byte the store holds: confirmed, rejected, or not confirmed
-
-  def test_only_a_confirmed_write_is_true(self):
-    assert CONFIRMED and not REJECTED and not UNCONFIRMED
-    assert (CONFIRMED, REJECTED, UNCONFIRMED) == ("confirmed", "rejected", "unconfirmed")
-    assert len({CONFIRMED, REJECTED, UNCONFIRMED}) == 3
-
-  def test_the_callers_check_comes_after_everything_the_write_waits_for(self):
-    # A drive that starts while the leftover is being read, which can wait for a write in progress. The caller's
-    # check is the only thing that can see it, so it is asked after that read and straight before the write
-    order: list[tuple] = []
-    parked = [True]
-    read, put_bool = lane_correction.read_switches, Params.put_bool
-
-    def reading(params, keys, wait=0.0):
-      held = read(params, keys, wait)
-      order.append(("read", keys, wait))
-      parked[0] = False  # the drive starts during the wait: after what was read, before the write
-      return held
-
-    def still_parked():
-      order.append(("asked", parked[0]))
-      return parked[0]
-
-    def writing(params, name, value, block=False):
-      order.append(("write", name, value))
-      put_bool(params, name, value, block)
-
-    with mock.patch.object(lane_correction, "read_switches", reading), mock.patch.object(Params, "put_bool", writing):
-      assert turn_on(self.params, still_parked) == REJECTED
-      # one reading, of the leftover, and then the caller's check: last, and no write after it
-      assert order == [("read", (RETIRED_KEY,), lane_correction.WRITER_WAIT), ("asked", False)]
-      assert stored(self.params) == (False, False), "nothing was stored"
-      # turning it off waits for nothing before the check, and the write comes straight after it
-      parked[0] = True
-      self.params.put_bool(CENTERING_KEY, True, block=True)
-      del order[:]
-      assert turn_off(self.params, still_parked) == CONFIRMED and order == [("asked", True), ("write", CENTERING_KEY, False)]
-      parked[0] = False
-      assert turn_off(self.params, still_parked) == REJECTED and order[2:] == [("asked", False)]
-    # with no drive starting: read, asked, written, in that order
-    self.store(False, False)
-    del order[:]
-    parked[0] = True
-
-    def only_reading(params, keys, wait=0.0):
-      order.append(("read", keys, wait))
-      return read(params, keys, wait)
-
-    with mock.patch.object(lane_correction, "read_switches", only_reading), mock.patch.object(Params, "put_bool", writing):
-      assert turn_on(self.params, still_parked) == CONFIRMED
-    assert order == [("read", (RETIRED_KEY,), lane_correction.WRITER_WAIT), ("asked", True), ("write", CENTERING_KEY, True)]
-
-  def test_a_value_read_this_instant_waits_for_nothing_and_is_never_a_default(self):
-    # what a caller's last check reads the store's own parked record with
-    stored_now = lane_correction.stored_now
-    for contents, held in ((b"1", True), (b"0", False), (b"", None), (b"1\n", None), (b"2", None), (None, None)):
-      with self.subTest(contents=contents):
-        put_file(self.params, "IsOffroad", contents)
-        assert stored_now(self.params, "IsOffroad") is held
-    put_folder(self.params, "IsOffroad")
-    assert stored_now(self.params, "IsOffroad") is None
-    put_file(self.params, "IsOffroad", b"1")
-    with store_busy(self.params):  # a write in progress: not waited for, and the value read as it is
-      start = time.monotonic()
-      assert stored_now(self.params, "IsOffroad") is True and time.monotonic() - start < 0.2
-    for key in KEYS:  # never stored: off to what reads the pair, and no value here
-      put_file(self.params, key, None)
-      assert read_switches(self.params, (key,)) == (False,) and stored_now(self.params, key) is None
-      put_file(self.params, key, b"0")
-
-    class Nowhere:
-      def get_param_path(self, key=""):
-        return os.path.join("/no/such/folder/d", key)
-
-    assert stored_now(Nowhere(), "IsOffroad") is None
-
-  def test_a_write_is_confirmed_only_by_the_byte_the_store_holds(self):
-    # A switch that was never stored reads as off wherever the pair is read. Not here: a write of off that never
-    # landed would be confirmed by a switch that is merely not there
-    key = CENTERING_KEY
-    put_file(self.params, key, None)
-    assert read_switches(self.params, (key,)) == (False,), "off, to anything that reads the pair"
-    assert read_back(self.params, key, False) == REJECTED and read_back(self.params, key, True) == REJECTED
-    store = self.Dropped(self.params)
-    assert turn_off(store) == REJECTED and store.asked == [(key, False)], "written, dropped, and not confirmed by its not being there"
-    assert not os.path.lexists(self.params.get_param_path(key))
-    store = self.Dropped(self.params)
-    assert turn_on(store) == REJECTED and store.asked == [(key, True)], "a turning on that never landed is not on"
-    assert not os.path.lexists(self.params.get_param_path(key)) and read_switches(self.params, (key,)) == (False,)
-    assert turn_off(self.params) == CONFIRMED and read_back(self.params, key, False) == CONFIRMED
-    # everything else a switch's file can be
-    for contents, on, off in ((b"1", CONFIRMED, REJECTED), (b"0", REJECTED, CONFIRMED), (b"", REJECTED, REJECTED), (b"1\n", REJECTED, REJECTED),
-                              (b"11", REJECTED, REJECTED), (b"true", REJECTED, REJECTED)):
-      with self.subTest(contents=contents):
-        put_file(self.params, key, contents)
-        assert (read_back(self.params, key, True), read_back(self.params, key, False)) == (on, off)
-    put_folder(self.params, key)
-    assert read_back(self.params, key, True) == REJECTED == read_back(self.params, key, False), "there, and no value"
-    put_link(self.params, key, "IsOffroad")
-    self.params.put_bool("IsOffroad", True, block=True)
-    assert read_back(self.params, key, True) != CONFIRMED, "a link to a file that holds it is not the switch holding it"
-    put_file(self.params, key, b"1")
-
-  def test_a_write_that_cannot_be_read_back_is_neither_saved_nor_not_saved(self):
-    # The store could not be read at all: its lock busy for as long as a writer waits, or nothing to open
-    key = CENTERING_KEY
-    put_file(self.params, key, b"1")
-    with store_busy(self.params):
-      assert read_back(self.params, key, True, 0.05) == UNCONFIRMED == read_back(self.params, key, False, 0.05)
-    assert read_back(self.params, key, True) == CONFIRMED
-
-    class Nowhere:
-      def __init__(self, params):
-        self.params = params
-
-      def get_param_path(self, key=""):
-        return os.path.join("/no/such/folder/d", key)
-
-      def __getattr__(self, name):
-        return getattr(self.params, name)
-
-    assert read_back(Nowhere(self.params), key, True) == UNCONFIRMED
-    if os.geteuid() != 0:
-      path = self.params.get_param_path(key)
-      os.chmod(path, 0)
-      try:
-        assert read_back(self.params, key, True) == UNCONFIRMED, "it may hold it: it cannot be opened"
-      finally:
-        os.chmod(path, 0o600)
-
-  def test_a_write_that_lands_while_the_store_stays_busy_is_not_called_unsaved(self):
-    # The write lands, and then other writers have the store's lock for longer than this one waits to read its
-    # value back. It is stored. Calling it not saved would be as wrong as calling it saved without looking
-    assert lane_correction.WRITER_WAIT == 0.25
-    for change, value in ((turn_on, True), (turn_off, False)):
-      with self.subTest(change=change.__name__):
-        self.store(False, not value)
-        store = BusyOnceWritten(self.params, lane_correction.WRITER_WAIT + 0.75)
-        outcome = change(store)
-        assert self.params.get(CENTERING_KEY) is value, "it landed"
-        assert outcome == UNCONFIRMED and not outcome, "and is called neither saved nor not saved"
-        store.settle()
-        assert read_back(self.params, CENTERING_KEY, value) == CONFIRMED
-        # another writer that is done in less than a writer waits is waited out
-        self.store(False, not value)
-        store = BusyOnceWritten(self.params, 0.05)
-        assert change(store) == CONFIRMED
-        store.settle()
-
-  def test_the_lock_file_is_not_one_of_the_stored_values(self):
-    with selection_lock(self.params):
-      pass
-    lock_file = lane_correction._lock_path(self.params)
-    values = os.path.normpath(self.params.get_param_path())
-    assert os.path.dirname(lock_file) == os.path.dirname(values) and os.path.basename(lock_file) == lane_correction.LOCK_NAME
-    assert lane_correction.LOCK_NAME not in os.listdir(values)
-    assert stored(self.params) == (False, False)
-
-  def test_two_writers_turning_it_on_take_turns(self):
-    # Each writer is held at its write, after all it read, until the other is at its own write too. Without the lock
-    # both get there together. With it the second cannot read until the first has stored, so they never are
-    for _ in range(2):
-      self.store(False, False)
-      barrier = threading.Barrier(2, timeout=0.3)  # less than a writer waits for the lock
-      stores = {name: HeldBeforeWrite(barrier) for name in ("a screen", "a remote write")}
-      results: dict[str, Any] = {}
-
-      def writer(name, stores=stores, results=results):
-        results[name] = turn_on(stores[name])
-
-      threads = [threading.Thread(target=writer, args=(name,)) for name in stores]
-      for thread in threads:
-        thread.start()
-      for thread in threads:
-        thread.join(10)
-      assert list(results.values()) == [CONFIRMED, CONFIRMED] and stored(self.params) == (False, True)
-      assert [store.together for store in stores.values()] == [False, False], "never at their writes together"
-
-  def test_two_writers_in_two_processes_take_turns(self):
-    # the same, with each writer a process of its own, as a settings screen and the remote settings service are
-    ctx = multiprocessing.get_context("fork")
-    self.store(False, False)
-    barrier, results = ctx.Barrier(2, timeout=0.3), ctx.Queue()
-    processes = [ctx.Process(target=_turn_on_in_this_process, args=(name, barrier, results)) for name in ("a screen", "a remote write")]
-    for process in processes:
-      process.start()
-    got = {name: (outcome, together) for name, outcome, together in (results.get(timeout=20) for _ in processes)}
-    for process in processes:
-      process.join(10)
-      assert process.exitcode == 0
-    assert set(got.values()) == {(str(CONFIRMED), False)} and stored(self.params) == (False, True)
-
-
-class TestAtAStart(OpenpilotTestCase):
-  """settle_at_start, which the manager runs at every start before the store deletes the files it has no setting
-  for: lane centering stays on only as the whole configuration an earlier build ran it with, and nothing at a
-  start ever stores it on."""
-
-  SPOILED_NUMBERS = (b"", b"abc", b"nan", b"inf", b"-inf", b"0.3x", b"1" * 65)
-  SPOILED_SWITCHES = (b"", b"2", b"true", b"1\n")
-  LEFT_UNREADABLE = (b"", b"2", b"1\n", b"0\n", b"00", b"off", b"\x00")
-
-  def setup_method(self):
-    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS, TUNING_KEYS
-    self.params = Params()
-    self.tuning = TUNING_KEYS
-    assert set(TUNING_KEYS) == set(TUNING) and len(TUNING_KEYS) == 7 and set(PARAM_KEYS) == {CENTERING_KEY, *TUNING_KEYS}
-
-  def configure(self, retired, centering, missing=(), spoiled=None):
-    """The store as a start finds it: the leftover, the switch (bytes for something that is no plain value), and
-    lane centering's seven own settings, each as somebody set it and none at its default, but for those `missing`
-    or `spoiled`."""
-    for key, (default, value, held) in TUNING.items():
-      if key in missing:
-        self.params.remove(key)
-      elif raw_or_none(self.params, key) != held:
-        self.params.put(key, value, block=True)
-        assert raw(self.params, key) == held and value != default
-    for key, contents in (spoiled or {}).items():
-      put_file(self.params, key, contents)
-    store_pair(self.params, retired, centering if centering is None or isinstance(centering, bool) else None)
-    if isinstance(centering, bytes):
-      put_file(self.params, CENTERING_KEY, centering)
-
-  def files(self):
-    folder = values_folder(self.params)
-    return {name: raw(self.params, name) for name in os.listdir(folder) if os.path.isfile(os.path.join(folder, name))}
-
-  def settle(self, params=None):
-    """One start's step, with what it asked the store to change."""
-    store = Watched(self.params if params is None else params)
-    return settle_at_start(store, self.tuning), store.changes
-
-  def test_kept_only_as_the_whole_configuration_it_ran_with(self):
-    # The switch exactly on, the leftover not there or exactly off, and all seven of its own settings stored as
-    # readable values: what an earlier build ran lane centering with. All eight are left byte for byte
-    eight = {CENTERING_KEY: b"1", **{key: held for key, (_, _, held) in TUNING.items()}}
-    assert eight["LaneCenteringOffset"] == b"0.29" and len(eight) == 8
-    for retired in (None, False):
-      with self.subTest(retired=retired):
-        self.configure(retired, True)
-        before = self.files()
-        assert {key: before[key] for key in eight} == eight
-        for _ in range(3):  # and at every start after it
-          assert self.settle() == (KEPT, [])
-          assert self.files() == before
-          assert centering_selected(self.params) and not held_off(self.params)
-    # at their defaults they are as much a configuration: a stored default is a stored value like any other
-    for key, (default, _, _) in TUNING.items():
-      self.params.put(key, default, block=True)
-    assert self.settle() == (KEPT, []) and centering_selected(self.params)
-
-  def test_on_beside_a_leftover_that_is_on_is_turned_off(self):
-    # Both stored on: an earlier build ran neither, or, where it did not look, both. Neither is a choice of lane
-    # centering alone. Off is stored, its own settings and the leftover are left as they are
-    self.configure(True, True)
-    before = self.files()
-    assert held_off(self.params) and not centering_selected(self.params)
-    assert self.settle() == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)])
-    assert self.files() == before | {CENTERING_KEY: b"0"} and raw(self.params, RETIRED_KEY) == b"1"
-    assert not centering_selected(self.params) and not held_off(self.params)
-    assert self.settle() == (NOT_ON, []), "a second start finds nothing to do"
-    assert self.files() == before | {CENTERING_KEY: b"0"}
-
-  def test_on_beside_a_leftover_that_cannot_be_read_is_turned_off(self):
-    spoils: dict = {contents: (lambda contents=contents: put_file(self.params, RETIRED_KEY, contents)) for contents in self.LEFT_UNREADABLE}
-    spoils.update({"a folder": lambda: put_folder(self.params, RETIRED_KEY),
-                   "a link to a file that holds off": lambda: put_link(self.params, RETIRED_KEY, "LaneCenteringSingleLineOff"),
-                   "a link to nothing": lambda: put_link(self.params, RETIRED_KEY, "nowhere"),
-                   "a pipe": lambda: os.mkfifo(os.path.join(values_folder(self.params), RETIRED_KEY))})
-    put_file(self.params, "LaneCenteringSingleLineOff", b"0")
-    for name, spoil in spoils.items():
-      with self.subTest(left=name):
-        put_file(self.params, RETIRED_KEY, None)
-        self.configure(None, True)
-        spoil()
-        assert self.settle() == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)])
-        assert raw(self.params, CENTERING_KEY) == b"0" and not centering_selected(self.params)
-        assert {key: raw(self.params, key) for key in TUNING} == {key: held for key, (_, _, held) in TUNING.items()}
-        assert self.settle() == (NOT_ON, [])
-    put_file(self.params, RETIRED_KEY, None)
-
-  def test_a_switch_that_survived_on_its_own_is_turned_off(self):
-    # On, with no leftover in the way, and one of its own settings missing or not a readable value: not the
-    # configuration anything ran with. Intent is never inferred from the switch alone
-    cases: list[tuple[tuple, dict]] = [((key,), {}) for key in TUNING] + [(tuple(TUNING), {}), (("LaneCenteringOffset", "LaneCenteringGain"), {})]
-    for key, (default, _, _) in TUNING.items():
-      cases += [((), {key: contents}) for contents in (self.SPOILED_SWITCHES if isinstance(default, bool) else self.SPOILED_NUMBERS)]
-    for retired in (None, False):
-      for missing, spoiled in cases:
-        with self.subTest(retired=retired, missing=missing, spoiled=spoiled):
-          self.configure(retired, True, missing, spoiled)
-          before = self.files()
-          assert not set(missing) & set(before)
-          assert self.settle() == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)])
-          assert self.files() == before | {CENTERING_KEY: b"0"}, "nothing of its own settings is put there, changed or removed"
-          assert not centering_selected(self.params)
-          assert self.settle() == (NOT_ON, [])
-    for way in ("a folder", "a link"):
-      with self.subTest(way=way):
-        self.configure(False, True)
-        if way == "a folder":
-          put_folder(self.params, "LaneCenteringOffset")
-        else:
-          put_file(self.params, "elsewhere", b"0.29")
-          put_link(self.params, "LaneCenteringOffset", "elsewhere")
-        assert self.settle() == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)]) and not centering_selected(self.params)
-        put_file(self.params, "LaneCenteringOffset", None)
-    # a store that cannot say what type a setting is has verified nothing
-    self.configure(False, True)
-
-    class NoTypes(Watched):
-      def cpp2python(self, key, value):
-        raise UnknownKeyName(key)
-
-    store = NoTypes(self.params)
-    assert settle_at_start(store, self.tuning) == TURNED_OFF and store.changes == [("put_bool", CENTERING_KEY, False)]
-
-  def test_a_switch_that_is_not_on_is_left_as_it_is(self):
-    # Missing, off, or anything that is no plain on: nothing to keep and nothing to turn off, whatever the leftover
-    # holds and whatever is stored of its own settings. Blendful on with lane centering off is this: nothing
-    # replaces Blendful with lane centering
-    for retired in (None, False, True, b"2", b""):
-      for centering in (None, False, b"", b"2", b"1\n", b"11", b"on"):
-        for missing in ((), ("LaneCenteringOffset",), tuple(TUNING)):
-          with self.subTest(retired=retired, centering=centering, missing=missing):
-            self.configure(retired, centering, missing)
-            before = self.files()
-            assert self.settle() == (NOT_ON, [])
-            assert self.files() == before
-            assert not centering_selected(self.params) and stored(self.params)[1] is not True
-    self.configure(True, False)
-    put_folder(self.params, CENTERING_KEY)
-    assert self.settle() == (NOT_ON, []) and os.path.isdir(self.params.get_param_path(CENTERING_KEY))
-    put_file(self.params, CENTERING_KEY, None)
-
-  def test_a_switch_that_cannot_be_opened_is_left_only_beside_a_whole_configuration(self):
-    # A link is not followed, so what the switch holds is not known. Beside a whole configuration with no leftover
-    # it is left: it is not on to anything that reads it. Anywhere else it may hold on, and is replaced by off
-    elsewhere = os.path.join(os.path.dirname(values_folder(self.params)), "elsewhere")
-    with open(elsewhere, "wb") as f:
-      f.write(b"1")
-    path = self.params.get_param_path(CENTERING_KEY)
-    for retired, missing, left in ((None, (), True), (False, (), True), (True, (), False), (b"2", (), False), (None, ("LaneCenteringGain",), False)):
-      with self.subTest(retired=retired, missing=missing):
-        self.configure(retired, None, missing)
-        put_link(self.params, CENTERING_KEY, elsewhere)
-        assert read_switches(self.params, (CENTERING_KEY,)) == (None,) and not centering_selected(self.params)
-        outcome, changes = self.settle()
-        if left:
-          assert (outcome, changes) == (NOT_ON, []) and os.path.islink(path)
-        else:
-          assert (outcome, changes) == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)])
-          assert not os.path.islink(path) and raw(self.params, CENTERING_KEY) == b"0"
-        assert not centering_selected(self.params)
-        put_file(self.params, CENTERING_KEY, None)
-    with open(elsewhere, "rb") as f:
-      assert f.read() == b"1", "what the link led to is not written through it"
-
-  def test_nothing_at_a_start_stores_it_on(self):
-    # Every state of the pair with its own settings whole or not: the only things ever asked of the store are off,
-    # or the switch removed, and it reads on afterwards only where it was kept
-    states = (None, False, True, b"", b"2")
-    for retired, centering, missing in itertools.product(states, states, ((), ("LaneCenteringOffset",), tuple(TUNING))):
-      with self.subTest(retired=retired, centering=centering, missing=missing):
-        self.configure(retired, centering, missing)
-        outcome, changes = self.settle()
-        assert set(changes) <= {("put_bool", CENTERING_KEY, False), ("remove", CENTERING_KEY)}
-        kept = centering is True and retired in (None, False) and not missing
-        assert (outcome == KEPT) == kept and outcome in (KEPT, NOT_ON, TURNED_OFF)
-        assert (lane_correction.stored_now(self.params, CENTERING_KEY) is True) == kept
-        assert centering_selected(self.params) == kept
-        assert outcome != TURNED_OFF or centering is True, "only a switch that was on is turned off"
-
-  def test_then_the_store_deletes_the_leftover_and_lane_centering_can_be_chosen(self):
-    # The manager's next step. After it the store holds nothing of Blendful, which is also what an earlier build
-    # finds if the device is taken back to it: no value, so its own default
-    for retired, centering, after in ((True, True, b"0"), (True, False, b"0"), (True, None, None), (b"2", True, b"0"), (False, True, b"1")):
-      with self.subTest(retired=retired, centering=centering):
-        self.configure(retired, centering)
-        outcome, _ = self.settle()
-        assert outcome == {b"1": KEPT, b"0": TURNED_OFF if centering else NOT_ON, None: NOT_ON}[after]
-        self.params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
-        assert raw(self.params, RETIRED_KEY) is None and RETIRED_KEY not in os.listdir(values_folder(self.params))
-        assert raw(self.params, CENTERING_KEY) == after and centering_selected(self.params) == (after == b"1")
-        assert {key: raw(self.params, key) for key in TUNING} == {key: held for key, (_, _, held) in TUNING.items()}
-        assert self.settle() == ((KEPT if after == b"1" else NOT_ON), []), "the start after it"
-        if after != b"1":  # off until somebody turns it on, which nothing stands in the way of now
-          assert turn_on(self.params, lambda: False) == REJECTED and not centering_selected(self.params)
-          assert turn_on(self.params, lambda: True) == CONFIRMED and centering_selected(self.params)
-          assert self.settle() == (KEPT, [])
-    # Why the order matters. The cleanup alone, on both stored on, would leave lane centering on by itself: a
-    # selection nobody made
-    self.configure(True, True)
-    assert not centering_selected(self.params)
-    self.params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
-    assert centering_selected(self.params), "the cleanup by itself would turn it on"
-
-  def test_a_store_that_cannot_be_read_keeps_nothing_on(self):
-    # Busy for as long as a start waits, with a whole configuration stored: what cannot be verified is not kept
-    self.configure(False, True)
-    with mock.patch.object(lane_correction, "START_WAIT", 0.05):
-      holder = hold_store(self.params, 0.4)
-      start = time.monotonic()
-      outcome, changes = self.settle()
-      holder.join(10)
-    assert (outcome, changes) == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)]) and time.monotonic() - start < 5.0
-    assert raw(self.params, CENTERING_KEY) == b"0"
-    # inside the wait a start has, it is read
-    assert lane_correction.START_WAIT == 2.0
-    self.configure(False, True)
-    holder = hold_store(self.params, 0.3)
-    assert self.settle() == (KEPT, [])
-    holder.join(10)
-
-    # no folder of values to open, or none to be told of: nothing is verified, and nothing but off is asked for
-    class Nowhere(Watched):
-      def get_param_path(self, key=""):
-        return os.path.join("/no/such/folder/d", key)
-
-    class Unasked(Watched):
-      def get_param_path(self, key=""):
-        raise OSError("no store")
-
-    for kind in (Nowhere, Unasked):
-      self.configure(False, True)
-      store = kind(self.params)
-      with mock.patch.object(lane_correction, "START_WAIT", 0.05):
-        assert settle_at_start(store, self.tuning) == NOT_SETTLED
-      assert store.changes == [("put_bool", CENTERING_KEY, False), ("remove", CENTERING_KEY)]
-      assert not centering_selected(store), "and a reader of that store selects nothing"
-
-  def test_where_off_cannot_be_stored_the_switch_is_removed(self):
-    class Dropped(Watched):
-      """A store whose writes do not land, and say nothing."""
-      def put_bool(self, key, value, block=False):
-        self.changes.append(("put_bool", key, value))
-
-    class Stuck(Dropped):
-      def remove(self, key):
-        self.changes.append(("remove", key))
-
-    class Raising(Watched):
-      def put_bool(self, key, value, block=False):
-        self.changes.append(("put_bool", key, value))
-        raise OSError("no space left")
-
-    for kind in (Dropped, Raising):
-      self.configure(True, True)
-      store = kind(self.params)
-      assert settle_at_start(store, self.tuning) == TURNED_OFF
-      assert store.changes == [("put_bool", CENTERING_KEY, False), ("remove", CENTERING_KEY)]
-      assert raw(self.params, CENTERING_KEY) is None and stored(self.params) == (True, False), "not stored is off"
-    # neither lands: not settled, and for as long as the leftover is there every reader holds lane centering off
-    self.configure(True, True)
-    store = Stuck(self.params)
-    assert settle_at_start(store, self.tuning) == NOT_SETTLED
-    assert store.changes == [("put_bool", CENTERING_KEY, False), ("remove", CENTERING_KEY)]
-    assert raw(self.params, CENTERING_KEY) == b"1" and held_off(self.params) and not centering_selected(self.params)
-    assert turn_on(self.params) == REJECTED
-    if os.geteuid() == 0:
-      return
-    # the real store with values that may not be written: the cleanup cannot delete the leftover there either
-    folder = os.path.realpath(values_folder(self.params))
-    os.chmod(folder, 0o555)
-    try:
-      assert self.settle() == (NOT_SETTLED, [("put_bool", CENTERING_KEY, False), ("remove", CENTERING_KEY)])
-      self.params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
-      assert raw(self.params, RETIRED_KEY) == b"1" and not centering_selected(self.params)
-    finally:
-      os.chmod(folder, 0o775)
-    assert self.settle() == (TURNED_OFF, [("put_bool", CENTERING_KEY, False)])
-
-  def test_the_manager_settles_it_before_the_cleanup_and_never_fails_a_start_over_it(self):
-    from openpilot.sunnypilot.system import params_migration
-    from openpilot.system.manager import manager
-    with open(manager.__file__) as f:
-      source = f.read()
-    init = source[source.index("def manager_init("):]
-    assert init.count("settle_lane_centering(params)") == 1 and source.count("settle_lane_centering") == 2  # imported, and called once
-    assert init.index("migrate_rivpilot(params)") < init.index("settle_lane_centering(params)") < init.index("params.clear_all(")
-    # the manager's own step: the outcome, logged, and never an exception
-    self.configure(True, True)
-    assert params_migration.settle_lane_centering(self.params) == TURNED_OFF and raw(self.params, CENTERING_KEY) == b"0"
-    self.configure(False, True)
-    assert params_migration.settle_lane_centering(self.params) == KEPT and raw(self.params, CENTERING_KEY) == b"1"
-    self.configure(True, False)
-    assert params_migration.settle_lane_centering(self.params) == NOT_ON and raw(self.params, CENTERING_KEY) == b"0"
-    # whatever goes wrong inside it, the start goes on, and lane centering is not left on unverified
-    self.configure(False, True)
-    with mock.patch.object(lane_correction, "settle_at_start", side_effect=RuntimeError("broken")):
-      assert params_migration.settle_lane_centering(self.params) == "failed"
-    assert raw(self.params, CENTERING_KEY) == b"0"
-
-    class Broken:
-      def __getattr__(self, name):
-        raise OSError(name)
-
-    assert params_migration.settle_lane_centering(Broken()) in ("failed", NOT_SETTLED)
-
-
-# lane centering's own settings, each with its declared default and another value of its type, as the store writes them
-TUNING = {"LaneCenteringOffset": (0.0, 0.29, b"0.29"), "LaneCenteringE2EAuthority": (1.0, 0.3, b"0.3"), "LaneCenteringGain": (0.6, 0.2, b"0.2"),
-          "LaneCenteringDeadband": (0.02, 0.1, b"0.1"), "LaneCenteringSingleLine": (False, True, b"1"),
-          "LaneCenteringSingleLineEdgeDist": (1.5, 1.7, b"1.7"), "LaneCenteringSingleLineLaneDist": (1.5, 1.3, b"1.3")}
 
 
 class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
@@ -1781,8 +1106,8 @@ class TestStoringAValueThatStandsAlone(OpenpilotTestCase):
       put_folder(self.params, key)
       assert reader._float_param(key) == default
       put_file(self.params, key, None)
-    for raw in (None, "x", [], object()):
-      assert tuning_value("LaneCenteringGain", raw) == 0.6
+    for given in (None, "x", [], object()):
+      assert tuning_value("LaneCenteringGain", given) == 0.6
 
 
 class TestModelProcess(OpenpilotTestCase):

@@ -16,10 +16,10 @@ from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.test import OpenpilotTestCase
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import leave, put_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, is_held, leave, put_folder, store_centering
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, RETIRED_KEY
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CHOICE_KEY, HOLD_KEY, RETIRED_KEY
 from openpilot.sunnypilot.sunnylink import parked_only
 from openpilot.sunnypilot.sunnylink.backups import manager as backup_manager
 from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
@@ -260,6 +260,10 @@ TUNED = {"LaneCenteringOffset": 0.29, "LaneCenteringE2EAuthority": 0.3, "LaneCen
          "LaneCenteringSingleLine": True, "LaneCenteringSingleLineEdgeDist": 1.7, "LaneCenteringSingleLineLaneDist": 1.3}
 
 
+# the record that lane centering was turned on while parked, as the backup of a device where it was holds it
+CHOSEN = {CHOICE_KEY: base64.b64encode(b"True").decode()}
+
+
 def left_in_store(params) -> bytes | None:
   """What the store holds where an earlier build kept its Blendful switch: the file's bytes, None for no file."""
   path = params.get_param_path(RETIRED_KEY)
@@ -304,27 +308,41 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
     whole = {CENTERING_KEY: True, **TUNED}
     verified = parked_only.verified_restore
     for retired in (None, False):
-      assert verified(dict(whole), retired, "test") == whole
-      assert verified({**whole, "IsMetric": True}, retired, "test") == {**whole, "IsMetric": True}
+      assert verified(dict(whole), retired, "test", True) == whole
+      assert verified({**whole, "IsMetric": True}, retired, "test", True) == {**whole, "IsMetric": True}
+      # without the record that it was turned on while parked: all eight valid values are no choice. Put back off
+      assert verified(dict(whole), retired, "test") == {**whole, CENTERING_KEY: False}
+      for chosen in (False, None, 1, "True", b"1", [True]):
+        assert verified(dict(whole), retired, "test", chosen) == {**whole, CENTERING_KEY: False}, chosen  # ty: ignore[invalid-argument-type]
     # beside Blendful: put back off, and everything else as it is
-    assert verified(dict(whole), True, "test") == {**whole, CENTERING_KEY: False}
+    assert verified(dict(whole), True, "test", True) == {**whole, CENTERING_KEY: False}
     # without each of its seven own settings as a usable value: put back off
     for key in TUNING_KEYS:
       for retired in (None, False, True):
         without = {k: v for k, v in whole.items() if k != key}
-        assert verified(without, retired, "test") == {**without, CENTERING_KEY: False}, key
-        for unusable in (None, "0.2", float("nan"), float("inf"), b"1", [0.2]):
-          assert verified({**whole, key: unusable}, retired, "test") == {**whole, key: unusable, CENTERING_KEY: False}, (key, unusable)
-    assert verified({CENTERING_KEY: True}, None, "test") == {CENTERING_KEY: False}, "the switch alone is no configuration"
-    # a switch that is off, or not in the backup, is left as the backup has it, whatever it says of Blendful
+        assert verified(without, retired, "test", True) == {**without, CENTERING_KEY: False}, key
+        other = 1.0 if isinstance(whole[key], bool) else True  # a value of another setting's type
+        for unusable in (None, "0.2", float("nan"), float("inf"), b"1", [0.2], 5.0, -5.0, 1, 0, other):
+          assert verified({**whole, key: unusable}, retired, "test", True) == {**whole, key: unusable, CENTERING_KEY: False}, (key, unusable)
+        # and where the backup held that setting as something no value was made of: put back off, with the rest
+        assert verified(without, retired, "test", True, [key]) == {**without, CENTERING_KEY: False}
+        assert verified(dict(whole), retired, "test", True, [key]) == {**whole, CENTERING_KEY: False}
+    assert verified({CENTERING_KEY: True}, None, "test", True) == {CENTERING_KEY: False}, "the switch alone is no configuration"
+    # a switch the backup held as neither on nor off is put back off: not left as it was, and never on
     for retired in (None, False, True):
-      assert verified({CENTERING_KEY: False, **TUNED}, retired, "test") == {CENTERING_KEY: False, **TUNED}
-      assert verified(dict(TUNED), retired, "test") == TUNED
-      assert verified({}, retired, "test") == {}
-      assert CENTERING_KEY not in verified({"IsMetric": True}, retired, "test"), "Blendful alone puts nothing of lane centering back"
+      for chosen in (True, False):
+        assert verified(dict(TUNED), retired, "test", chosen, [CENTERING_KEY]) == {**TUNED, CENTERING_KEY: False}
+        assert verified({"IsMetric": True}, retired, "test", chosen, [CENTERING_KEY]) == {"IsMetric": True, CENTERING_KEY: False}
+    # a switch that is off, or not in the backup, is left as the backup has it, whatever it says of Blendful or of the record
+    for retired in (None, False, True):
+      for chosen in (True, False):
+        assert verified({CENTERING_KEY: False, **TUNED}, retired, "test", chosen) == {CENTERING_KEY: False, **TUNED}
+        assert verified(dict(TUNED), retired, "test", chosen) == TUNED
+        assert verified({}, retired, "test", chosen) == {}
+        assert CENTERING_KEY not in verified({"IsMetric": True}, retired, "test", chosen), "neither Blendful nor the record puts anything of it back"
     # the order a backup holds them in is kept, and what is given is not changed
     given = {**TUNED, CENTERING_KEY: True, "IsMetric": True}
-    assert list(verified(given, True, "test")) == list(given) and given[CENTERING_KEY] is True
+    assert list(verified(given, True, "test", True)) == list(given) and given[CENTERING_KEY] is True
 
   def test_a_write_that_turns_it_on_beside_blendful_named_on_is_refused_whole(self):
     params = Params()
@@ -363,20 +381,22 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
     return {key: params.get(key) for key in (CENTERING_KEY, *TUNING_KEYS)}
 
   def _clear(self, params):
-    for key in (CENTERING_KEY, *TUNING_KEYS, "LongitudinalPersonality"):
+    for key in (CENTERING_KEY, CHOICE_KEY, *TUNING_KEYS, "LongitudinalPersonality"):
       params.remove(key)
+    hold(params, None)
     leave(params, None)
 
   def test_a_backup_of_a_whole_lane_centering_configuration_is_put_back_on(self):
-    # All eight values, with nothing of Blendful in the backup or Blendful held as off, spelled as a backup spells
-    # a switch or as an older one did: the configuration that was in effect where the backup was made
+    # All eight values and the record that the switch was turned on while parked, with nothing of Blendful in the
+    # backup or Blendful held as off, spelled as a backup spells a switch or as an older one did: the configuration
+    # that was chosen where the backup was made. Put back by turn_on, which stores the record of this device's own
     named = (None, RETIRED_KEY), ("False", RETIRED_KEY)
     for brand, held in (("rivian", (*named, ("0", RETIRED_KEY), ("false", "blendful"), ("False", "BLENDFUL"))), ("toyota", named), (None, named)):
       manager = self._restoring(brand)
       for blendful, name in held:
         with self.subTest(brand=brand, blendful=blendful, name=name):
           self._clear(manager.params)
-          config = {CENTERING_KEY: _b64("True"), **{key: _b64(value) for key, value in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
+          config = {CENTERING_KEY: _b64("True"), **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
           if blendful is not None:
             config = {name: _b64(blendful), **config}
           manager._apply_config(config)
@@ -384,6 +404,198 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
           assert manager.params.get("LongitudinalPersonality") == 2
           assert lane_correction.selection(manager.params) == lane_correction.CENTERING
           assert left_in_store(manager.params) is None, "nothing is stored for Blendful"
+          # and it is kept by the starts after it, as a choice made on this device while parked
+          from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+          assert settle_lane_centering(manager.params) == lane_correction.KEPT
+    # every spelling of on for the record, in the store's own name or another case, and wherever the backup holds it
+    manager = self._restoring()
+    for name in (CHOICE_KEY, CHOICE_KEY.lower(), CHOICE_KEY.upper()):
+      for said in ("True", "true", "1", "TRUE", "yes"):
+        for first in (True, False):
+          with self.subTest(name=name, said=said, first=first):
+            self._clear(manager.params)
+            config = {CENTERING_KEY: _b64("1"), **{key: _b64(value) for key, value in TUNING.items()}}
+            manager._apply_config({name: _b64(said), **config} if first else {**config, name: _b64(said)})
+            assert lane_correction.selection(manager.params) == lane_correction.CENTERING
+
+  def test_a_backup_made_on_this_build_is_put_back_as_it_was_chosen(self):
+    # The whole way round: what this build puts in a backup of each state of the switch, put back on a device
+    # whose store holds nothing of lane centering. Chosen while parked, it comes back on. Off, it comes back off.
+    # On in the switch file alone, as a default once left it, it comes back off: the backup holds no record
+    manager = self._restoring()
+    for state in ("chosen while parked", "off", "on with no record", "chosen, then held off"):
+      with self.subTest(state=state):
+        self._clear(manager.params)
+        for key, value in TUNED.items():
+          manager.params.put(key, value, block=True)
+        if state == "off":
+          store_centering(manager.params, False)
+        elif state == "on with no record":
+          store_centering(manager.params, True, chosen=False)
+        else:
+          assert lane_correction.turn_on(manager.params, lambda: True) == lane_correction.CONFIRMED
+        if state == "chosen, then held off":
+          hold(manager.params, True)
+        made = {key: value for key, value in manager._collect_config_data().items() if key.startswith("LaneCentering")}
+        chosen = state.startswith("chosen")
+        assert set(made) == {CENTERING_KEY, *TUNING} | ({CHOICE_KEY} if chosen else set()), "the hold is the device's own, and is in no backup"
+        assert made[CENTERING_KEY] == _b64("False" if state == "off" else "True") and made.get(CHOICE_KEY) == (_b64("True") if chosen else None)
+        assert {key: made[key] for key in TUNING} == {key: _b64(value) for key, value in TUNING.items()}
+        self._clear(manager.params)  # another device, or this one after a reset: no hold, nothing of lane centering
+        manager._apply_config(json.loads(json.dumps(made), object_pairs_hook=backup_manager.NamedValues))
+        assert self._held(manager.params) == {CENTERING_KEY: chosen, **TUNED}
+        assert lane_correction.centering_selected(manager.params) is chosen
+        from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+        assert settle_lane_centering(manager.params) == (lane_correction.KEPT if chosen else lane_correction.NOT_ON)
+
+  def test_a_backup_without_the_record_of_a_parked_choice_puts_the_switch_back_off(self):
+    # A backup made by a build that declared lane centering on by default holds the switch on and all seven of its
+    # settings, each one valid, whether anybody chose it or not. It has no record that it was turned on while
+    # parked, and all eight values cannot stand in for one: the switch is put back off, the seven are put back as
+    # they are, and nothing turns it on. The same for a record that is anything but a spelling of on
+    whole = {CENTERING_KEY: _b64("True"), **{key: _b64(value) for key, value in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
+    records: list[dict] = [{}, *({CHOICE_KEY: _b64(said)} for said in ("False", "0", "false", "no", "", "2", "on", "True ", " 1", "1\n", "t", "y"))]
+    records += [{CHOICE_KEY: sent} for sent in ("###", "VHJ1ZQ", None, True, 1, ["VHJ1ZQ=="])]  # not base64 text, or no text at all
+    for brand in ("rivian", "toyota", None):
+      manager = self._restoring(brand)
+      for index, record in enumerate(records if brand == "rivian" else records[:2]):
+        for stored in (None, False, True) if index < 3 else (True,):
+          with self.subTest(brand=brand, record=record, stored=stored):
+            self._clear(manager.params)
+            if stored is not None:
+              store_centering(manager.params, stored)  # True: chosen on this device, parked, before the restore
+            with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turned on")), \
+                 mock.patch.object(lane_correction, "turn_on", side_effect=AssertionError("turned on")):
+              manager._apply_config({**record, **whole})
+            assert manager.params.get(CENTERING_KEY) is False, "the backup names the switch, so it is put back: off"
+            assert not lane_correction.centering_selected(manager.params)
+            assert {key: manager.params.get(key) for key in TUNING} == TUNED and manager.params.get("LongitudinalPersonality") == 2
+            assert manager.params.get(CHOICE_KEY) is None, "and no record of a choice is left or put there"
+            # the starts after it leave it off, with all eight stored and valid
+            from openpilot.sunnypilot.system.params_migration import settle_lane_centering
+            assert settle_lane_centering(manager.params) == lane_correction.NOT_ON
+            assert not lane_correction.centering_selected(manager.params)
+
+  def test_the_record_and_the_hold_are_never_put_back_from_a_backup(self):
+    # The record is stored by turning lane centering on, parked, and by nothing else. A backup that holds it as on
+    # beside a switch that is off, or with no switch at all, puts nothing of it back, so a switch stored on
+    # afterwards by anything else is still no choice. The hold is the device's own and is not in a backup
+    manager = self._restoring()
+    assert CHOICE_KEY.encode() in manager.params.all_keys(backup_manager.ParamKeyFlag.BACKUP)
+    assert HOLD_KEY.encode() not in manager.params.all_keys(backup_manager.ParamKeyFlag.BACKUP)
+    assert manager.params.get_default_value(CHOICE_KEY) is None and manager.params.get_default_value(HOLD_KEY) is None
+    for config in ({**CHOSEN}, {**CHOSEN, CENTERING_KEY: _b64("0")}, {**CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}},
+                   {CHOICE_KEY.lower(): _b64("1"), "LongitudinalPersonality": _b64("2")}):
+      with self.subTest(config=list(config)):
+        self._clear(manager.params)
+        manager._apply_config(config)
+        assert manager.params.get(CHOICE_KEY) is None and not os.path.lexists(manager.params.get_param_path(CHOICE_KEY))
+        manager.params.put_bool(CENTERING_KEY, True, block=True)
+        assert lane_correction.stored(manager.params) == (False, None) and not lane_correction.centering_selected(manager.params)
+    # a hold on this device is not lifted by a backup, whatever it holds under that name, and while it is there
+    # lane centering is not put back on: the restore says the switch could not be stored
+    whole = {CENTERING_KEY: _b64("True"), **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}}
+    for said in ("0", "False", ""):
+      for name in (HOLD_KEY, HOLD_KEY.lower()):
+        with self.subTest(hold=said, name=name):
+          self._clear(manager.params)
+          hold(manager.params, True)
+          with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {CENTERING_KEY} could not be stored"):
+            manager._apply_config({name: _b64(said), **whole})
+          assert is_held(manager.params) and not lane_correction.centering_selected(manager.params)
+          assert manager.params.get(CENTERING_KEY) is None and manager.params.get(CHOICE_KEY) is None
+    # and a backup cannot put a hold there either
+    self._clear(manager.params)
+    manager._apply_config({HOLD_KEY: _b64("1"), **whole})
+    assert not is_held(manager.params) and lane_correction.centering_selected(manager.params)
+
+  def test_a_backup_that_names_a_setting_twice_in_any_case_is_refused_whole(self):
+    # The store has one setting for a name whatever its case, and a restore finds it by the name in any case. A
+    # backup that holds two values for it does not say which it means, and the second would otherwise win: an off
+    # then an on, a Blendful that is off then one that is on. Nothing of such a backup is put back
+    manager = self._restoring()
+    on, off = _b64("True"), _b64("False")
+    tuning = [(key, _b64(value)) for key, value in TUNING.items()]
+    chosen = [(CHOICE_KEY, on)]
+    cases = {
+      "the switch twice, exactly": [(CENTERING_KEY, off), *tuning, *chosen, (CENTERING_KEY, on)],
+      "the switch twice, on first": [(CENTERING_KEY, on), *tuning, *chosen, (CENTERING_KEY, off)],
+      "the switch in another case": [(CENTERING_KEY, off), *tuning, *chosen, (CENTERING_KEY.lower(), on)],
+      "the switch in two other cases": [(CENTERING_KEY.upper(), on), *tuning, *chosen, (CENTERING_KEY.lower(), on)],
+      "Blendful off then on": [(RETIRED_KEY, off), (CENTERING_KEY, on), *tuning, *chosen, (RETIRED_KEY, on)],
+      "Blendful on then off": [(RETIRED_KEY, on), (CENTERING_KEY, on), *tuning, *chosen, (RETIRED_KEY, off)],
+      "Blendful in another case": [(RETIRED_KEY.lower(), on), (CENTERING_KEY, on), *tuning, *chosen, (RETIRED_KEY, off)],
+      "Blendful in two other cases": [(RETIRED_KEY.upper(), off), (CENTERING_KEY, on), *tuning, *chosen, (RETIRED_KEY.lower(), on)],
+      "the record twice": [(CHOICE_KEY, off), (CENTERING_KEY, on), *tuning, (CHOICE_KEY, on)],
+      "the record in another case": [(CHOICE_KEY.lower(), off), (CENTERING_KEY, on), *tuning, *chosen],
+      "one of its settings twice": [(CENTERING_KEY, on), *tuning, *chosen, ("LaneCenteringGain", _b64("0.9"))],
+      "one of its settings in another case": [(CENTERING_KEY, on), *tuning, *chosen, ("lanecenteringgain", _b64("0.2"))],
+      "another setting twice": [("LongitudinalPersonality", _b64("0")), ("longitudinalpersonality", _b64("2"))],
+    }
+    for name, pairs in cases.items():
+      for order in (pairs, list(reversed(pairs))):
+        for stored in (False, True):
+          with self.subTest(case=name, stored=stored):
+            self._clear(manager.params)
+            store_centering(manager.params, stored)
+            manager.params.put("LongitudinalPersonality", 1, block=True)
+            before = self._held(manager.params)
+            with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turned on")), \
+                 mock.patch.object(parked_only, "turn_off", side_effect=AssertionError("turned off")), \
+                 self.assertRaisesRegex(RemoteWriteRefused, "refused, nothing was restored: the backup names a setting more than once: "):
+              manager._apply_config(backup_manager.NamedValues(order))
+            assert self._held(manager.params) == before and manager.params.get("LongitudinalPersonality") == 1
+            assert lane_correction.stored(manager.params) == (False, stored) and left_in_store(manager.params) is None
+    # A backup is read as every name and value it holds, so one name held twice is seen: read as a dict, the last
+    # of them would silently be the only one
+    text = json.dumps({CENTERING_KEY: off, **dict(tuning), **CHOSEN})[:-1] + f', "{CENTERING_KEY}": "{on}"}}'
+    assert json.loads(text)[CENTERING_KEY] == on, "what reading it as a dict would have made of it"
+    read = json.loads(text, object_pairs_hook=backup_manager.NamedValues)
+    assert isinstance(read, backup_manager.NamedValues) and [key for key, _ in read].count(CENTERING_KEY) == 2
+    self._clear(manager.params)
+    with self.assertRaisesRegex(RemoteWriteRefused, f"names a setting more than once: {CENTERING_KEY}"):
+      manager._apply_config(read)
+    assert manager.params.get(CENTERING_KEY) is None
+    with open(backup_manager.__file__) as f:
+      assert "json.loads(config_json, object_pairs_hook=NamedValues)" in f.read(), "and that is how restore_backup reads it"
+    # the same names once each are a backup like any other, read either way
+    self._clear(manager.params)
+    manager._apply_config(json.loads(json.dumps({CENTERING_KEY: on, **dict(tuning), **CHOSEN}), object_pairs_hook=backup_manager.NamedValues))
+    assert lane_correction.centering_selected(manager.params)
+    # no two settings of the store differ only by case, so a name in any case is one setting
+    names = [key.decode() for key in manager.params.all_keys()]
+    assert len({name.lower() for name in names}) == len(names) and RETIRED_KEY.lower() not in {name.lower() for name in names}
+
+  def test_a_backup_that_holds_the_switch_as_neither_on_nor_off_puts_it_back_off(self):
+    # Text for the switch that is no spelling of on or of off. The general decoding takes every such text for off,
+    # and "no change" would leave an on in the store that the backup did not ask for. Here the switch is put back
+    # off, whatever the store held and whatever else the backup holds, and it is never taken for on
+    manager = self._restoring()
+    texts = ("", " ", "2", "-1", "on", "off", "t", "f", "y", "n", "Truee", "1 ", " 1", "True\n", "\n0", "0.0", "1.0", "None", "null", "é", "yes!", "0;1")
+    sends = [_b64(text) for text in texts] + ["###", "VHJ1ZQ", None, True, False, 1, 0, 1.0, ["MQ=="], {"on": True}]
+    for index, sent in enumerate(sends):
+      # each of them over a switch that is on, which is the one a wrong reading would leave on or turn on. The
+      # first few also over one that is off or not stored, and under the switch's name in another case
+      for stored in (None, False, True) if index < 4 else (True,):
+        for name in (CENTERING_KEY, CENTERING_KEY.lower()) if index < 4 else (CENTERING_KEY,):
+          with self.subTest(sent=sent, stored=stored, name=name):
+            self._clear(manager.params)
+            if stored is not None:
+              store_centering(manager.params, stored)
+            config = {name: sent, **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
+            with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turned on")), \
+                 mock.patch.object(lane_correction, "turn_on", side_effect=AssertionError("turned on")):
+              manager._apply_config(config)
+            assert manager.params.get(CENTERING_KEY) is False and not lane_correction.centering_selected(manager.params)
+            assert manager.params.get(CHOICE_KEY) is None
+            assert {key: manager.params.get(key) for key in TUNING} == TUNED and manager.params.get("LongitudinalPersonality") == 2
+    # each spelling of on and of off is that, in any case
+    for text, value in (("True", True), ("False", False), ("1", True), ("0", False), ("true", True), ("FALSE", False), ("yes", True), ("No", False)):
+      with self.subTest(text=text):
+        self._clear(manager.params)
+        store_centering(manager.params, not value)
+        manager._apply_config({CENTERING_KEY: _b64(text), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}})
+        assert lane_correction.stored(manager.params) == (False, value)
 
   def test_the_switch_is_put_back_on_last_and_by_turn_on_alone(self):
     manager = self._restoring()
@@ -395,10 +607,11 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
       order.append(key)
       real(params, key, value, block)
 
-    config = {CENTERING_KEY: _b64("1"), "LongitudinalPersonality": _b64("2"), **{key: _b64(value) for key, value in TUNING.items()}}
+    config = {CENTERING_KEY: _b64("1"), **CHOSEN, "LongitudinalPersonality": _b64("2"), **{key: _b64(value) for key, value in TUNING.items()}}
     with mock.patch.object(Params, "put", put), mock.patch.object(Params, "put_bool", lambda *a, **k: put(*a, **k, real=real_put_bool)):
       manager._apply_config(config)
-    assert order == ["LongitudinalPersonality", *TUNING, CENTERING_KEY], order
+    # the record is turn_on's own write, straight before the switch: the backup's is not put back where it stands
+    assert order == ["LongitudinalPersonality", *TUNING, CHOICE_KEY, CENTERING_KEY], order
     # one of its own settings that does not land stops the restore before the switch
     self._clear(manager.params)
 
@@ -410,6 +623,7 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
          self.assertRaisesRegex(RemoteWriteRefused, "not saved: LaneCenteringSingleLineLaneDist could not be stored"):
       manager._apply_config(config)
     assert manager.params.get(CENTERING_KEY) is None and not lane_correction.centering_selected(manager.params)
+    assert manager.params.get(CHOICE_KEY) is None, "nor the record of a choice"
     # and nothing but turn_on stores it on
     self._clear(manager.params)
     with mock.patch.object(parked_only, "turn_on", return_value=lane_correction.REJECTED) as turn_on, \
@@ -431,7 +645,8 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
             if stored is not None:
               manager.params.put_bool(CENTERING_KEY, stored, block=True)
             # with all of its own settings: what holds lane centering back is Blendful, and nothing else
-            config = {RETIRED_KEY: _b64(blendful), **{key: _b64(value) for key, value in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
+            config = {RETIRED_KEY: _b64(blendful), **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()},
+                      "LongitudinalPersonality": _b64("2")}
             if centering is not None:
               config[CENTERING_KEY] = _b64(centering)
             with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turned on")), \
@@ -445,43 +660,66 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
     # a lane centering already chosen on this device is not turned off by a backup that does not name it
     manager = self._restoring()
     self._clear(manager.params)
-    manager.params.put_bool(CENTERING_KEY, True, block=True)
+    store_centering(manager.params, True)
     manager._apply_config({RETIRED_KEY: _b64("True"), "LongitudinalPersonality": _b64("1")})
     assert manager.params.get(CENTERING_KEY) is True and left_in_store(manager.params) is None
+    assert lane_correction.centering_selected(manager.params)
     # and one that names it on beside Blendful turns it off: the backup's own pair is what is put back
-    manager._apply_config({RETIRED_KEY: _b64("True"), CENTERING_KEY: _b64("True"), **{key: _b64(value) for key, value in TUNING.items()}})
-    assert manager.params.get(CENTERING_KEY) is False
+    manager._apply_config({RETIRED_KEY: _b64("True"), CENTERING_KEY: _b64("True"), **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}})
+    assert manager.params.get(CENTERING_KEY) is False and manager.params.get(CHOICE_KEY) is None
+
+  NO_VALUE = ("", " ", "nan", "inf", "-inf", "abc", "0.2x", "0x1", "0.2 ", " 0.2", "0.2\n", "1e", "True", "[0.2]")
+  OUT_OF_RANGE = {"LaneCenteringOffset": ("-0.31", "0.5"), "LaneCenteringE2EAuthority": ("-0.1", "1.1"), "LaneCenteringGain": ("-0.1", "1.01", "5"),
+                  "LaneCenteringDeadband": ("-0.01", "0.16"), "LaneCenteringSingleLineEdgeDist": ("1.19", "1.81", "0"),
+                  "LaneCenteringSingleLineLaneDist": ("1.19", "1.81"), "LaneCenteringSingleLine": ("2", "on", "", "1.0", "t", "1 ")}
 
   def test_a_backup_that_holds_the_switch_on_without_all_of_its_own_settings_puts_it_back_off(self):
+    # With the record of a parked choice and nothing of Blendful, so that only the one setting is in the way: not
+    # in the backup, text that is no value of its type, a number outside its range, or not base64 text at all.
+    # Nothing is made of such a value. It is not put back, what the store holds for it stays, the rest of the
+    # backup is put back, and the switch is put back off
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_RANGES
+    assert set(self.OUT_OF_RANGE) == set(TUNING) and set(TUNING_RANGES) == set(TUNING) - {"LaneCenteringSingleLine"}
     manager = self._restoring()
     for missing in TUNING:
-      # not in the backup, not a number, or no number at all. (A switch takes any text for on or off.)
-      for held in (None, "", "nan", "inf") if missing == "LaneCenteringGain" else (None,):
-        with self.subTest(missing=missing, held=held):
-          self._clear(manager.params)
-          config = {CENTERING_KEY: _b64("True"), **{key: _b64(value) for key, value in TUNING.items()}}
-          if held is None:
-            del config[missing]
-          else:
-            config[missing] = _b64(held)
-          with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turned on")):
-            try:
-              manager._apply_config(config)
-            except RemoteWriteRefused as e:
-              assert f"not saved: {missing} could not be stored" in str(e)  # a number that is none is not stored, and the restore says so
-              assert held in ("nan", "inf")
+      # every kind of value that is none for one number and for the switch among them, and for each of the others
+      # what is particular to it: not there, and outside its own range
+      thorough = missing in ("LaneCenteringGain", "LaneCenteringSingleLine")
+      texts = self.OUT_OF_RANGE[missing] + (self.NO_VALUE if missing == "LaneCenteringGain" else ())
+      for held in (None, *(_b64(text) for text in texts), *(("###", "MC4y!", 0.2, True, 1, ["MC4y"]) if thorough else ())):
+        for stored in (None, True) if thorough else (True,):
+          with self.subTest(missing=missing, held=held, stored=stored):
+            self._clear(manager.params)
+            if stored:
+              store_centering(manager.params, True)
+            before = manager.params.get(missing)
+            config = {CENTERING_KEY: _b64("True"), **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
+            if held is None:
+              del config[missing]
             else:
-              assert held in (None, "")
-          assert manager.params.get(CENTERING_KEY) is False and not lane_correction.centering_selected(manager.params)
+              config[missing] = held
+            with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turned on")):
+              manager._apply_config(config)
+            assert manager.params.get(CENTERING_KEY) is False and not lane_correction.centering_selected(manager.params)
+            assert manager.params.get(missing) == before, "nothing was made of it"
+            assert {key: manager.params.get(key) for key in TUNING if key != missing} == {key: value for key, value in TUNED.items() if key != missing}
+            assert manager.params.get("LongitudinalPersonality") == 2
+    # the ends of each range are values of it, and the backup is put back on
+    for key, (_, low, high) in TUNING_RANGES.items():
+      for end in (low, high):
+        with self.subTest(key=key, end=end):
+          self._clear(manager.params)
+          manager._apply_config({CENTERING_KEY: _b64("True"), **CHOSEN, **{k: _b64(v) for k, v in TUNING.items()}, key: _b64(repr(float(end)))})
+          assert manager.params.get(key) == float(end) and lane_correction.centering_selected(manager.params)
     # the switch alone, as the backup of a device that never changed a setting of lane centering holds it
     self._clear(manager.params)
-    manager._apply_config({CENTERING_KEY: _b64("True")})
+    manager._apply_config({CENTERING_KEY: _b64("True"), **CHOSEN})
     assert manager.params.get(CENTERING_KEY) is False
 
   def test_a_backup_does_not_turn_it_on_beside_what_an_earlier_build_left_in_the_store(self):
     # Restored before the first start of this build has settled and deleted the leftover: lane centering stays off
     manager = self._restoring()
-    config = {CENTERING_KEY: _b64("True"), **{key: _b64(value) for key, value in TUNING.items()}}
+    config = {CENTERING_KEY: _b64("True"), **CHOSEN, **{key: _b64(value) for key, value in TUNING.items()}}
     for name, spoil in (("on", lambda: leave(manager.params, True)), ("no value", lambda: leave(manager.params, b"2")),
                         ("a folder", lambda: put_folder(manager.params, RETIRED_KEY))):
       with self.subTest(left=name):
@@ -491,6 +729,7 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
         with self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {CENTERING_KEY} could not be stored"):
           manager._apply_config(config)
         assert manager.params.get(CENTERING_KEY) is False and not lane_correction.centering_selected(manager.params)
+        assert manager.params.get(CHOICE_KEY) is None, "refused before the record of a choice is stored"
     self._clear(manager.params)
     leave(manager.params, False)
     manager._apply_config(config)
@@ -499,7 +738,7 @@ class TestBlendfulIsNoSetting(OpenpilotTestCase):
   def test_a_backup_is_parked_only_like_any_other_write(self):
     manager = self._restoring()
     self._clear(manager.params)
-    manager.params.put_bool(CENTERING_KEY, True, block=True)
+    store_centering(manager.params, True)
     manager.params.put_bool("IsOffroad", False, block=True)
     for config in ({CENTERING_KEY: _b64("False"), "LongitudinalPersonality": _b64("0")},
                    {RETIRED_KEY: _b64("True"), CENTERING_KEY: _b64("True"), "LongitudinalPersonality": _b64("0")}):
@@ -694,7 +933,7 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
             self.receive(started=started, valid=valid, ago=ago)
           for key in (CENTERING_KEY, *TUNING, "LongitudinalPersonality"):
             self.params.remove(key)
-          config = {"LongitudinalPersonality": _b64("2"), CENTERING_KEY: _b64(value), **{key: _b64(held) for key, held in TUNING.items()}}
+          config = {"LongitudinalPersonality": _b64("2"), CENTERING_KEY: _b64(value), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}}
           with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {CENTERING_KEY}, .* can only change while parked"):
             self.manager._apply_config(config)
           assert self.params.get(CENTERING_KEY) is None and self.params.get("LongitudinalPersonality") is None
@@ -715,7 +954,7 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
           self.receive(started=key == last)  # the device state goes on arriving, and after `last` it says a drive has started
 
         # turned off the switch is written where it stands, turned on after everything else: either way after `last`
-        config = {"LongitudinalPersonality": _b64("2"), **{key: _b64(held) for key, held in TUNING.items()}, CENTERING_KEY: _b64(value)}
+        config = {"LongitudinalPersonality": _b64("2"), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}, CENTERING_KEY: _b64(value)}
         with mock.patch.object(Params, "put", put_then_start), \
              self.assertRaisesRegex(RemoteWriteRefused, f"{last}; not saved from {CENTERING_KEY} on"):
           self.manager._apply_config(config)
@@ -729,22 +968,22 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
     self.receive()
     for key in (CENTERING_KEY, *TUNING):
       self.params.remove(key)
-    read = lane_correction.read_switches
+    read = lane_correction.reading
     during = []
 
-    def read_then_start(params, keys, wait=0.0):
-      held = read(params, keys, wait)
-      if keys == (RETIRED_KEY,):
-        during.append(keys)
+    def read_then_start(params=None, wait=0.0):
+      held = read(params, wait)
+      if wait > 0.0:  # turn_on's own read, of the leftover and of the hold: the one that may wait
+        during.append(wait)
         self.receive(started=True)
       return held
 
-    config = {CENTERING_KEY: _b64("1"), **{key: _b64(held) for key, held in TUNING.items()}}
-    with self.still_arriving(), mock.patch.object(lane_correction, "read_switches", read_then_start), mock.patch.object(Params, "put_bool") as put_bool, \
+    config = {CENTERING_KEY: _b64("1"), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}}
+    with self.still_arriving(), mock.patch.object(lane_correction, "reading", read_then_start), mock.patch.object(Params, "put_bool") as put_bool, \
          self.assertRaisesRegex(RemoteWriteRefused, f"says the car is still parked; saved: .*; not saved from {CENTERING_KEY} on"):
       self.manager._apply_config(config)
     put_bool.assert_not_called()
-    assert during == [(RETIRED_KEY,)] and self.params.get(CENTERING_KEY) is None
+    assert during == [lane_correction.WRITER_WAIT] and self.params.get(CENTERING_KEY) is None and self.params.get(CHOICE_KEY) is None
 
   def test_a_dropped_switch_write_is_not_restored_and_stops_the_request(self):
     real_put, real_put_bool = Params.put, Params.put_bool
@@ -763,7 +1002,7 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
           dropping(*args, **kwargs, drop=False)
 
         # the switch first in the backup: turned off it is written first, turned on after everything else
-        config = {CENTERING_KEY: _b64("1" if value else "0"), **{key: _b64(held) for key, held in TUNING.items()}, "Mads": _b64("0")}
+        config = {CENTERING_KEY: _b64("1" if value else "0"), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}, "Mads": _b64("0")}
         saved = ", ".join([*TUNING, "Mads"]) if value else "nothing"
         with mock.patch.object(Params, "put", dropping), mock.patch.object(Params, "put_bool", lambda *a, **k: dropping(*a, **k, real=real_put_bool)), \
              self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {CENTERING_KEY} could not be stored; saved: {saved}"):
@@ -783,7 +1022,7 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
         self.receive(started=True)
         for key in (CENTERING_KEY, *TUNING, "LongitudinalPersonality"):
           self.params.remove(key)
-        config = {"LongitudinalPersonality": _b64("2"), CENTERING_KEY: _b64(value), **{key: _b64(held) for key, held in TUNING.items()}}
+        config = {"LongitudinalPersonality": _b64("2"), CENTERING_KEY: _b64(value), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()}}
         with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {CENTERING_KEY}, .* can only change while parked"):
           self.manager._apply_config(config)
         assert self.params.get(CENTERING_KEY) is None and self.params.get("LongitudinalPersonality") is None
@@ -798,7 +1037,8 @@ class TestBackupRestoreSwitchSubscriber(OpenpilotTestCase):
       confirmed.append((key, value, outcome))
       return outcome
 
-    config = {RETIRED_KEY: _b64("1"), CENTERING_KEY: _b64("1"), **{key: _b64(held) for key, held in TUNING.items()}, "LongitudinalPersonality": _b64("2")}
+    config = {RETIRED_KEY: _b64("1"), CENTERING_KEY: _b64("1"), **CHOSEN, **{key: _b64(held) for key, held in TUNING.items()},
+              "LongitudinalPersonality": _b64("2")}
     with self.still_arriving(), mock.patch.object(lane_correction, "read_back", reading), \
          mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("a restore of both must not turn it on")):
       self.manager._apply_config(config)

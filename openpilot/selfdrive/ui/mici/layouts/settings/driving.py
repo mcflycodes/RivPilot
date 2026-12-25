@@ -139,6 +139,7 @@ class DrivingLayoutMici(NavScroller):
     if ui_state.CP is not None:
       self._personality_toggle.set_visible(ui_state.has_longitudinal_control)
 
-    # Refresh toggles from params to mirror external changes
+    # Refresh toggles from params to mirror external changes. Lane centering shows what is stored as a choice
+    # (lane_correction.stored_on): its switch file alone says on for one that is not
     for key, item in self._refresh_toggles:
-      item.set_checked(ui_state.params.get_bool(key))
+      item.set_checked(lane_correction.stored_on() if key == "LaneCenteringEnabled" else ui_state.params.get_bool(key))

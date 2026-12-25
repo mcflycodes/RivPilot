@@ -194,21 +194,47 @@ restore:
   settings store has no `Blendful` setting, the page does not show one, and nothing is ever stored for it.
   `saveParams` drops the key from a request that still names it, from a page that has not reloaded, and writes
   the rest. A request that turns `LaneCenteringEnabled` on and names `Blendful` as anything but off is refused
-  whole, before anything is written: it asks for both.
+  whole, before anything is written: it asks for both. `Blendful` is matched whatever its case, and only base64
+  text of a spelling of off says off (`parked_only.retired_sent`).
+- A request or a backup that names a setting more than once, in the same spelling or another case, is refused
+  whole before anything is written (`parked_only.named_twice`): `saveParams` answers
+  `refused, nothing was saved: the request names a setting more than once: ...`, and a restore
+  `refused, nothing was restored: ...`. A backup's configuration is read as every name and value it holds
+  (`json.loads(..., object_pairs_hook=NamedValues)`), so a name it holds twice is seen and the last one does not
+  silently win.
+- `LaneCenteringEnabled` and lane centering's seven own settings are judged as the bytes that were sent, before
+  anything is made of them (`parked_only.lane_centering_sent`): base64 text from end to end; a switch exactly a
+  spelling of on (`true`, `1`, `yes`) or of off (`false`, `0`, `no`), in any case, with nothing around it; a
+  number written as a plain decimal number that is finite and inside that setting's own range
+  (`lane_centering.tuning_usable`). The general decoding takes every text that is no spelling of on for off, and
+  any number at all. A `saveParams` request that holds one of the eight as anything else is refused whole with
+  `refused, nothing was saved: <key> was sent as something that is no value of that setting`. A backup that holds
+  one that way does not put that setting back and does not turn lane centering on, and one that holds the switch
+  that way puts the switch back off.
 - `LaneCenteringEnabled` is stored on by `lane_correction.turn_on` alone, for `saveParams`, for a backup
   restore and for the device's screens, on every car: under a lock file beside the params store's own, with
   what an earlier build's Blendful switch left in the store read as not there or off, the drive state checked
-  after that and last of all, and the value read back. While such a leftover is in the store and does not say
-  off, the request is answered `not saved`: the next start settles it and stores lane centering off, and it can
-  be turned on after that. The switch is written after everything else in the request. It is turned off by
-  `lane_correction.turn_off`, which is held up by nothing but the drive state. A screen stores the setting
-  nowhere else: the switch widget's own write after a press is dropped
-  (`selfdrive/ui/sunnypilot/lane_correction.py`), so it cannot land behind a remote change. A write that cannot
-  get its turn within a second saves nothing from that key on and says so.
-- A backup restore never puts `Blendful` back. It turns `LaneCenteringEnabled` on only as a whole
-  configuration: the backup holds the switch on, each of lane centering's seven own settings as a usable value,
-  and no `Blendful`, or `Blendful` as off (`parked_only.verified_restore`). A backup that holds the
-  switch on without that puts it back off, and everything else it holds is put back as it is.
+  after that and last of all, and the value read back. `turn_on` takes the caller's parked check as a required
+  argument and stores nothing without one that answers exactly `True`. It stores `LaneCenteringParkedChoice`,
+  the record that the switch was turned on while parked, straight before the switch, and asks the check before
+  each of the two writes. Lane centering is selected only by the switch and that record together, so a switch
+  stored on by anything else is no choice. `LaneCenteringParkedChoice` and `LaneCenteringHeldOff` (the hold a
+  start leaves where it could not store the switch off) are in `BLOCKED_PARAMS`, and `write_guarded` drops them
+  for every caller (`parked_only.DEVICE_KEPT_KEYS`). While a leftover is in the store and does not say off, or
+  while lane centering is held off, the request is answered `not saved`: the next start settles it and stores
+  lane centering off, and it can be turned on after that. The switch is written after everything else in the
+  request. It is turned off by `lane_correction.turn_off`, which is held up by nothing but the drive state and
+  takes the record away with the switch. A screen stores the setting nowhere else: the switch widget's own
+  write after a press is dropped (`selfdrive/ui/sunnypilot/lane_correction.py`), so it cannot land behind a
+  remote change. A write that cannot get its turn within a second saves nothing from that key on and says so.
+- A backup restore never puts `Blendful` back. It turns `LaneCenteringEnabled` on only as a chosen, whole
+  configuration: the backup holds the switch on, `LaneCenteringParkedChoice` as on, each of lane centering's
+  seven own settings as a value inside its range, none of the eight as something that is no value of it, and no
+  `Blendful`, or `Blendful` as off (`parked_only.verified_restore`). It is then turned on by `turn_on`, with the
+  restore's own parked check, which stores this device's own record: the backup's record is read and never put
+  back as it stands. A backup that holds the switch on without all of that puts it back off, and everything
+  else it holds is put back as it is. That includes every backup made before the record existed: all eight
+  values valid are no choice by themselves.
 - Lane centering's own settings (everything it reads but `LaneCenteringEnabled`) are stored by
   `lane_correction.store_value`, for `saveParams` and for a backup restore, on every car: the drive state is
   checked last of all and straight before the write, and the setting is reported saved only once it has been read

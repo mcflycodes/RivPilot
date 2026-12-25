@@ -21,10 +21,16 @@ from openpilot.common.version import get_version
 from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
-from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, retired_value, schema_rules, verified_restore, \
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, RETIRED_KEY
+from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, RemoteWriteRefused, lane_centering_sent, \
+                                                       named_twice, retired_sent, schema_rules, sent_bytes, switch_sent, verified_restore, \
                                                        write_guarded
 from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, decode_param_from_base64_encoded_string
+
+
+class NamedValues(list):
+  """What a backup's configuration is read into: every name and value it holds, in order, as pairs."""
 
 
 DEVICE_STATE_WAIT = 2.0  # s, the longest a restore waits for a first device state of its own. It is sent twice a second
@@ -178,7 +184,11 @@ class BackupManagerSP:
       if not config_json:
         raise Exception("Failed to decrypt backup configuration")
 
-      config_data = json.loads(config_json)
+      # every name and value as the backup holds them, in order: made into a dict, a name held twice would
+      # silently keep only its last value
+      config_data = json.loads(config_json, object_pairs_hook=NamedValues)
+      if not isinstance(config_data, NamedValues):
+        raise Exception("Backup configuration is not a set of named values")
       self._update_progress(75.0, OperationType.RESTORE)
 
       # Apply configuration
@@ -195,30 +205,55 @@ class BackupManagerSP:
       self._report_status()
       return False
 
-  def _apply_config(self, config_data: dict[str, str]) -> None:
-    """Applies configuration data from a backup, but only for parameters marked as backupable."""
+  def _apply_config(self, config_data: dict[str, Any] | list[tuple[str, Any]]) -> None:
+    """Applies configuration data from a backup, but only for parameters marked as backupable. `config_data` is
+    every name and value the backup holds, as it holds them: as pairs, so that a name it holds twice is seen.
+
+    The backup is judged as it was sent, before anything is made of its values. One that names a setting more than
+    once, in whatever case, is refused whole and nothing is put back: the store has one setting for those names,
+    and which value was meant cannot be told. That includes the Blendful switch of an earlier build. Lane
+    centering's switch and its seven own settings are each taken only as a value of that setting's own type and
+    range (parked_only.lane_centering_sent): one that is anything else is not put back, and lane centering is then
+    not turned on from this backup."""
+    pairs = list(config_data.items()) if isinstance(config_data, dict) else [(pair[0], pair[1]) for pair in config_data]
+    if twice := named_twice(param for param, _ in pairs):
+      cloudlog.error(f"backup_manager.restore: refused, the backup names a setting more than once: {', '.join(twice)}")
+      raise RemoteWriteRefused(f"refused, nothing was restored: the backup names a setting more than once: {', '.join(twice)}")
+
     backupable_params = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
     backupable_by_lower = {p.lower(): p for p in backupable_params}
 
     to_restore: dict[str, Any] = {}
     skipped_count = 0
     retired: bool | None = None  # what the backup holds for the Blendful switch of an earlier build
-    for param, encoded_value in config_data.items():
+    chosen = False  # whether the backup holds the record that lane centering was turned on while parked, as on
+    malformed: list[str] = []  # which of lane centering's eight the backup holds as no value of that setting
+    for param, encoded_value in pairs:
       if param.lower() == RETIRED_KEY.lower():
         # Not a setting of this build: never put back. Read only to judge lane centering in the same backup
-        try:
-          retired = retired_value(base64.b64decode(encoded_value))
-        except Exception:
-          retired = retired_value(encoded_value)
+        retired = retired_sent(encoded_value)
         skipped_count += 1
         cloudlog.info(f"Skipped restoring param {param}: not a setting of this version")
+        continue
+      if param.lower() == CHOICE_KEY.lower():
+        # Never put back as it is: only turning lane centering on stores it. Read as what the backup says of the choice
+        try:
+          chosen = switch_sent(sent_bytes(encoded_value)) is True
+        except Exception:
+          chosen = False
+        skipped_count += 1
         continue
       # Find real param name (with correct casing)
       if (real_param := backupable_by_lower.get(param.lower())) is not None:
         # decode every value first, so that only the drive-state check sits between it and its write
         try:
-          to_restore[real_param] = decode_param_from_base64_encoded_string(real_param, encoded_value, params=self.params)
+          if real_param in LANE_CENTERING_KEYS:
+            to_restore[real_param] = lane_centering_sent(real_param, sent_bytes(encoded_value))
+          else:
+            to_restore[real_param] = decode_param_from_base64_encoded_string(real_param, encoded_value, params=self.params)
         except Exception as e:
+          if real_param in LANE_CENTERING_KEYS:
+            malformed.append(real_param)
           cloudlog.error(f"Failed to restore param {param}: {str(e)}")
       else:
         skipped_count += 1
@@ -227,9 +262,10 @@ class BackupManagerSP:
     # This process only runs offroad, but a restore that overlaps the start of a drive must not change parked-only
     # settings: refuse the whole restore before anything is written, and stop if a drive starts part way.
     restored: list[str] = []
-    # Lane centering comes back on only as the whole configuration the backup holds for it, and never beside a
-    # Blendful that the same backup holds on: otherwise its switch is put back off (verified_restore).
-    to_restore = verified_restore(to_restore, retired, "backup_manager.restore")
+    # Lane centering comes back on only as the whole configuration the backup holds for it, with the record that
+    # it was turned on while parked, and never beside a Blendful that the same backup holds on: otherwise its
+    # switch is put back off (verified_restore).
+    to_restore = verified_restore(to_restore, retired, "backup_manager.restore", chosen, malformed)
     # Lane centering's switch and its own settings are put back only on a device state of this restore's own that
     # is valid, fresh and says no drive has started: the stored parked record still reads parked at the start of a
     # drive. A new subscriber has none until the next one is sent, twice a second, so it is waited for first.

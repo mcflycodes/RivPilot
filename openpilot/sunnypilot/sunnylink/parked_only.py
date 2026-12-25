@@ -15,10 +15,12 @@ Policy adapted from AdventurePilot PR #27 (Geomglot) and RivPilot PR #103 (see A
 """
 from __future__ import annotations
 
+import base64
 import functools
+import gzip
 import json
-import math
 import operator
+import re
 import time
 from collections.abc import Callable, Iterable
 from typing import Any, Protocol
@@ -28,10 +30,11 @@ import openpilot.cereal.messaging as messaging
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS, \
+                                                                        TUNING_RANGES, tuning_usable
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CONFIRMED, REJECTED, RETIRED_KEY, UNCONFIRMED, \
-                                                                         store_value, turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_KEY, REJECTED, RETIRED_KEY, \
+                                                                         UNCONFIRMED, store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -68,6 +71,9 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
 # Lane centering's switch and its seven own settings. They are read back after every write, and every write of
 # one, a remote write or a backup being put back, needs fresh, valid parked device evidence, on every car.
 PARKED_EVIDENCE_KEYS = frozenset(LANE_CENTERING_KEYS)
+# What only lane_correction itself stores: the record that the switch was turned on while parked, and the hold.
+# No request and no backup stores either. A backup's record is read, as what the backup says of the choice
+DEVICE_KEPT_KEYS = frozenset((CHOICE_KEY, HOLD_KEY))
 
 
 class RemoteWriteRefused(Exception):
@@ -323,7 +329,62 @@ def _not_confirmed(source: str, key: str, saved: str, unconfirmed: list[str] | N
                            f"saved: {saved}; nothing after {key} was written")
 
 
-_RETIRED_OFF = ("false", "0", "no")  # how a request or a backup spells a switch that is off, in any case
+_SWITCH_ON = ("true", "1", "yes")  # how a request or a backup spells a switch that is on, in any case
+_RETIRED_OFF = _SWITCH_OFF = ("false", "0", "no")  # and one that is off
+_NUMBER = re.compile(r"[+-]?(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?", re.ASCII)  # a plain decimal number, and nothing around it
+
+
+def sent_bytes(encoded: Any, compressed: bool = False) -> bytes:
+  """The bytes a request or a backup holds for one setting: text that is base64 from end to end, decoded, and
+  unpacked where the request says it is packed. Raises for anything else: a value that is not text (a number or
+  a true where the encoded text belongs), or text with anything in it that is not base64."""
+  if not isinstance(encoded, str):
+    raise ValueError("not base64 text")
+  raw = base64.b64decode(encoded, validate=True)
+  return gzip.decompress(raw) if compressed else raw
+
+
+def switch_sent(raw: bytes) -> bool:
+  """A switch as a request or a backup spells it: exactly one of the spellings of on or of off, in any case, with
+  nothing before or after it. Raises for anything else. Nothing is read as off for want of being on."""
+  text = raw.decode("ascii").lower()
+  if text in _SWITCH_ON:
+    return True
+  if text in _SWITCH_OFF:
+    return False
+  raise ValueError("neither a spelling of on nor of off")
+
+
+def lane_centering_sent(key: str, raw: bytes) -> bool | float:
+  """The value a request or a backup holds for lane centering's switch or one of its seven own settings, judged
+  as the bytes that were sent, before anything is made of them: a switch exactly spelled on or off (switch_sent),
+  a number written as a plain decimal number that is finite and within that setting's own range
+  (lane_centering.tuning_usable). Raises for anything else: other text, an empty value, a number out of range.
+  The general decoding takes every text that is no spelling of on for off, and any number at all."""
+  if key not in LANE_CENTERING_KEYS:
+    raise KeyError(key)
+  if key not in TUNING_RANGES:
+    return switch_sent(raw)
+  text = raw.decode("ascii")
+  if not _NUMBER.fullmatch(text):
+    raise ValueError("not a plain number")
+  value = float(text)
+  if not tuning_usable(key, value):
+    raise ValueError("not a finite number within the setting's range")
+  return value
+
+
+def named_twice(keys: Iterable[Any]) -> list[str]:
+  """The names a request or a backup holds more than once, whatever their case: the store has one setting for
+  them, and which of two values was meant cannot be told. A name that is not text counts as well."""
+  seen: set[str] = set()
+  twice: list[str] = []
+  for key in keys:
+    lower = key.lower() if isinstance(key, str) else repr(key)
+    if lower in seen:
+      twice.append(str(key))
+    seen.add(lower)
+  return twice
 
 
 def retired_value(raw: Any) -> bool | None:
@@ -342,6 +403,16 @@ def retired_value(raw: Any) -> bool | None:
     return True
 
 
+def retired_sent(encoded: Any, compressed: bool = False) -> bool:
+  """What a request or a backup that names the Blendful switch of an earlier build says of it, from the value as
+  sent: off only for base64 text of a spelling of off. Anything else is on: a value that is not base64 text
+  included, so nothing that cannot be read counts as off."""
+  try:
+    return retired_value(sent_bytes(encoded, compressed)) is not False
+  except Exception:
+    return True
+
+
 def _retired_clear(retired: bool | None) -> bool:
   """Not named at all, or named as off: nothing an earlier build's Blendful switch says stands in the way of lane
   centering there. Named as anything else, lane centering was not what ran, or was not chosen alone."""
@@ -350,26 +421,35 @@ def _retired_clear(retired: bool | None) -> bool:
 
 def _whole_configuration(items: dict[str, Any]) -> bool:
   """Whether a backup holds each of lane centering's seven own settings as a value that can be used: a switch
-  as a plain on or off, a number as a finite one."""
-  for key in LANE_CENTERING_TUNING_KEYS:
-    value = items.get(key)
-    if not isinstance(value, bool) and not (isinstance(value, (int, float)) and math.isfinite(value)):
-      return False
-  return True
+  as a plain on or off, a number as a finite one within the setting's own range (lane_centering.tuning_usable)."""
+  return all(tuning_usable(key, items.get(key)) for key in LANE_CENTERING_TUNING_KEYS)
 
 
-def verified_restore(items: dict[str, Any], retired: bool | None, source: str) -> dict[str, Any]:
+def verified_restore(items: dict[str, Any], retired: bool | None, source: str, chosen: bool = False,
+                     malformed: Iterable[str] = ()) -> dict[str, Any]:
   """What a backup being put back may store of lane centering. It is turned on from a backup only as the whole
-  configuration that was in effect where the backup was made: its switch on, each of its seven own settings in
-  the backup as a value that can be used, and the backup holding nothing of Blendful, or holding it as
-  off. A backup that holds the switch on without that puts it back off: with Blendful on beside it, neither ran,
-  or both did, and a switch without its own settings is no configuration. Everything else the backup holds is
-  put back as it is. A backup that does not name the switch leaves the stored one alone, and one that holds
-  only Blendful puts nothing of it back: the store has no such setting."""
-  if items.get(CENTERING_KEY) is not True or (_retired_clear(retired) and _whole_configuration(items)):
+  configuration that was chosen where the backup was made: its switch on, the record that it was turned on while
+  parked in the backup as on (`chosen`), each of its seven own settings in the backup as a value of its own type
+  within its own range, none of the eight in the backup as something that is no such value (`malformed`, the
+  names of those that were), and the backup holding nothing of Blendful, or holding it as off. A backup that
+  holds the switch on without that puts it back off. Without the record, the switch and its settings may be
+  what an earlier build stored by default. With Blendful on beside it, neither ran, or both did. And a switch
+  without its own settings is no configuration. A switch the backup names as something that is neither on nor
+  off is put back off as well: it is not left as it was, and never taken for on.
+
+  `items` holds what was made of the backup, and never a value that was malformed. Everything else the backup
+  holds is put back as it is. A backup that does not name the switch leaves the stored one alone, and one that
+  holds only Blendful puts nothing of it back: the store has no such setting."""
+  malformed = list(malformed)
+  if CENTERING_KEY in malformed:
+    cloudlog.warning(f"{source}.parked_only: the backup's lane centering switch is neither on nor off: put back off")
+    return {**items, CENTERING_KEY: False}
+  if items.get(CENTERING_KEY) is not True:
     return items
-  cloudlog.warning(f"{source}.parked_only: the backup holds lane centering on without the whole configuration it ran with, " +
-                   "or beside Blendful: put back off")
+  if chosen is True and not malformed and _retired_clear(retired) and _whole_configuration(items):
+    return items
+  cloudlog.warning(f"{source}.parked_only: the backup holds lane centering on without the record of a parked choice, without the " +
+                   "whole configuration it ran with, or beside Blendful: put back off")
   return {**items, CENTERING_KEY: False}
 
 
@@ -389,7 +469,9 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   counted as saved only once it has been read back from the store as the bytes written. The switch is turned on
   by lane_correction.turn_on alone, under the lock a settings screen takes for the same thing, with what an
   earlier build left in the store read as out of the way first, and it is written after everything else in the
-  request, so it is not on beside settings of its own that did not land. It is turned off by
+  request, so it is not on beside settings of its own that did not land. turn_on is handed this function's own
+  parked check, which it asks straight before each of its two writes, and it stores the record of the parked
+  choice with the switch. That record and the hold (DEVICE_KEPT_KEYS) are never stored from `items`. It is turned off by
   lane_correction.turn_off, and its own settings are stored by lane_correction.store_value. One that did not
   land, or that the store could not write at all, stops the request there, with what was saved before it reported:
   it is never passed over in silence with the request answered as saved. One that was handed to the store and
@@ -399,6 +481,10 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   than PARKED_FRESH and saying no drive has started (lane_correction.parked_by_device). The stored parked record
   still reads parked at the start of a drive, and `started` says nothing of how old or how valid what it goes by
   is. Without that evidence the request is refused whole, or stopped before that write."""
+  if kept := [key for key in items if key in DEVICE_KEPT_KEYS]:
+    # never stored for a request or a backup: only turn_on stores the record, and only a start the hold
+    cloudlog.warning(f"{source}.parked_only: nothing is saved for {', '.join(kept)}, which only the device itself stores")
+    items = {key: value for key, value in items.items() if key not in DEVICE_KEPT_KEYS}
   check_remote_write(items, params, rules, source, started)
   protected = [key for key in items if _needs_parked_evidence(key)]
   if protected and not _device_parked(device, started):

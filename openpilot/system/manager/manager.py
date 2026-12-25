@@ -20,7 +20,7 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_migration, settle_lane_centering
+from openpilot.sunnypilot.system.params_migration import hold_lane_centering_off, migrate_rivpilot, run_migration, settle_lane_centering
 
 
 def manager_init() -> None:
@@ -36,7 +36,9 @@ def manager_init() -> None:
     migrate_rivpilot(params)
   except Exception:
     cloudlog.exception("RivPilot settings migration failed, will retry on next boot")
-  # Before clear_all: it deletes the file an earlier build kept its Blendful switch in, which this is the last to read
+  # Before clear_all, which deletes the file an earlier build kept its Blendful switch in, and before the defaults
+  # below are stored: neither may leave lane centering reading as chosen. Where it cannot be stored off it is held
+  # off, in the store and in this process's environment, which every process started from here inherits
   settle_lane_centering(params)
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
@@ -68,6 +70,9 @@ def manager_init() -> None:
     default_value = params.get_default_value(k)
     if default_value is not None and params.get(k) is None:
       params.put(k, default_value, block=True)
+  # A start that could not store lane centering off tries again, now that the cleanup and the defaults above have
+  # changed what is stored beside it. It does nothing after a start that settled it
+  hold_lane_centering_off(params)
 
   # Create folders needed for msgq
   try:

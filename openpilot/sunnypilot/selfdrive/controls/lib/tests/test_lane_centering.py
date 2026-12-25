@@ -335,6 +335,34 @@ def _short(model, reach):
 
 
 class TestLaneCentering(unittest.TestCase):
+  def test_a_setting_is_usable_only_as_exactly_its_own_type_within_its_own_range(self):
+    # What says whether a stored or backed up configuration is whole: each of the seven as a value of that
+    # setting's own type, and a number within the range it is held to when it is used
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import MAX_OFFSET, RANGE_SLACK, TUNING_KEYS, TUNING_RANGES, tuning_usable, tuning_value
+    assert set(TUNING_RANGES) | {"LaneCenteringSingleLine"} == set(TUNING_KEYS) and len(TUNING_KEYS) == 7
+    assert {key: held[1:] for key, held in TUNING_RANGES.items()} == {
+      "LaneCenteringOffset": (-MAX_OFFSET, MAX_OFFSET), "LaneCenteringE2EAuthority": (0.0, 1.0), "LaneCenteringGain": (0.0, MAX_GAIN),
+      "LaneCenteringDeadband": (0.0, MAX_CENTER_ERROR_DEADBAND),
+      "LaneCenteringSingleLineEdgeDist": (SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE),
+      "LaneCenteringSingleLineLaneDist": (SINGLE_LINE_MIN_DISTANCE, SINGLE_LINE_MAX_DISTANCE)}
+    for key, (default, low, high) in TUNING_RANGES.items():
+      for value in (default, low, high, (low + high) / 2, low - RANGE_SLACK / 2, high + RANGE_SLACK / 2):
+        assert tuning_usable(key, value), (key, value)
+        assert abs(tuning_value(key, value) - value) <= RANGE_SLACK, "usable as it is: what is stored is what is used"
+      for value in (low - 0.01, high + 0.01, low - 2 * RANGE_SLACK, high + 2 * RANGE_SLACK, -1e9, 1e9, float("nan"), float("inf"), float("-inf")):
+        assert not tuning_usable(key, value), (key, value)
+      # of another type, however much it looks like a number in range: the store holds each of these as a float
+      for value in (None, True, False, int(high), int(low), str(default), repr(default).encode(), [default], (default,), {default}, np.float32(default)):
+        assert not tuning_usable(key, value), (key, value)
+    # what a control that steps in hundredths stores for an end of the range is that end
+    assert tuning_usable("LaneCenteringOffset", 0.1 + 0.2) and 0.1 + 0.2 > MAX_OFFSET
+    assert tuning_usable("LaneCenteringSingleLine", True) and tuning_usable("LaneCenteringSingleLine", False)
+    for value in (None, 0, 1, 0.0, 1.0, "1", "True", b"1", [], np.bool_(True)):
+      assert not tuning_usable("LaneCenteringSingleLine", value), value
+    # and nothing is usable as a setting that is not one of the seven: the main switch, the Blendful leftover, any other
+    for key in ("LaneCenteringEnabled", "Blendful", "LaneCenteringParkedChoice", "LaneCenteringHeldOff", "IsMetric", "", None):
+      assert not tuning_usable(key, True) and not tuning_usable(key, 0.5)  # ty: ignore[invalid-argument-type]
+
   def test_disabled_is_noop(self):
     assert _update(_controller(enabled=False), _model(left=-1.5, right=2.1)) == 0.0
 
