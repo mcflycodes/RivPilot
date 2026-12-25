@@ -31,7 +31,7 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 ## Host engagement
 
-A new session requires a fresh stalk gesture in Drive, from neutral, at or above 5 mph. Measured ESP and VDM speeds and the filtered speed must agree that the vehicle is moving. Stricter engagement checks still apply. A down press must be followed by a new stock ACC edge within half a second. Holding the stalk cannot renew the request. A stopped press, even when already in Drive, cannot engage on roll-away. Release the stalk and make a new request while moving.
+A new session requires a fresh stalk gesture in Drive, from neutral, at or above 5 mph. Measured ESP and VDM speeds and the filtered speed must agree that the vehicle is moving. Stricter engagement checks still apply. A down press must be followed by a new stock ACC edge within half a second. The host requires a single new ACC report in a later CAN packet, strictly less than 500 ms after the press. Pandad timestamps each packet as a whole. A press and ACC rise in the same packet, equal timestamps, missing timestamps or reversed order cannot establish that sequence. Holding the stalk cannot renew the request. A stopped press, even when already in Drive, cannot engage on roll-away. Release the stalk and make a new request while moving.
 
 Leaving Drive ends steering and cruise. Returning to Drive, a retained stock ACC status and restarting a process do not authorize engagement. An uninterrupted session can still slow to a stop and hold. The admission checks do not decide when to leave an engaged stop.
 

@@ -48,7 +48,8 @@ class TestSteeringOnlyStatus(unittest.TestCase):
     for cruise in (True, False):
       r = Rig()
       if cruise:
-        r.truck.acc = True
+        r.cruise()
+        self.assertTrue(r.enabled and r.mads.active)
       else:
         r.tap()
       r.step()
@@ -74,8 +75,8 @@ class TestSteeringOnlyStatus(unittest.TestCase):
   def test_cruise_off_notice(self):
     for end in ("pause", "toggle", "resume", "loss", "expire"):
       r = Rig(1)
-      r.truck.acc = True
-      r.step()
+      r.cruise()
+      self.assertTrue(r.enabled and r.mads.active)
       r.truck.acc = False
       r.step()
       am = AlertManager()
@@ -92,9 +93,11 @@ class TestSteeringOnlyStatus(unittest.TestCase):
       else:
         if end == "toggle":
           r.tap()
+        elif end == "resume":
+          r.cruise()
+          self.assertTrue(r.enabled and r.mads.active)
         else:
           r.truck.brake = end == "pause"
-          r.truck.acc = end == "resume"
           r.step(loss=end == "loss")
         clear = set()
         r.mads.update_rivian_alerts([], clear)

@@ -53,6 +53,8 @@ class RivianAdmission:
     self.CI = CI
     self.long = AxisRequest()
     self.lat = AxisRequest()
+    self.last_packet = 0
+    self.last_status = 0
     self.last_stalk = 0
     self.counter = -1
     self.neutral = False
@@ -62,23 +64,39 @@ class RivianAdmission:
     self.moving = False
     self.denied = False
 
-  def update(self, CS, now: int, ready: bool):
+  def update(self, CS, now: int, ready: bool, can_packets, can_now: int):
+    # One timestamp per pandad event, shared by every frame inside it. Reject a
+    # drain that disagrees with packet time, including across card reads.
+    ordered = bool(can_packets)
+    for packet_time, _ in can_packets:
+      if not self.last_packet < packet_time <= can_now:
+        ordered = False
+      else:
+        self.last_packet = packet_time
+
     pt = self.CI.can_parsers[Bus.pt]
     cam = self.CI.can_parsers[Bus.cam]
     prop = pt.vl["VDM_PropStatus"]
     stalk = pt.vl_all["VDM_AdasSts"]["VDM_UserAdasRequest"]
     stamp = pt.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
-    counter = int(pt.vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
 
     # A drained batch can end in Drive at speed even when a press started in another gear or at rest.
     # Do not infer a new edge from ambiguous batches or the parser's retained values.
     statuses = cam.vl_all["ACM_Status"]["ACM_FeatureStatus"]
+    status_time = cam.ts_nanos["ACM_Status"]["ACM_FeatureStatus"]
+    # ts_nanos retains the last accepted sample. vl_all must establish exactly one
+    # new report and the preceding report must still establish the off state.
+    rising = (not self.cruise and statuses == [1] and self.last_status > 0 and
+              0 < status_time - self.last_status < CAN_AGE_NS)
+    if statuses:
+      self.last_status = status_time if ordered and len(statuses) == 1 else 0
+
     drive = (CS.gearShifter == DRIVE and prop["VDM_Prndl_Request"] in (0, 4) and
              all(g == 4 for g in pt.vl_all["VDM_PropStatus"]["VDM_Prndl_Status"]) and
              all(g in (0, 4) for g in pt.vl_all["VDM_PropStatus"]["VDM_Prndl_Request"]))
-    fresh = all(t > 0 and 0 <= now - t < CAN_AGE_NS for t in (
+    fresh = ordered and all(t > 0 and 0 <= can_now - t < CAN_AGE_NS for t in (
       stamp, pt.ts_nanos["VDM_PropStatus"]["VDM_VehicleSpeed"], pt.ts_nanos["ESP_Status"]["ESP_Vehicle_Speed"],
-      pt.ts_nanos["iBESP2"]["iBESP2_BrakePedalApplied"], cam.ts_nanos["ACM_Status"]["ACM_FeatureStatus"]))
+      pt.ts_nanos["iBESP2"]["iBESP2_BrakePedalApplied"], status_time))
     speed = prop["VDM_VehicleSpeed"] * CV.KPH_TO_MS
     harness = self.CI.CS.harness
     lost = harness is not None and harness.permission_lost
@@ -109,9 +127,11 @@ class RivianAdmission:
       self.lat.clear()
 
     radar_blocked = harness is not None and harness.angle and self.CI.CP.openpilotLongitudinalControl and not harness.radar_ready
-    self.update_stalk(CS, now, stalk, stamp, counter, cancel, radar_blocked)
+    can_request = self.moving and not cancel and not radar_blocked and not CS.blockPcmEnable
+    self.update_stalk(CS, now, stalk, stamp, cancel, can_request, status_time if rising else 0, can_now)
 
-  def update_stalk(self, CS, now, stalk, stamp, counter, cancel, radar_blocked):
+  def update_stalk(self, CS, now, stalk, stamp, cancel, can_request, acc_edge, can_now):
+    counter = int(self.CI.can_parsers[Bus.pt].vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
     cruise = CS.cruiseState.enabled
     request = stalk[0] if len(stalk) == 1 else None
     contiguous = (request is not None and 0 < stamp - self.last_stalk <= CAN_AGE_NS and
@@ -121,12 +141,15 @@ class RivianAdmission:
 
     # Only a neutral-to-down edge can authorize the next stock ACC rising edge. The response can
     # follow release. Neither holding the stalk nor a second report of ACC extends the deadline.
-    can_request = self.moving and not cancel and not radar_blocked and not CS.blockPcmEnable
-    if not can_request or (stalk and not contiguous) or any(s not in (0, 3, 4) for s in stalk) or not 0 <= now - self.down < ACM_TIMEOUT_NS:
+    if not can_request or (stalk and not contiguous) or any(s not in (0, 3, 4) for s in stalk):
       self.down = 0
     if can_request and contiguous and self.neutral and request in (3, 4) and not self.cruise:
       self.down = stamp
-    admit = cruise and not self.cruise and bool(self.down)
+    # Compare the actual packets, not card's processing time or frame order
+    # within a packet. A rejected rise must also suppress the down relay.
+    admit = cruise and self.down > 0 and 0 < acc_edge - self.down < ACM_TIMEOUT_NS
+    if cruise or not 0 <= can_now - self.down < ACM_TIMEOUT_NS:
+      self.down = 0
     CS.blockPcmEnable = not admit
     CS.buttonEnable = False
     if admit:
@@ -153,8 +176,6 @@ class RivianAdmission:
       for msg in self.CI.CS.vdm_adas_status:
         if msg["VDM_UserAdasRequest"] in (3, 4):
           msg["VDM_UserAdasRequest"] = 0
-    if cruise:
-      self.down = 0
     self.cruise = cruise
 
   def controls(self, CC, CC_SP, sm, now):

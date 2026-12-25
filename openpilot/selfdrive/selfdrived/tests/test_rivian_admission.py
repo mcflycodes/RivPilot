@@ -1,12 +1,14 @@
 """Synthetic Rivian requests through the port, card admission and both engagement machines."""
 import math
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from opendbc.car import structs
-
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.car.rivian.tests.harness_sim import DT_NS
 from openpilot.cereal import log
+from openpilot.common.parameterized import parameterized
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.selfdrive.car.rivian_admission import CONTROL_AGE_NS, RivianAdmission, RivianControlSession, moving_in_drive
 from openpilot.selfdrive.car.tests.test_rivian_ext import make_car
@@ -39,7 +41,7 @@ class TestRivianAdmission(OpenpilotTestCase):
     assert card.admission is not None
     self.assertFalse(card.admission.moving)
 
-  def test_card_sendcan_with_retained_commands(self):
+  def make_card_cycle(self, boot_offset=0):
     t, card = make_car(angle=True, long_kit=True, alpha_long=True, check_safety=False)
     card.initialized_prev = True
     card.pm = Mock()
@@ -52,12 +54,27 @@ class TestRivianAdmission(OpenpilotTestCase):
     command.actuators.accel = 1.
     command.actuators.curvature = .002
 
-    def cycle(active):
-      now = (t.frame + 1) * DT_NS
+    self.assertEqual(t.CP.safetyConfigs[0].safetyParam, 5)
+
+    elapsed = 0
+
+    def cycle(active, packets=None, delay=0):
+      nonlocal elapsed
+      elapsed += delay
+      now = (t.frame + 1) * DT_NS + elapsed
       sm.data["carControl"] = command.as_reader() if active else structs.CarControl().as_reader()
       sm.logMonoTime.update(carControl=now - 1, carControlSP=now - 1, onroadEvents=now - 1)
-      with patch("openpilot.selfdrive.car.card.time") as clock, patch("openpilot.cereal.messaging.drain_sock_raw", return_value=[]), \
-           patch("openpilot.selfdrive.car.card.can_capnp_to_list", return_value=[(now, t.bus_frames())]):
+      raw = []
+      if packets is None:
+        packets = [(now, t.bus_frames())]
+      for stamp, frames in packets:
+        event = log.Event.new_message(valid=True, logMonoTime=stamp + boot_offset if stamp else 0)
+        can = event.init("can", len(frames))
+        for f, (addr, dat, bus) in zip(can, frames, strict=True):
+          f.address, f.dat, f.src = addr, dat, bus
+        raw.append(event.to_bytes())
+      with patch("openpilot.selfdrive.car.card.time") as clock, patch("openpilot.cereal.messaging.drain_sock_raw", return_value=raw):
+        clock.clock_gettime_ns.return_value = now + boot_offset
         clock.monotonic_ns.return_value = now
         clock.monotonic.return_value = now / 1e9
         cs, _, _ = card.state_update()
@@ -69,6 +86,10 @@ class TestRivianAdmission(OpenpilotTestCase):
         t.sent = [(f.address, f.dat, f.src) for f in event.sendcan]
       return cs
 
+    return t, cycle
+
+  def test_card_sendcan_with_retained_commands(self):
+    t, cycle = self.make_card_cycle()
     for _ in range(20):
       cycle(False)
     t.speed, t.stalk = 0., 3
@@ -91,6 +112,113 @@ class TestRivianAdmission(OpenpilotTestCase):
     cycle(True)
     self.assertTrue(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
     self.assertGreater(t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
+
+  def assert_commands(self, t, enabled):
+    self.assertEqual(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"], enabled)
+    long = t.sent_values("ACM_longitudinalRequest")
+    self.assertEqual(long["ACM_longInterfaceEnable"], enabled)
+    if enabled:
+      self.assertGreater(long["ACM_AccelerationRequest"], 0.)
+    else:
+      self.assertEqual(long["ACM_AccelerationRequest"], 0.)
+      lka = t.sent_values("ACM_lkaHbaCmd")
+      self.assertEqual((lka["ACM_lkaActToi"], lka["ACM_lkaStrToqReq"]), (0, 0))
+      relay = t.sent_values("VDM_AdasSts", 2)
+      if relay:
+        self.assertNotIn(relay["VDM_UserAdasRequest"], (3, 4))
+
+  @parameterized.expand(["down_first", "acc_first", "same_packet", "tied_packets", "regressed", "missing_time", "future", "stale", "duplicate_acc"])
+  def test_card_packet_order(self, order):
+    # A fixed offset between boot time (pandad) and monotonic time (controls).
+    t, cycle = self.make_card_cycle(boot_offset=1_000_000_000 if order == "down_first" else 0)
+    t.speed = 10.
+    for _ in range(20):
+      cycle(False)
+    t.stalk, t.acc = 3, True
+    now = (t.frame + 1) * DT_NS
+    earlier = now - 4_000_000
+    frames = t.bus_frames()
+    status = [f for f in frames if f[0] == 0x100 and f[2] == 2]
+    rest = [f for f in frames if f not in status]
+    self.assertEqual(len(status), 1)
+    packets = {
+      "down_first": [(earlier, rest), (now, status)],
+      "acc_first": [(earlier, status), (now, rest)],
+      "same_packet": [(now, frames)],
+      "tied_packets": [(now, rest), (now, status)],
+      "regressed": [(now, status), (earlier, rest)],
+      "missing_time": [(earlier, rest), (0, status)],
+      "future": [(earlier, rest), (now + 1, status)],
+      "stale": [(earlier, rest), (now, status)],
+      "duplicate_acc": [(earlier, frames), (now, status)],
+    }[order]
+    cs = cycle(False, packets, delay=50_000_000 if order == "stale" else 0)
+    self.assertTrue(cs.cruiseState.enabled)
+    accepted = order == "down_first"
+    self.assertEqual(cs.blockPcmEnable, not accepted)
+    if not accepted:
+      self.assert_commands(t, False)
+    # Even a subsequent fresh command asking for both axes must not activate a rejected session.
+    for t.stalk in (3, 0, 0):
+      cycle(True)
+      self.assert_commands(t, accepted)
+
+  @parameterized.expand([4, 5])
+  def test_card_acc_after_status_gap(self, gap):
+    t, cycle = self.make_card_cycle()
+    for _ in range(20):
+      cycle(False)
+    t.stalk = 3
+    cycle(False)
+    t.stalk = 0
+    for _ in range(gap - 1):
+      frames = [f for f in t.bus_frames() if not (f[0] == 0x100 and f[2] == 2)]
+      cycle(False, [((t.frame + 1) * DT_NS, frames)])
+    t.acc = True
+    self.assertEqual(cycle(False).blockPcmEnable, gap == 5)
+    cycle(True)
+    self.assert_commands(t, gap == 4)
+
+  @parameterized.expand(["first_packet", "stationary"])
+  def test_card_unrequested_acc(self, start):
+    t, cycle = self.make_card_cycle()
+    if start == "stationary":
+      t.speed = 0.
+      for _ in range(20):
+        cycle(False)
+    t.acc = True
+    if start == "first_packet":
+      # The port registers messages lazily on its first update. Send ACC from
+      # packet one, then check the first parsed high status and all repeats.
+      self.assertEqual(t.frame, 0)
+      self.assertTrue(cycle(True).blockPcmEnable)
+      self.assert_commands(t, False)
+    for _ in range(20):
+      cs = cycle(True)
+      self.assertTrue(cs.cruiseState.enabled and cs.blockPcmEnable)
+      self.assert_commands(t, False)
+    t.speed = 10.
+    for _ in range(5):
+      self.assertTrue(cycle(True).blockPcmEnable)
+      self.assert_commands(t, False)
+
+  @parameterized.expand([499_999_999, 500_000_000, 500_000_001])
+  def test_card_acc_deadline(self, delay):
+    t, cycle = self.make_card_cycle()
+    for _ in range(20):
+      cycle(False)
+    t.stalk = 3
+    press = (t.frame + 1) * DT_NS
+    cycle(False)
+    for _ in range(49):
+      cycle(False)
+    t.acc = True
+    # Drain one cycle later so processing time cannot stand in for the ACC timestamp.
+    cs = cycle(False, [(press + delay, t.bus_frames())], delay=DT_NS)
+    self.assertEqual(cs.blockPcmEnable, delay >= 500_000_000)
+    t.stalk = 0
+    cycle(True)
+    self.assert_commands(t, delay < 500_000_000)
 
   def test_stopped_in_drive_then_drive_away(self):
     for angle in (True, False):
@@ -330,6 +458,46 @@ class TestRivianAdmission(OpenpilotTestCase):
       r.step()
       self.assert_idle(r)
 
+  @parameterized.expand([1, 3, 4])
+  def test_hold_through_rolling_brake_release(self, held):
+    r = Rig(1, kit=True)
+    t = r.truck
+    r.cruise()
+    for _ in range(4):
+      r.step()
+    self.assertTrue(r.enabled and r.mads.active)
+    t.brake, t.acc = True, False
+    r.step()
+    t.stalk = held
+    r.step()
+    t.brake = False
+    for t.stalk in (held, held, 0, 0):
+      r.step(allowed=True)
+      self.assert_idle(r)
+    t.acc = True
+    r.step(allowed=True)
+    self.assert_idle(r)
+    t.acc = False
+    r.step()
+    r.cruise()
+    self.assertTrue(r.enabled and r.mads.active)
+
+  def test_five_mph_boundary(self):
+    r = Rig(kit=True)
+    # Neither the 0.01 km/h CAN signals nor Float32 carState can encode exactly 5 mph.
+    floor = 5 * CV.MPH_TO_MS
+    cs = SimpleNamespace(canValid=True, canTimeout=False, gearShifter=r.CS_prev.gearShifter, standstill=False, vEgoRaw=floor, vEgo=floor)
+    self.assertTrue(moving_in_drive(cs, r.CP))
+    cs.vEgo = math.nextafter(floor, 0.)
+    self.assertFalse(moving_in_drive(cs, r.CP))
+    for kph, expected in ((8.04, False), (8.05, True)):
+      r = Rig(kit=True)
+      r.truck.speed = kph * CV.KPH_TO_MS
+      for _ in range(20):
+        r.step()
+      r.cruise()
+      self.assertEqual((r.enabled, r.mads.active), (expected, expected))
+
   def test_floor_and_nonfinite(self):
     r = Rig()
     cs = r.CS_prev
@@ -358,6 +526,11 @@ class TestRivianAdmission(OpenpilotTestCase):
     for _ in range(19):
       r.step()
       self.assertLess(t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0)
+    for t.speed in (0., .5, 2., 5., 10.):
+      r.step()
+      self.assertTrue(r.enabled and r.mads.active)
+      self.assertTrue(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertGreater(t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"], 0.)
     t.stalk = 1
     r.step()
     self.assert_idle(r)

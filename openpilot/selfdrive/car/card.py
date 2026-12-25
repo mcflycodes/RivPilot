@@ -28,6 +28,7 @@ from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_ca
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
 
 REPLAY = "REPLAY" in os.environ
+CAN_CLOCK = getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)
 
 EventName = log.OnroadEvent.EventName
 
@@ -228,7 +229,10 @@ class Car:
       now = self.can_log_mono_time if REPLAY else time.monotonic_ns()
       ready = (bool(can_list) and self.initialized_prev and fresh_messages(self.sm, ("carControl", "carControlSP"), now) and
                self.sm.all_alive(["onroadEvents"]) and self.sm.valid["onroadEvents"] and not any(e.noEntry for e in self.sm["onroadEvents"]))
-      self.admission.update(CS, now, ready)
+      # pandad timestamps CAN with nanos_since_boot (CLOCK_BOOTTIME on Linux). Python
+      # control messages use time.monotonic, which excludes time spent suspended.
+      can_now = (can_list[-1][0] if can_list else 0) if REPLAY else time.clock_gettime_ns(CAN_CLOCK)
+      self.admission.update(CS, now, ready, can_list, can_now)
 
     self.v_cruise_helper.update_speed_limit_assist(self.is_metric, self.sm['longitudinalPlanSP'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric)

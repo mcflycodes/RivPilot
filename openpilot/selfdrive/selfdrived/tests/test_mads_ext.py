@@ -54,7 +54,7 @@ class Rig:
 
     def read(can_packets):
       cs, sp = update(can_packets)
-      self.admission.update(cs, can_packets[-1][0], self.ready)
+      self.admission.update(cs, can_packets[-1][0], self.ready, can_packets, can_packets[-1][0])
       return cs, sp
 
     def send(c, c_sp, now_nanos=None):
@@ -164,10 +164,7 @@ class TestMads(unittest.TestCase):
       self.assertFalse(r.enabled)
       r.tap()
       self.assertFalse(r.mads.enabled)
-      r.truck.stalk = 3
-      r.truck.acc = True
-      r.step()
-      r.truck.stalk = 0
+      r.cruise()
       self.assertTrue(r.enabled)
       self.assertEqual(r.mads.active, unified)
       r.tap()
@@ -382,8 +379,13 @@ class TestMads(unittest.TestCase):
         r.step()
         self.assertEqual(r.mads.state_machine.state, State.paused)
       else:
+        r.truck.stalk = 3
+        r.step()
+        r.truck.stalk = 0
         r.truck.acc = True
       r.step(loss=True)
+      if not pause:
+        self.assertFalse(r.CS_prev.blockPcmEnable)
       self.assertFalse(r.enabled or r.mads.enabled)
       r.truck.brake = False
       r.step()
@@ -573,16 +575,21 @@ class TestMads(unittest.TestCase):
       for kit in (False, True):
         r = Rig(mode, kit=kit)
         t = r.truck
+        engaged = False
         for i in range(5000):
           if rng.random() < .02:
             t.brake = not t.brake
           if t.brake:
             t.acc = False
+          elif t.stalk == 3 and not t.acc:
+            t.acc = True
           elif rng.random() < .02:
             t.acc = not t.acc
-          t.stalk = 1 if rng.random() < .03 else (3 if t.acc and not r.enabled else 0)
+          # Mix valid requests with unsolicited and simultaneous ACC transitions.
+          t.stalk = 1 if rng.random() < .03 else (3 if not r.enabled and (t.acc or rng.random() < .02) else 0)
           was_enabled = r.enabled
           r.step(fresh=i % 10 == 0)
+          engaged |= r.enabled
           if i % 100 == 0:
             t.safety.safety_heartbeat_check()
           if t.CS.grant.cancel:
@@ -594,3 +601,4 @@ class TestMads(unittest.TestCase):
           if r.mads.active:
             self.assertTrue(r.mads.enabled)
             self.assertTrue(t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral(), (mode, kit, i))
+        self.assertTrue(engaged, (mode, kit))
