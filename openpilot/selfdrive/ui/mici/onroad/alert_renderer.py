@@ -1,5 +1,6 @@
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import NamedTuple
 import raylib_nb as rl
@@ -55,11 +56,43 @@ class AlertLayout(NamedTuple):
   icon: IconLayout | None
 
 
+MANUAL_STEERING = "Manual Steering Required"
+
+
+@dataclass
+class ManualSteeringNotice(Alert):
+  """Display only. Leave the published alert and sound untouched."""
+  detail: str = ""
+
+
+def onroad_alert() -> Alert | None:
+  alert = get_alert(ui_state.sm)
+  if ui_state.CP is None or ui_state.CP.brand != "rivian":
+    return alert
+
+  # The same userDisable carries "RivPilot Off" on cancel. Only adapt the
+  # two release notices and leave every other alert (including timeouts) alone.
+  fault = "steerTempUnavailableSilent/warning"
+  if alert is not None and (alert.alert_type not in ("manualSteeringRequired/userDisable", fault) or
+                            alert.text2 != MANUAL_STEERING or alert.status == AlertStatus.critical):
+    return alert
+
+  if not ui_state.rivian_manual_steering:
+    # An alert can outlive the release. Preserve the fault itself.
+    return replace(alert, text2="") if alert is not None and alert.alert_type == fault else None
+
+  ss = ui_state.sm["selfdriveState"]
+  # Departure messages have size none and normally render alongside the top icons.
+  detail = ss.alertText1 if ss.alertType in (fault, "e2eChime/permanent") else ""
+  return ManualSteeringNotice(text1=MANUAL_STEERING, text2="Cruise Active", status=ss.alertStatus.raw,
+                              visual_alert=ss.alertHudVisual, alert_type=ss.alertType, size=ss.alertSize.raw, detail=detail)
+
+
 class AlertRenderer(Widget, SpeedLimitAlertRenderer):
   def __init__(self, alert_source: Callable[[], Alert | None] | None = None):
     Widget.__init__(self)
     SpeedLimitAlertRenderer.__init__(self)
-    self._alert_source = alert_source or (lambda: get_alert(ui_state.sm))
+    self._alert_source = alert_source or onroad_alert
 
     self._alert_text1_label = UnifiedLabel(text="", font_size=ALERT_FONT_BIG, font_weight=FontWeight.DISPLAY, line_height=0.86,
                                            letter_spacing=ALERT_TITLE_LETTER_SPACING)
@@ -175,6 +208,12 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     if gui_app.sunnypilot_ui():
       ui_state.onroad_brightness_handle_alerts(ui_state, alert)
 
+    if isinstance(alert, ManualSteeringNotice):
+      # Never animate stale cruise status over a cancellation or a new engagement.
+      self._prev_alert = None
+      self._draw_manual_steering(rect, alert)
+      return True
+
     if alert is None:
       # If still animating out, keep the previous alert
       if self._alpha_filter.x > 0.01 and self._prev_alert is not None:
@@ -195,6 +234,20 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._draw_icons(alert_layout)
 
     return True
+
+  @staticmethod
+  def _draw_manual_steering(rect: rl.Rectangle, alert: ManualSteeringNotice) -> None:
+    # Keep all lines above the blind-spot indicators, which start at y + 100.
+    font = gui_app.font(FontWeight.BOLD)
+    rl.draw_rectangle(int(rect.x), int(rect.y), int(rect.width), 98 if alert.detail else 74, rl.Color(0, 0, 0, 225))
+    if alert.status == AlertStatus.userPrompt:
+      rl.draw_rectangle(int(rect.x), int(rect.y), int(rect.width), 5, ALERT_COLORS[AlertStatus.userPrompt])
+    lines = [(alert.text1, 32, 4), (alert.text2, 26, 41)]
+    if alert.detail:
+      lines.append((alert.detail, 20, 72))
+    for text, size, y in lines:
+      width = measure_text_cached(font, text, size).x
+      rl.draw_text_ex(font, text, rl.Vector2(rect.x + (rect.width - width) / 2, rect.y + y), size, 0, rl.WHITE)
 
   def _draw_icons(self, alert_layout: AlertLayout) -> None:
     if alert_layout.icon is None:
