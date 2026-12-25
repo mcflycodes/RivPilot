@@ -201,7 +201,12 @@ restore:
   `refused, nothing was saved: the request names a setting more than once: ...`, and a restore
   `refused, nothing was restored: ...`. A backup's configuration is read as every name and value it holds
   (`json.loads(..., object_pairs_hook=NamedValues)`), so a name it holds twice is seen and the last one does not
-  silently win.
+  silently win. A `saveParams` request is checked the same way where its text is decoded (`rpc.loads`), before
+  any object in it is a dict that keeps only the last value of a name: the names any object of the message
+  holds twice, at any depth and in any case, stay with the decoded message (`rpc.Message.named_twice`), and
+  `saveParams` is registered with `dispatcher.refuse_named_twice`, so such a call is answered
+  `refused, nothing was saved: the request names more than once: ...` (JSON-RPC `-32600`) before the method
+  runs. Every other method is called as before.
 - `LaneCenteringEnabled` and lane centering's seven own settings are judged as the bytes that were sent, before
   anything is made of them (`parked_only.lane_centering_sent`): base64 text from end to end; a switch exactly a
   spelling of on (`true`, `1`, `yes`) or of off (`false`, `0`, `no`), in any case, with nothing around it; a
@@ -234,7 +239,14 @@ restore:
   restore's own parked check, which stores this device's own record: the backup's record is read and never put
   back as it stands. A backup that holds the switch on without all of that puts it back off, and everything
   else it holds is put back as it is. That includes every backup made before the record existed: all eight
-  values valid are no choice by themselves.
+  values valid are no choice by themselves. A backup that holds `LaneCenteringHeldOff` as anything but a
+  spelling of off puts the switch back off as well (`parked_only.hold_sent`), and the hold itself is never put
+  back.
+- A backup being made holds `LaneCenteringEnabled` and `LaneCenteringParkedChoice` as on only where one reading
+  of the store selects lane centering: the switch on beside its record, no hold, and no leftover that is on or
+  unreadable (`parked_only.backed_up`). Otherwise it holds no record and the switch as off, and where the switch
+  does not plainly read as off, lane centering is held off, or the store could not be read, it also holds
+  `LaneCenteringHeldOff` as on. That key has no `BACKUP` flag: it is added only there.
 - Lane centering's own settings (everything it reads but `LaneCenteringEnabled`) are stored by
   `lane_correction.store_value`, for `saveParams` and for a backup restore, on every car: the drive state is
   checked last of all and straight before the write, and the setting is reported saved only once it has been read

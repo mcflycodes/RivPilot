@@ -528,10 +528,10 @@ class TestRivPilotMigration(OpenpilotTestCase):
 
   def test_lane_centering_that_cannot_be_read_as_on_is_not_on_after_a_start(self):
     # Missing, empty as a write cut short leaves it, or a link that leads nowhere: the start stores off. Anything
-    # else that is not a regular file holding exactly on or off is left as it is, and is not known: nothing is
-    # selected. A link is the exception beside a Blendful value that is on, or with one of the seven values gone:
-    # what it leads to is not read, it may hold on, and off is stored in its place. In no case does a start leave
-    # lane centering selected, and the seven values beside it are not touched.
+    # else that was read and is not a regular file holding exactly on or off is left as it is, and is not known:
+    # nothing is selected. A link is the exception, whatever is stored beside it: what it leads to is not read, it
+    # may hold on, and off is stored in its place, so that it cannot come to read as on beside its record later.
+    # In no case does a start leave lane centering selected, and the seven values beside it are not touched.
     self.seed(SpeedLimitMode=1)
     self.start()
     self.choose(LANE_CHOSEN)
@@ -542,7 +542,7 @@ class TestRivPilotMigration(OpenpilotTestCase):
     kinds = [("missing", lambda: None, b"0", b"0"), ("empty", lambda: switch.write_bytes(b""), b"0", b"0"),
              ("a link to nothing", lambda: switch.symlink_to(self.active / "nowhere"), b"0", b"0"),
              *((held, lambda held=held: switch.write_bytes(held), held, held) for held in (b"2", b"1\n", b"11", b"true", b"01")),
-             ("a folder", switch.mkdir, None, None), ("a link to a file that holds on", lambda: switch.symlink_to(elsewhere), None, b"0")]
+             ("a folder", switch.mkdir, None, None), ("a link to a file that holds on", lambda: switch.symlink_to(elsewhere), b"0", b"0")]
     for blendful in (None, b"0", b"1"):
       for kind, make, alone, beside in kinds:
         with self.subTest(blendful=blendful, kind=kind):

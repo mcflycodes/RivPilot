@@ -20,7 +20,9 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import hold_lane_centering_off, migrate_rivpilot, run_migration, settle_lane_centering
+from openpilot.sunnypilot.system.params_migration import clear_at_transition, clear_settings, hold_lane_centering_off, \
+                                                        keep_lane_centering_evidence, migrate_rivpilot, run_migration, settle_lane_centering, \
+                                                        withheld_defaults
 
 
 def manager_init() -> None:
@@ -40,10 +42,15 @@ def manager_init() -> None:
   # below are stored: neither may leave lane centering reading as chosen. Where it cannot be stored off it is held
   # off, in the store and in this process's environment, which every process started from here inherits
   settle_lane_centering(params)
-  params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
-  params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
-  params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
-  params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
+  # Where nothing that keeps lane centering off could be stored, not even after trying again, the cleanup and the
+  # defaults below leave alone what shows it was no choice: the leftover, and its own settings that are missing.
+  # A start that ends before its last step then leaves the next one all of that to go by. Everything else is
+  # cleared and gets its default as at any start
+  keep_evidence = keep_lane_centering_evidence(params)
+  clear_settings(params, ParamKeyFlag.CLEAR_ON_MANAGER_START, keep_evidence)
+  clear_settings(params, ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION, keep_evidence)
+  clear_settings(params, ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION, keep_evidence)
+  clear_settings(params, ParamKeyFlag.CLEAR_ON_IGNITION_ON, keep_evidence)
   # if build_metadata.release_channel:
   #   params.clear_all(ParamKeyFlag.DEVELOPMENT_ONLY)
 
@@ -66,9 +73,10 @@ def manager_init() -> None:
     params.put_bool("AlwaysOnDM", True, block=True)
 
   # set unset params to their default value
+  withheld = withheld_defaults(keep_evidence)
   for k in params.all_keys():
     default_value = params.get_default_value(k)
-    if default_value is not None and params.get(k) is None:
+    if default_value is not None and params.get(k) is None and k not in withheld:
       params.put(k, default_value, block=True)
   # A start that could not store lane centering off tries again, now that the cleanup and the defaults above have
   # changed what is stored beside it. It does nothing after a start that settled it
@@ -158,14 +166,15 @@ def manager_thread() -> None:
 
     started = sm['deviceState'].started
 
+    # as the store's own cleanup, but for what a start that could not hold lane centering off keeps (clear_at_transition)
     if started and not started_prev:
-      params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
+      clear_at_transition(params, ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
     elif not started and started_prev:
-      params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
+      clear_at_transition(params, ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
 
     ignition = any(ps.ignitionLine or ps.ignitionCan for ps in sm['pandaStates'] if ps.pandaType != log.PandaState.PandaType.unknown)
     if ignition and not ignition_prev:
-      params.clear_all(ParamKeyFlag.CLEAR_ON_IGNITION_ON)
+      clear_at_transition(params, ParamKeyFlag.CLEAR_ON_IGNITION_ON)
 
     # update offroad state for services that don't subscribe to deviceState
     if started != started_prev:

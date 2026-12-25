@@ -288,7 +288,9 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   params = Params()
   # The request is judged as it was sent, before anything is made of its values. One that names a setting more than
   # once, in whatever case, is refused whole: the store has one setting for those names, and which was meant
-  # cannot be told. That includes the Blendful switch of an earlier build
+  # cannot be told. That includes the Blendful switch of an earlier build. A name sent twice in the very same
+  # spelling never gets this far: it is one entry here, so that is refused where the text of the request is decoded
+  # (rpc.loads, dispatcher.refuse_named_twice below)
   if twice := named_twice(params_to_update):
     cloudlog.warning(f"sunnylinkd.saveParams.named_twice: refused, named more than once: {', '.join(twice)}")
     raise RemoteWriteRefused(f"refused, nothing was saved: the request names a setting more than once: {', '.join(twice)}")
@@ -344,6 +346,11 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
           params.put("ParamsVersion", (params.get("ParamsVersion") or 0) + 1, block=True)
       except Exception as e:
         cloudlog.error(f"sunnylinkd.saveParams.version_bump_failed {e}")
+
+
+# A request that names anything twice is refused before saveParams runs, where its text is decoded: by the time it
+# is a dict, a name held twice in the same spelling has only its last value, and named_twice above cannot see it
+dispatcher.refuse_named_twice("saveParams")
 
 
 def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local_port: int) -> dict[str, int]:

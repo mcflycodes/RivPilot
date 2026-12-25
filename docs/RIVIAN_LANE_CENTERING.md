@@ -63,7 +63,12 @@ Lane centering is the only optional feature that adds anything to the model's st
   truck was parked. One thing stores that record: turning lane centering on while parked, from a
   settings screen, from Sunnylink, or by putting back a backup that holds it as a chosen, whole
   configuration (see [Blendful is gone](#blendful-is-gone)). The record is stored straight before
-  the switch, and the parked check is asked before each of the two writes. A switch that is stored
+  the switch, and the parked check is asked before each of the two writes. Lane centering comes on
+  with the second of them, the switch, and with nothing before it. So where the switch is already
+  stored on without the record, or cannot be read, turning lane centering on stores that switch
+  off first: the record is never written beside a switch that may be on, where it would turn lane
+  centering on before the last parked check. Whatever stops in between, a parked check that
+  fails, a write that does not land, or a restart, leaves it off. A switch that is stored
   on without the record is not a choice, however it got there and whatever else is stored beside
   it: lane centering does not run, both screens show it off, and the next start stores it off.
   That is what an update from a build that declared lane centering on by default leaves. The
@@ -161,7 +166,9 @@ Lane centering is the only optional feature that adds anything to the model's st
   or a backup that names any setting twice, in the same spelling or in another mix of capital and
   small letters, is refused whole and nothing of it is stored: which value was meant cannot be
   told. That includes the Blendful switch of an earlier build, so it cannot be named as off in one
-  spelling and as on in another.
+  spelling and as on in another. Both are checked where the text that was sent is read, before
+  it is made into a list of settings in which a name sent twice would keep only its last value.
+  For a Sunnylink request that covers every part of the request, not only its settings.
 - **Checked on every steering frame.** The model's process says, with every steering request it
   publishes, what that request holds beside the model's own steering, and names the one message
   it is talking about: by the time that message was made, which no later message has, and by the
@@ -212,10 +219,12 @@ stored on ran neither, and one with only Blendful on had not chosen lane centeri
   the switch on is not that: no record of a parked choice, Blendful on beside it, a Blendful value
   that cannot be read, or a switch whose own settings are missing, unreadable or out of range.
   Lane centering is then stored off and the record is taken away, and it stays off until you turn
-  it on while parked. Its seven settings are left as they are. Nothing at a start ever turns lane
-  centering on. Only after that is the Blendful value deleted with every other stored file
-  RivPilot has no setting for, and the default stored for every setting that has no value. With
-  the record gone, neither of those can make what is left read as a choice.
+  it on while parked. A switch that cannot be read at a start is treated the same, whatever is
+  stored beside it: it is not left to come back on by itself once it can be read again. Its seven
+  settings are left as they are. Nothing at a start ever turns lane centering on. Only after that
+  is the Blendful value deleted with every other stored file RivPilot has no setting for, and the
+  default stored for every setting that has no value. With the record gone, neither of those can
+  make what is left read as a choice.
 - **Where a start cannot store it off.** If the switch has to be stored off and the store will
   not take the write, the switch is removed instead. If that fails too, or the record cannot be
   taken away, lane centering is held off: by a value of its own in the store, which is made
@@ -227,6 +236,16 @@ stored on ran neither, and one with only Blendful on had not chosen lane centeri
   finds the switch not on and the record gone. If this step of a start fails outright, the same
   is done before the start goes on. Other functions are not affected: the start continues, and
   everything else runs as usual with lane centering off.
+- **Where a start can store nothing at all.** Then nothing in the store keeps lane centering off:
+  no hold, the switch still on and the record still there. The start tries again before it
+  cleans up. While the store still holds nothing, the cleanup leaves the Blendful value and every
+  other stored file RivPilot has no setting for where they are, and no default is stored for any
+  of lane centering's seven settings that is missing. Those are what show the next start that
+  the switch was not a chosen, whole configuration, so they stay until the store holds lane
+  centering off: through that start, and through the cleanups RivPilot makes when a drive starts
+  and ends. A start that is cut short there, by a crash or a power cut, leaves the next start
+  everything this one went by. Every setting the cleanup is meant to clear is still cleared, and
+  every other setting still gets its default.
 - **While a leftover is still in the store.** If that file is in the store and does not say off,
   lane centering does not run and cannot be turned on, from a screen or from Sunnylink. Both
   screens say to restart the device while parked. The start then settles it as above. In
@@ -242,6 +261,13 @@ stored on ran neither, and one with only Blendful on had not chosen lane centeri
   off. That includes every backup made before the record existed. A backup that does not hold the
   switch leaves the stored one alone. The record and the hold are never put back from a backup as
   they stand, and Sunnylink cannot write either.
+- **A backup being made.** A backup holds lane centering as on, with its record, only where the
+  truck runs it as a parked choice at that moment. Made while lane centering is held off, or
+  while the switch is on without its record, beside a leftover that is on or cannot be read, or
+  cannot be read itself, the backup holds the switch as off and no record, and says that lane
+  centering was held off. Putting such a backup back turns lane centering off, on this truck after
+  any number of restarts and on any other. A backup that says lane centering was held off never
+  turns it on, whatever else it holds.
 
 **After updating from an earlier build.** A build before this one stored lane centering on by its
 own default, with no one choosing it, and kept no record of a choice. Such a value cannot be told
@@ -254,7 +280,11 @@ stays whole.
 and not the hold, holds lane centering off only for the processes of that start, through their
 environment. If the store then takes writes again before the start is over, the hold is stored
 for the starts after it. If it never does during that start, the next start has only what is in
-the store to go by, and settles it under the same rules.
+the store to go by, which is everything this start found: the leftover and the missing settings
+were left in place. It settles that under the same rules. One thing reads differently then: a
+switch that is on beside its record, with all seven settings stored and no leftover, in a store
+that could not be read at one start. Nothing in it says it was not chosen, and the next start
+that can read it keeps it on.
 
 Other cars are not affected by lane centering: it never runs there.
 
@@ -280,12 +310,12 @@ tuning value that is not a finite number is read as the setting's default.
 What carries over from an earlier build depends on which build the truck ran last:
 
 - Updated straight from a RivPilot or AdventurePilot build that had lane centering: the seven
-  tuning values are kept as stored. The switch is kept on only as described under
-  [Blendful is gone](#blendful-is-gone): stored exactly on, with all seven tuning values stored
-  and readable, and with Blendful stored off or not stored. It is then on whether you turned it on
-  or that build stored it as its own default: the two cannot be told apart afterwards. With
-  Blendful on beside it, or with a tuning value missing, it is stored off. A switch stored off
-  stays off. Check the switch while parked after updating.
+  tuning values are kept as stored. The switch is not kept on. Such a build stored it on as its
+  own default and kept no record of a choice, so a switch you turned on cannot be told from one
+  nobody chose, and this build does not guess: the first start stores it off, whatever is stored
+  beside it. A switch stored off stays off. Turn lane centering on once while parked after
+  updating if you want it. From then on it is kept, as described under
+  [Blendful is gone](#blendful-is-gone).
 - Updated from a build with only Blendful on: lane centering stays off. Nothing replaces Blendful
   for you. Turn lane centering on while parked if you want it.
 - Updated from a RivPilot 1.0 build without lane centering, or returned to this build after going

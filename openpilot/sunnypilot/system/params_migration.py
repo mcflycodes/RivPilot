@@ -331,6 +331,81 @@ def settle_lane_centering(params) -> str:
   return "failed"
 
 
+HOLD_ATTEMPTS = 3  # how many times a start that could store nothing tries again before its cleanup
+TRANSITION_WAIT = 0.25  # s, the longest a cleanup at the start or end of a drive waits to read what the store holds
+
+
+def keep_lane_centering_evidence(params, attempts: int = HOLD_ATTEMPTS, wait: float | None = None) -> bool:
+  """Run straight after settle_lane_centering, before the store is cleaned up and before the defaults are stored,
+  and again before each cleanup the manager makes later, at the start and the end of a drive. Whether a cleanup
+  and the defaults must leave alone what shows that lane centering was not a choice: the file an earlier build
+  kept its Blendful switch in, which the store's own cleanup deletes with every file it has no setting for, and
+  a setting of lane centering's own that is missing, which would get its default.
+
+  A start that settled lane centering has nothing to keep: False, and nothing is read or written. One that
+  could not store it off holds it off in its environment, which is gone with its processes. If the store holds
+  nothing that keeps it off either, no hold, the switch still on and its record still there, then a start that
+  ended after the cleanup, by a crash or a power cut, would leave a switch that is on beside its record, with
+  the leftover deleted and every setting stored: to the next start a whole configuration, which nobody chose.
+  So everything that keeps it off is tried again here, `attempts` times, and what the store then holds is read
+  (lane_correction.off_in_store, waiting no longer than `wait` each time for a write in progress). True only
+  while it still holds nothing. The cleanup then removes only what the store has a setting for, and lane
+  centering's own settings get no default (clear_settings, withheld_defaults), until the store holds it off.
+  Never raises: what cannot be checked is kept."""
+  try:
+    if not os.environ.get("RIVPILOT_LANE_CENTERING_HELD_OFF"):
+      return False
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import START_WAIT, latch_off, off_in_store
+    wait = START_WAIT if wait is None else wait
+    for _ in range(max(int(attempts), 0)):
+      if off_in_store(params, wait):
+        return False
+      latch_off(params)
+    if off_in_store(params, wait):
+      return False
+    cloudlog.error("params_migration: nothing in the store holds lane centering off. What an earlier build left and " +
+                   "its missing settings are kept as they are until the store holds it off")
+  except Exception:
+    cloudlog.exception("params_migration: could not check that the store holds lane centering off")
+  return True
+
+
+def clear_settings(params, flag, keep_evidence: bool = False) -> None:
+  """One cleanup of the store by the manager: every setting with `flag` removed. As the store does it by itself
+  (clear_all), that also deletes every file the store has no setting for. Where `keep_evidence` says so
+  (keep_lane_centering_evidence), only the settings go: each one with the flag is removed through the store, and
+  the files it has no setting for are left for a later cleanup, the one an earlier build kept its Blendful switch
+  in among them. Nothing reads such a file but lane centering's own selection, so everything else finds the
+  store as it does after any cleanup."""
+  if not keep_evidence:
+    params.clear_all(flag)
+    return
+  for key in params.all_keys(flag):
+    params.remove(key)
+
+
+def clear_at_transition(params, flag) -> None:
+  """A cleanup the manager makes after its start: at the start of a drive, at its end, and when the ignition
+  comes on. The same question is asked again first, with one more try at holding lane centering off and no long
+  wait, so that the leftover a start kept is not deleted by the first drive either. After a start that settled
+  lane centering this is the store's own cleanup and nothing else."""
+  clear_settings(params, flag, keep_lane_centering_evidence(params, attempts=1, wait=TRANSITION_WAIT))
+
+
+def withheld_defaults(keep_evidence: bool) -> frozenset[bytes]:
+  """The settings a start stores no default for where `keep_evidence` says so: lane centering's seven own. One
+  of them missing is what shows a switch that is on was never the whole configuration that was chosen. The
+  switch's own default is off, which is stored as ever. Never raises."""
+  if not keep_evidence:
+    return frozenset()
+  try:
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
+    return frozenset(key.encode() for key in TUNING_KEYS)
+  except Exception:
+    cloudlog.exception("params_migration: lane centering's own settings could not be named")
+    return frozenset()
+
+
 def hold_lane_centering_off(params) -> None:
   """Run once more at the end of a start's work on the store, after clear_all and after the defaults are stored.
   A start that could not store lane centering off says so in its environment, and may have found a store in

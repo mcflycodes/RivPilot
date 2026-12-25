@@ -22,10 +22,10 @@ from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, RETIRED_KEY
-from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, RemoteWriteRefused, lane_centering_sent, \
-                                                       named_twice, retired_sent, schema_rules, sent_bytes, switch_sent, verified_restore, \
-                                                       write_guarded
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, HOLD_KEY, RETIRED_KEY, WRITER_WAIT, reading
+from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, RemoteWriteRefused, backed_up, hold_sent, \
+                                                       lane_centering_sent, named_twice, retired_sent, schema_rules, sent_bytes, switch_sent, \
+                                                       verified_restore, write_guarded
 from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, decode_param_from_base64_encoded_string
 
 
@@ -85,14 +85,20 @@ class BackupManagerSP:
     self._report_status()
 
   def _collect_config_data(self) -> dict[str, Any]:
-    """Collects configuration data to be backed up."""
+    """Collects configuration data to be backed up. Lane centering goes into it as on, with the record of its
+    parked choice, only where this device runs it as one at that moment. Held off, or on in the switch alone, or
+    anything that cannot be told, it goes in as off and held, with no record (parked_only.backed_up)."""
     config_data = {}
     params_to_backup = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
     for param in params_to_backup:
       value = get_param_as_byte(param)
       if value is not None:
         config_data[param] = base64.b64encode(value).decode('utf-8')
-    return config_data
+    try:
+      read = reading(self.params, WRITER_WAIT)
+    except Exception:
+      read = None  # what cannot be read is not backed up as a choice
+    return backed_up(config_data, read)
 
   def _get_metadata_value(self, metadata_list, key, default_value=None):
     return next((entry.get("value") for entry in metadata_list if entry.get("key") == key), default_value)
@@ -227,6 +233,7 @@ class BackupManagerSP:
     skipped_count = 0
     retired: bool | None = None  # what the backup holds for the Blendful switch of an earlier build
     chosen = False  # whether the backup holds the record that lane centering was turned on while parked, as on
+    held = False  # whether the backup holds the hold as anything but off: lane centering did not run where it was made
     malformed: list[str] = []  # which of lane centering's eight the backup holds as no value of that setting
     for param, encoded_value in pairs:
       if param.lower() == RETIRED_KEY.lower():
@@ -241,6 +248,12 @@ class BackupManagerSP:
           chosen = switch_sent(sent_bytes(encoded_value)) is True
         except Exception:
           chosen = False
+        skipped_count += 1
+        continue
+      if param.lower() == HOLD_KEY.lower():
+        # Never put back either: only a start of this device stores its hold. Read as what the backup says of where
+        # it was made, and anything but a spelling of off says lane centering was held off there
+        held = hold_sent(encoded_value)
         skipped_count += 1
         continue
       # Find real param name (with correct casing)
@@ -263,9 +276,9 @@ class BackupManagerSP:
     # settings: refuse the whole restore before anything is written, and stop if a drive starts part way.
     restored: list[str] = []
     # Lane centering comes back on only as the whole configuration the backup holds for it, with the record that
-    # it was turned on while parked, and never beside a Blendful that the same backup holds on: otherwise its
-    # switch is put back off (verified_restore).
-    to_restore = verified_restore(to_restore, retired, "backup_manager.restore", chosen, malformed)
+    # it was turned on while parked, never beside a Blendful that the same backup holds on, and never from a backup
+    # that holds the hold: otherwise its switch is put back off (verified_restore).
+    to_restore = verified_restore(to_restore, retired, "backup_manager.restore", chosen, malformed, held)
     # Lane centering's switch and its own settings are put back only on a device state of this restore's own that
     # is valid, fresh and says no drive has started: the stored parked record still reads parked at the start of a
     # drive. A new subscriber has none until the next one is sent, twice a second, so it is waited for first.

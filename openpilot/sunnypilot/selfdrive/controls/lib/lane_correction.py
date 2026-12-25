@@ -22,7 +22,10 @@ of lane centering's own settings that is missing, so the switch and all seven of
 choice at all. So turn_on() stores a second value, the record that the switch was turned on while parked
 (CHOICE_KEY), straight before the switch itself. The store declares no default for it, so no start stores it,
 and nothing else in this tree writes it as on. The switch counts as on only beside that record: stored on without
-it, it selects nothing, shows as off, and is stored off at the next start. turn_off() takes the record away with
+it, it selects nothing, shows as off, and is stored off at the next start. turn_on() never stores the record
+beside such a switch either, nor beside one it cannot read: that would select lane centering the moment the
+record landed, before the last parked check. It stores that switch off first, so that lane centering only ever
+comes on with the switch, the last thing written. turn_off() takes the record away with
 the switch, so a switch that was turned off does not come back on with anything a later build or a start stores.
 A build without this record deletes it at its start, as a file it has no setting for, so going back to one and
 forward again always leaves lane centering off until it is chosen again, parked.
@@ -44,8 +47,16 @@ lane centering is selected only while the file is not there or holds exactly off
 across a start only as the whole configuration that was chosen: its switch stored exactly on, the record of the
 parked choice stored exactly on beside it, nothing holding it off, the leftover not there or stored exactly off,
 and each of its own settings stored as a value of its own type within its own range. A switch that survived
-without that is stored off at the start, and stays off until it is turned on, parked. Nothing at a start ever
-stores it on.
+without that is stored off at the start, and stays off until it is turned on, parked. So is a switch that could
+not be read at that start, whatever is stored beside it: left alone it would be on beside its record as soon as
+it read again, with no start having seen the two together. Nothing at a start ever stores it on.
+
+What shows it was no choice is kept until the store holds it off. The leftover, and a setting of its own that is
+missing, are what a start tells an unchosen switch by, and the store's cleanup deletes the one while the manager's
+defaults fill in the other. Where a start could store nothing that keeps lane centering off, not off, not the
+record taken away, not the hold, neither is done to them (off_in_store, and params_migration and the manager,
+which go by it): a start that ends there, by a crash or a power cut, leaves the next one everything this one
+went by.
 
 The two are read as one pair, as the store held them at one moment (snapshot()): under the lock the store itself
 holds while it changes any value, so no write, by any writer, lands between the reads. The record of the choice
@@ -582,8 +593,30 @@ def _revoke_choice(params) -> bool:
 
 
 def _latched(params) -> bool:
+  """The hold read as there: a file that was opened and holds anything but a plain off. One that could not be
+  opened is not known to be there, to whoever has to make it: a reader takes that same file as holding."""
   held = _peek(params, HOLD_KEY)
-  return held is not _FAILED and not _gone(held)
+  return held is True or held is _NOT_PLAIN
+
+
+def off_in_store(params, wait: float = START_WAIT) -> bool:
+  """Whether the store by itself keeps a later start from leaving lane centering on, whatever is deleted from it
+  or stored in it in between: the leftover going away, a missing setting of its own getting its default. A start
+  keeps lane centering only with its switch on, the record of the parked choice on and no hold (settle_at_start),
+  so the store keeps it off once any of the three is otherwise, read at one moment: the switch off or not there,
+  the record off or not there, or the hold there.
+
+  Each counts only as it was read from its own file. A store or a file that could not be read says nothing, so
+  this is False then, and so is a hold that could not be opened: it may not be there at the next start. What the
+  environment says (HOLD_ENV) does not count either. It is gone with the processes of this start."""
+  try:
+    held = _read(params, (CENTERING_KEY, CHOICE_KEY, HOLD_KEY), wait, _file)
+  except Exception:
+    return False
+  if not isinstance(held, tuple):
+    return False
+  switch, choice, hold = held
+  return _gone(switch) or _gone(choice) or hold is True or hold is _NOT_PLAIN
 
 
 def _latch_hold(params) -> bool:
@@ -630,14 +663,26 @@ def _turn_on(params, parked: Callable[[], bool]) -> Outcome:
 
   - what an earlier build left read as not there or off, and nothing holding lane centering off, at one moment.
     This is the only step that can wait: for a write in progress, and no longer than WRITER_WAIT;
-  - `parked`, which must answer exactly True, then the record of the parked choice stored on, and read back. It
-    is stored before the switch so that the switch is never on without it. Beside a switch that was already
-    stored on without it, the record is what selects lane centering, so parked is asked straight before it too;
-  - `parked` again, last of all and straight before the switch, so that nothing either write waited for can have
-    gone by since. Then the switch stored on, and read back, and the record read once more beside it.
+  - `parked`, which must answer exactly True;
+  - a switch that does not read as off, and is not on already as a parked choice, stored off and read as not on,
+    and `parked` again. That is a switch stored on without its record, as a default once left it, and one that
+    cannot be read and may hold on. Its record would select lane centering the moment it landed: before the last
+    parked check, and for good if this stopped there or the record could not be taken away again. Storing it off
+    selects nothing less: it selected nothing as it was. Where it cannot be made to read as not on, nothing else
+    is written;
+  - the record of the parked choice stored on, and read back. It is stored before the switch so that the switch
+    is never on without it, and beside a switch that reads as not on it selects nothing yet;
+  - `parked` again, last of all and straight before the switch, so that nothing any write before it waited for
+    can have gone by since. Then the switch stored on, and read back, and the record read once more beside it.
 
-  A record that was stored and a switch that then was not leaves the record with nothing to be the record of: it
-  is taken away again."""
+  So lane centering comes on with the last write, the switch, and with nothing before it. What stops before
+  that, a parked check that fails, a write that does not land, or this process ending, leaves a switch that is
+  not on. A record that was stored and a switch that then was not leaves the record with nothing to be the
+  record of: it is taken away again, and where that fails it stands beside a switch that is not on, which the
+  next start takes it away from.
+
+  One case writes the record beside a switch that is on: lane centering on already as a parked choice, with its
+  record. Nothing is selected by that which was not selected before."""
   try:
     read = reading(params, WRITER_WAIT)
     if read is None or read.retired is not False or read.held:
@@ -646,6 +691,13 @@ def _turn_on(params, parked: Callable[[], bool]) -> Outcome:
       return REJECTED
   except Exception:
     return REJECTED
+  chosen_already = read.switch is True and read.chosen
+  if read.switch is not False and not chosen_already:
+    try:
+      if not _store_off(params) or parked() is not True:
+        return REJECTED
+    except Exception:
+      return REJECTED
   try:
     params.put_bool(CHOICE_KEY, True, block=True)
   except Exception:
@@ -655,9 +707,9 @@ def _turn_on(params, parked: Callable[[], bool]) -> Outcome:
   except Exception:
     recorded = UNCONFIRMED
   if recorded is not CONFIRMED:
-    # The switch is not written without its record. Beside a switch that read as off nothing is on, whatever became
-    # of the record. One that was already stored on may have got its record, which is then not known
-    if read.switch is False:
+    # The switch is not written without its record. Beside a switch that is not on nothing is on, whatever became
+    # of the record. One that was on already as a parked choice may have lost its record, which is then not known
+    if not chosen_already:
       _revoke_choice(params)
       return REJECTED
     return recorded
@@ -691,11 +743,12 @@ def turn_on(params, parked: Callable[[], bool]) -> Outcome:
   back. `parked` is the caller's own check that the car is parked now, which must wait for nothing. It is not
   optional: called without one that can be called, this stores nothing, and only an answer of exactly True
   counts. Under the lock, and with nothing else in between: what an earlier build left read as not there or
-  stored off and nothing holding lane centering off, `parked`, the record of the parked choice stored on and
-  read back, `parked` again and last of all, the switch stored on, and read back (_turn_on). CONFIRMED when both
-  were read back on. REJECTED when the store does not hold the choice: a leftover is on or not known, or lane
-  centering is held off, which the next start settles; `parked` failed; the lock could not be had; or a write
-  did not land. UNCONFIRMED when one was written and could not be read back."""
+  stored off and nothing holding lane centering off, `parked`, a switch that is on without its record or cannot
+  be read stored off first, the record of the parked choice stored on and read back, `parked` again and last of
+  all, the switch stored on, and read back (_turn_on). Lane centering comes on with that last write and with
+  nothing before it. CONFIRMED when both were read back on. REJECTED when the store does not hold the choice: a
+  leftover is on or not known, or lane centering is held off, which the next start settles; `parked` failed; the
+  lock could not be had; or a write did not land. UNCONFIRMED when one was written and could not be read back."""
   if not callable(parked):
     return REJECTED
   try:
@@ -802,9 +855,11 @@ def settle_at_start(params, tuning: tuple[str, ...], usable: Callable[[str, Any]
   nor anything at all while lane centering is held off. Such a switch is stored off, and read back as not on
   (TURNED_OFF): where off cannot be stored, its file is removed, and a switch that is not stored is off. The
   record of the choice is taken away with it, so that nothing stored later can stand beside it as a choice. The
-  values of its own settings are left as they are. A switch that could not be read at all is treated the same
-  wherever that configuration is not whole: it may hold on. So is a store that could not be read at all, busy for
-  all of START_WAIT or with nothing to open: what cannot be verified is not kept.
+  values of its own settings are left as they are. A switch that could not be read at all is treated the same,
+  whatever is stored beside it: it may hold on, and left as it is it would be on beside its record the moment it
+  read again, in this start's processes or at a later start, with no start having seen the two together. So is a
+  store that could not be read at all, busy for all of START_WAIT or with nothing to open: what cannot be
+  verified is not kept.
 
   Where the switch could not be made to read as not on (NOT_SETTLED), lane centering is held off: by the record
   being taken away, which alone leaves a switch that is on selecting nothing, by HOLD_KEY in the store, which
@@ -836,8 +891,6 @@ def settle_at_start(params, tuning: tuple[str, ...], usable: Callable[[str, Any]
           _latch_hold(params)  # a record that stays would make a choice of a switch stored on later by anything
         elif not _gone(hold):
           _lift_hold(params)
-        return NOT_ON
-      if centering is _UNREAD and whole:
         return NOT_ON
   except Exception:
     pass

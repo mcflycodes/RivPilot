@@ -2,6 +2,7 @@
 start keeps of it: a switch that is on without the record of that choice, or beside anything an earlier build
 left, or without its own settings whole, comes up off, and a switch that cannot be stored off is held off."""
 import contextlib
+import errno
 import itertools
 import multiprocessing
 import os
@@ -16,8 +17,8 @@ from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import (CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_ENV, HOLD_KEY, KEPT, KEYS, NOT_ON,
                                                                          NOT_SETTLED, REJECTED, RETIRED_KEY, TURNED_OFF, UNCONFIRMED,
-                                                                         centering_selected, held_off, latch_off, read_back, read_switches,
-                                                                         selection_lock, settle_at_start, stored, turn_off, turn_on)
+                                                                         centering_selected, held_off, latch_off, off_in_store, read_back,
+                                                                         read_switches, selection_lock, settle_at_start, stored, turn_off, turn_on)
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import (PARKED, TUNING, BusyOnceWritten, hold, hold_store, is_held, put_file,
                                                                               put_folder, put_link, raw, raw_or_none, record_choice,
                                                                               start_environment, store_busy, store_pair, values_folder)
@@ -71,7 +72,51 @@ class Watched:
     return getattr(self.params, name)
 
 
-ON = [("put_bool", CHOICE_KEY, True), ("put_bool", CENTERING_KEY, True)]  # all turn_on ever asks of the store, in order
+ON = [("put_bool", CHOICE_KEY, True), ("put_bool", CENTERING_KEY, True)]  # all turn_on asks of the store beside a switch that is off, in order
+# and beside one that is on without its record, or cannot be read: stored off first, so that the record selects nothing
+ON_FROM_UNCHOSEN = [("put_bool", CENTERING_KEY, False), *ON]
+
+
+class Ended(BaseException):
+  """The process ending in the middle of what it was doing: nothing that catches an error catches this."""
+
+
+class EndsAt(Watched):
+  """The real store, used by a process that ends at one of the changes it asks for: straight before that change
+  is made (`landed=False`) or straight after it has landed."""
+  def __init__(self, params, at: int, landed: bool):
+    super().__init__(params)
+    self.at, self.landed = at, landed
+
+  def _change(self, noted, make):
+    self.changes.append(noted)
+    last = len(self.changes) == self.at
+    if last and not self.landed:
+      raise Ended
+    make()
+    if last:
+      raise Ended
+
+  def put_bool(self, key, value, block=False):
+    self._change(("put_bool", key, value), lambda: self.params.put_bool(key, value, block=True))
+
+  def remove(self, key):
+    self._change(("remove", key), lambda: self.params.remove(key))
+
+
+@contextlib.contextmanager
+def unreadable(key: str):
+  """For as long as this lasts that value's own file cannot be opened to be read, by anything in this process: as
+  on a disk that answers with an error for a while. The file itself is as it was, and can be written."""
+  real_open = os.open
+
+  def refuse(path, flags, *args, **kwargs):
+    if path == key and kwargs.get("dir_fd") is not None:
+      raise OSError(errno.EIO, "Input/output error")
+    return real_open(path, flags, *args, **kwargs)
+
+  with mock.patch.object(os, "open", refuse):
+    yield
 OFF = [("put_bool", CENTERING_KEY, False), ("remove", CHOICE_KEY)]  # and turn_off, of a switch that was a parked choice
 
 
@@ -330,6 +375,158 @@ class TestTurningItOn(OpenpilotTestCase):
     assert turn_on(self.params, lambda: bool(asked.append(stored(self.params)))) == REJECTED
     assert asked == [(False, None)] and raw(self.params, CHOICE_KEY) is None, "parked is asked before the record is stored"
     assert turn_on(self.params, PARKED) == CONFIRMED and stored(self.params) == (False, True), "and turned on while parked it is a choice"
+
+  def unchosen(self, how: str) -> None:
+    """A switch that is not off and is no parked choice: stored on with no record, as a default once left it, or
+    something that cannot be read and may hold on."""
+    put_file(self.params, HOLD_KEY, None)
+    put_file(self.params, CENTERING_KEY, None)
+    store_pair(self.params, False, None)
+    if how == "on with no record":
+      store_pair(self.params, False, True, chosen=False)
+    elif how == "a link to a file that holds on":
+      elsewhere = os.path.join(os.path.dirname(values_folder(self.params)), "elsewhere")
+      with open(elsewhere, "wb") as f:
+        f.write(b"1")
+      put_link(self.params, CENTERING_KEY, elsewhere)
+    else:
+      put_file(self.params, CENTERING_KEY, how.encode())
+    assert stored(self.params) == (False, None) and raw(self.params, CHOICE_KEY) is None
+
+  UNCHOSEN = ("on with no record", "a link to a file that holds on", "2", "", "1\n")
+
+  def test_it_comes_on_with_the_last_write_and_with_nothing_before_it(self):
+    # review follow-up: beside a switch that was already stored on with no record, the record alone selected lane
+    # centering, one write and one parked check before the last. Such a switch, and one that cannot be read and
+    # may hold on, is stored off first. Lane centering is then selected by the switch, the last thing written,
+    # straight after the last parked check, and by nothing before it
+    for how in self.UNCHOSEN:
+      with self.subTest(switch=how):
+        self.unchosen(how)
+        store = Watched(self.params)
+        seen = []
+
+        def parked(store=store, seen=seen):
+          seen.append((centering_selected(self.params), lane_correction.Selection(self.params, 100, 0.0).pair[1], len(store.changes)))
+          return True
+
+        assert turn_on(store, parked) == CONFIRMED and store.changes == ON_FROM_UNCHOSEN
+        # asked before each of the three writes, and at none of them was anything selected, for a reader of the
+        # store or for a steering process starting at that moment
+        assert seen == [(False, None, 0), (False, False, 1), (False, False, 2)]
+        assert centering_selected(self.params) and raw(self.params, CENTERING_KEY) == b"1" and raw(self.params, CHOICE_KEY) == b"1"
+        assert not os.path.islink(self.params.get_param_path(CENTERING_KEY))
+    # a drive that starts before any one of the three writes leaves nothing on, and no record
+    for how in self.UNCHOSEN:
+      for refused_at in (1, 2, 3):
+        with self.subTest(switch=how, refused_at=refused_at):
+          self.unchosen(how)
+          store = Watched(self.params)
+          asked = []
+
+          def parked(asked=asked, refused_at=refused_at):
+            asked.append(centering_selected(self.params))
+            return len(asked) < refused_at
+
+          assert turn_on(store, parked) == REJECTED and asked == [False] * refused_at
+          assert store.changes == [*ON_FROM_UNCHOSEN[:refused_at - 1], *([("remove", CHOICE_KEY)] if refused_at == 3 else [])]
+          assert not centering_selected(self.params) and raw(self.params, CHOICE_KEY) is None
+          assert refused_at == 1 or raw(self.params, CENTERING_KEY) == b"0", "and from the first write on, a switch that is off"
+    # off, or not stored at all: nothing to store off first, and nothing changes in what is asked of the store
+    for centering in (False, None):
+      self.store(False, centering)
+      store = Watched(self.params)
+      assert turn_on(store, PARKED) == CONFIRMED and store.changes == ON
+    # on already as a parked choice: its record is stored again beside it, which selects nothing that was not
+    # selected, and it is never stored off on the way
+    store = Watched(self.params)
+    seen = []
+    assert turn_on(store, lambda: seen.append(centering_selected(self.params)) is None) == CONFIRMED
+    assert store.changes == ON and seen == [True, True] and centering_selected(self.params)
+
+  def test_the_record_that_cannot_be_taken_away_again_stands_beside_a_switch_that_is_off(self):
+    # review follow-up: the drive starts between the record and the switch, and the record cannot be taken away
+    # again, by removing it or by storing it off. Beside a switch that was already stored on that left lane
+    # centering selected, with no parked check behind the write that selected it
+    class RecordStays(Watched):
+      def put_bool(self, key, value, block=False):
+        self.changes.append(("put_bool", key, value))
+        if (key, value) != (CHOICE_KEY, False):
+          self.params.put_bool(key, value, block=True)
+
+      def remove(self, key):
+        self.changes.append(("remove", key))
+        if key != CHOICE_KEY:
+          self.params.remove(key)
+
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, tuning_usable
+    for how in (*self.UNCHOSEN, "off"):
+      with self.subTest(switch=how):
+        if how == "off":
+          self.store(False, False)
+        else:
+          self.unchosen(how)
+        answers = iter((True, True, False) if how != "off" else (True, False))
+        store = RecordStays(self.params)
+        assert turn_on(store, lambda answers=answers: next(answers)) == REJECTED
+        first = [("put_bool", CENTERING_KEY, False)] if how != "off" else []
+        assert store.changes == [*first, ("put_bool", CHOICE_KEY, True), ("remove", CHOICE_KEY), ("put_bool", CHOICE_KEY, False)]
+        assert raw(self.params, CHOICE_KEY) == b"1", "the record is still there"
+        assert raw(self.params, CENTERING_KEY) == b"0" and not centering_selected(self.params), "beside a switch that is off"
+        assert lane_correction.Selection(self.params, 100, 0.0).pair == (False, False)
+        # and the next start takes the record of nothing away
+        assert settle_at_start(self.params, TUNING_KEYS, tuning_usable) == NOT_ON and raw(self.params, CHOICE_KEY) is None
+    # a switch that cannot be made to read as not on gets no record at all: nothing more is asked of the store
+
+    class SwitchStays(Watched):
+      def put_bool(self, key, value, block=False):
+        self.changes.append(("put_bool", key, value))
+        if key != CENTERING_KEY:
+          self.params.put_bool(key, value, block=True)
+
+      def remove(self, key):
+        self.changes.append(("remove", key))
+
+    self.unchosen("on with no record")
+    store = SwitchStays(self.params)
+    asked = []
+    assert turn_on(store, lambda: asked.append(1) is None) == REJECTED and asked == [1]
+    assert store.changes == [("put_bool", CENTERING_KEY, False), ("remove", CENTERING_KEY)]
+    assert raw(self.params, CENTERING_KEY) == b"1" and raw(self.params, CHOICE_KEY) is None and not centering_selected(self.params)
+
+  def test_a_process_that_ends_part_way_leaves_it_on_only_after_the_last_parked_check(self):
+    # review follow-up: turn_on cut short at each change it asks of the store, straight before the change and
+    # straight after it landed. Whatever is left selects lane centering only once the switch itself was written,
+    # which is after the last parked check, and a start afterwards keeps nothing else
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, tuning_usable
+    for key, (_, value, _) in TUNING.items():
+      self.params.put(key, value, block=True)
+    for how in (*self.UNCHOSEN[:2], "off"):
+      writes = ON if how == "off" else ON_FROM_UNCHOSEN
+      for at in range(1, len(writes) + 1):
+        for landed in (False, True):
+          with self.subTest(switch=how, at=at, landed=landed):
+            if how == "off":
+              self.store(False, False)
+            else:
+              self.unchosen(how)
+            store = EndsAt(self.params, at, landed)
+            checks = []
+            with self.assertRaises(Ended):
+              turn_on(store, lambda checks=checks: checks.append(1) is None)
+            assert store.changes == writes[:at]
+            on = at == len(writes) and landed
+            assert centering_selected(self.params) is on, "selected only by the switch, the last write"
+            assert on is False or len(checks) == len(writes), "and only after every parked check was asked"
+            with selection_lock(self.params, timeout=0.5):  # the lock went with the process
+              pass
+            # the start after it: kept only as the choice that was completed, and otherwise off with no record left
+            outcome = settle_at_start(self.params, TUNING_KEYS, tuning_usable)
+            assert (outcome == KEPT) is on and centering_selected(self.params) is on
+            if not on:
+              assert raw(self.params, CHOICE_KEY) is None and lane_correction.stored_now(self.params, CENTERING_KEY) is not True
+    for key in TUNING:
+      self.params.remove(key)
 
   def test_it_is_never_stored_on_without_a_parked_check_that_says_exactly_yes(self):
     # The check is not optional. Without one that can be called nothing is asked of the store at all
@@ -597,6 +794,35 @@ def start_defaults(params) -> None:
   for key in PARAM_KEYS:
     if (default := params.get_default_value(key)) is not None and params.get(key) is None:
       params.put(key, default, block=True)
+
+
+class NothingOfItLands(Watched):
+  """A store in which nothing lands that would keep lane centering off: not its switch, its record or its hold,
+  stored or removed. Every other setting is stored and removed as ever, and so is the store's own cleanup."""
+  OWN = (CENTERING_KEY, CHOICE_KEY, HOLD_KEY)
+
+  def put_bool(self, key, value, block=False):
+    self.changes.append(("put_bool", key, value))
+    if key not in self.OWN:
+      self.params.put_bool(key, value, block=True)
+
+  def remove(self, key):
+    key = key.decode() if isinstance(key, bytes) else key
+    self.changes.append(("remove", key))
+    if key not in self.OWN:
+      self.params.remove(key)
+
+
+def no_hold_file():
+  """While this lasts the hold's own file cannot be made either, which is all that is left to a store like that."""
+  real_open = os.open
+
+  def refuse(path, flags, *args, **kwargs):
+    if isinstance(path, str) and os.path.basename(path) == HOLD_KEY and flags & os.O_CREAT:
+      raise OSError("cannot make the hold's file")
+    return real_open(path, flags, *args, **kwargs)
+
+  return mock.patch.object(os, "open", refuse)
 
 
 SWITCH_OFF = [("put_bool", CENTERING_KEY, False)]  # all a start asks of the store for a switch it stores off
@@ -885,30 +1111,72 @@ class TestAtAStart(OpenpilotTestCase):
     assert self.settle() == (NOT_ON, []) and os.path.isdir(self.params.get_param_path(CENTERING_KEY))
     put_file(self.params, CENTERING_KEY, None)
 
-  def test_a_switch_that_cannot_be_opened_is_left_only_beside_a_whole_configuration(self):
-    # A link is not followed, so what the switch holds is not known. Beside a whole configuration, with the record
-    # of a parked choice and no leftover, it is left: it is not on to anything that reads it. Anywhere else it may
-    # hold on, and is replaced by off
+  def test_a_switch_that_cannot_be_opened_is_never_left_as_it_is(self):
+    # A link is not followed, so what the switch holds is not known: it may hold on. review follow-up: beside a
+    # whole configuration with the record of a parked choice and no leftover it used to be left as it was, and
+    # would then be on beside that record as soon as it could be read, with no start having seen the two
+    # together. It is replaced by off wherever it is found, and its record taken away
     elsewhere = os.path.join(os.path.dirname(values_folder(self.params)), "elsewhere")
     with open(elsewhere, "wb") as f:
       f.write(b"1")
     path = self.params.get_param_path(CENTERING_KEY)
-    for retired, missing, chosen, left in ((None, (), True, True), (False, (), True, True), (True, (), True, False), (b"2", (), True, False),
-                                           (None, ("LaneCenteringGain",), True, False), (None, (), None, False), (False, (), None, False)):
+    for retired, missing, chosen in ((None, (), True), (False, (), True), (True, (), True), (b"2", (), True),
+                                     (None, ("LaneCenteringGain",), True), (None, (), None), (False, (), None)):
       with self.subTest(retired=retired, missing=missing, chosen=chosen):
         self.configure(retired, None, missing, chosen=chosen)
         put_link(self.params, CENTERING_KEY, elsewhere)
         assert read_switches(self.params, (CENTERING_KEY,)) == (None,) and not centering_selected(self.params)
-        outcome, changes = self.settle()
-        if left:
-          assert (outcome, changes) == (NOT_ON, []) and os.path.islink(path)
-        else:
-          assert (outcome, changes) == (TURNED_OFF, SWITCH_OFF + (CHOICE_GONE if chosen else []))
-          assert not os.path.islink(path) and raw(self.params, CENTERING_KEY) == b"0"
+        assert self.settle() == (TURNED_OFF, SWITCH_OFF + (CHOICE_GONE if chosen else []))
+        assert not os.path.islink(path) and raw(self.params, CENTERING_KEY) == b"0" and raw(self.params, CHOICE_KEY) is None
         assert not centering_selected(self.params)
+        self.never_on(1)
         put_file(self.params, CENTERING_KEY, None)
     with open(elsewhere, "rb") as f:
       assert f.read() == b"1", "what the link led to is not written through it"
+
+  def test_a_switch_that_cannot_be_read_for_a_while_does_not_come_back_on_when_it_can(self):
+    # review follow-up: lane centering on as a parked choice, in a whole configuration with no leftover, and for
+    # the length of one start's step the switch's own file cannot be read. That start cannot know it holds on.
+    # Left alone it would read on beside its record the moment the disk answered again, in the processes of
+    # that start and at every start after it: on again by the read coming back, not by anyone choosing it
+    for kind in (Watched, Dropped, Stuck, Raising):
+      for retired in (None, False):
+        with self.subTest(store=kind.__name__, retired=retired):
+          self.configure(retired, True)
+          assert centering_selected(self.params) and raw(self.params, CENTERING_KEY) == b"1"
+          store = kind(self.params)
+          with unreadable(CENTERING_KEY):
+            assert read_switches(self.params, (CENTERING_KEY,)) == (None,) and not centering_selected(self.params)
+            outcome = settle_at_start(store, self.tuning, self.usable)
+            assert not centering_selected(self.params)
+          # it could not be read back as off either, so this start holds it off, whatever landed
+          assert outcome == NOT_SETTLED and os.environ.get(HOLD_ENV) == "1"
+          assert store.changes[:2] == [*SWITCH_OFF, ("remove", CENTERING_KEY)]
+          # the file can be read again
+          assert read_switches(self.params, (CENTERING_KEY,)) != (None,)
+          assert not centering_selected(self.params), "in the processes of that start"
+          assert lane_correction.Selection(self.params, 100, 0.0).pair[1] is not True
+          with start_environment():
+            assert not centering_selected(self.params), "and in one that did not inherit its environment: by the store alone"
+            assert off_in_store(self.params), "which holds it off whatever the cleanup and the defaults do next"
+          self.never_on()
+          assert raw(self.params, CENTERING_KEY) in (b"0", None) and raw(self.params, CHOICE_KEY) is None
+          assert turn_on(self.params, PARKED) == CONFIRMED and self.restart() == (KEPT, []), "until it is chosen again, parked"
+    # the same for a store whose every file answers with an error at that start, the record and the hold included
+    self.configure(False, True)
+    real_open = os.open
+
+    def nothing_reads(path, flags, *args, **kwargs):
+      if kwargs.get("dir_fd") is not None:
+        raise OSError(errno.EIO, "Input/output error")
+      return real_open(path, flags, *args, **kwargs)
+
+    with mock.patch.object(os, "open", nothing_reads):
+      assert self.settle()[0] == NOT_SETTLED
+    assert not centering_selected(self.params)
+    with start_environment():
+      assert not centering_selected(self.params)
+    self.never_on()
 
   def test_nothing_at_a_start_stores_it_on(self):
     # Every state of the pair, the record and the hold, with its own settings whole or not: the only things ever
@@ -1225,13 +1493,22 @@ class TestAtAStart(OpenpilotTestCase):
     from openpilot.system.manager import manager
     with open(manager.__file__) as f:
       source = f.read()
-    init = source[source.index("def manager_init("):]
+    init = source[source.index("def manager_init("):source.index("def manager_cleanup(")]
     assert init.count("settle_lane_centering(params)") == 1 and source.count("settle_lane_centering") == 2  # imported, and called once
-    assert init.index("migrate_rivpilot(params)") < init.index("settle_lane_centering(params)") < init.index("params.clear_all(")
+    # every cleanup the manager makes goes through the one that can leave the leftover alone, at a start and later
+    assert not [line for line in source.splitlines() if "clear_all(" in line and not line.lstrip().startswith("#")]
+    assert init.count("clear_settings(params, ") == 4 and init.count(", keep_evidence)") == 4
+    assert source[source.index("def manager_thread("):].count("clear_at_transition(params, ") == 3
+    # whether it must is asked once, after lane centering was settled and before the first cleanup
+    assert init.count("keep_evidence = keep_lane_centering_evidence(params)") == 1
+    assert init.index("migrate_rivpilot(params)") < init.index("settle_lane_centering(params)") < init.index("keep_lane_centering_evidence(params)")
+    assert init.index("keep_lane_centering_evidence(params)") < init.index("clear_settings(params, ")
     assert init.index("settle_lane_centering(params)") < init.index("params.get_default_value(k)"), "and before any default is stored"
+    assert init.index("withheld = withheld_defaults(keep_evidence)") < init.index("params.get_default_value(k)")
+    assert "params.get(k) is None and k not in withheld" in init
     # and where that start could not store it off, everything is tried once more after the cleanup and the defaults
     assert init.count("hold_lane_centering_off(params)") == 1 and source.count("hold_lane_centering_off") == 2
-    assert init.index("params.clear_all(") < init.index("params.get_default_value(k)") < init.index("hold_lane_centering_off(params)")
+    assert init.rindex("clear_settings(params, ") < init.index("params.get_default_value(k)") < init.index("hold_lane_centering_off(params)")
     # the manager's own step: the outcome, logged, and never an exception
     self.configure(True, True)
     assert params_migration.settle_lane_centering(self.params) == TURNED_OFF and raw(self.params, CENTERING_KEY) == b"0"
@@ -1305,3 +1582,269 @@ class TestAtAStart(OpenpilotTestCase):
                 assert not centering_selected(self.params)
             os.environ.pop(HOLD_ENV, None)
             put_file(self.params, HOLD_KEY, None)
+
+  # --- review follow-up: a start in which nothing that keeps lane centering off could be stored
+
+  UNSETTLED: tuple[tuple[str, dict[str, Any]], ...] = (
+    ("beside Blendful on", {"retired": True, "centering": True}),
+    ("beside a leftover that cannot be read", {"retired": b"2", "centering": True}),
+    ("a setting of its own missing", {"retired": False, "centering": True, "missing": ("LaneCenteringGain",)}),
+    ("both", {"retired": True, "centering": True, "missing": ("LaneCenteringOffset", "LaneCenteringSingleLine")}))
+  OTHER_FILE = "SomethingAnEarlierBuildLeft"  # a file the store has no setting for, which nothing reads
+
+  def test_what_the_store_alone_holds_off(self):
+    # off_in_store: the store keeps a later start from leaving lane centering on once the switch is off or not
+    # there, or the record is, or a hold is there. Each as read from its own file, and nothing else counts
+    values = self.params.get_param_path()
+    self.configure(False, False)
+    for switch, record, held in itertools.product((None, b"0", b"1", b"", b"2"), (None, b"0", b"1", b"", b"2"), (None, b"0", b"1", b"", b"2")):
+      with self.subTest(switch=switch, record=record, held=held):
+        for key, contents in ((CENTERING_KEY, switch), (CHOICE_KEY, record), (HOLD_KEY, held)):
+          put_file(self.params, key, contents)
+        expected = switch in (None, b"0") or record in (None, b"0") or held not in (None, b"0")
+        assert off_in_store(self.params) is expected
+        if not expected:  # nothing in the store keeps a start from leaving it on: with the rest whole, it is kept
+          assert (switch, record) == (b"1", b"1") or self.settle()[0] != KEPT
+    for key in (CENTERING_KEY, CHOICE_KEY):
+      put_file(self.params, key, b"1")
+    put_file(self.params, HOLD_KEY, None)
+    assert not off_in_store(self.params) and self.settle() == (KEPT, []), "on as a choice, and nothing holds it off"
+    os.environ[HOLD_ENV] = "1"
+    assert not off_in_store(self.params), "what this start says in its environment is gone with its processes"
+    del os.environ[HOLD_ENV]
+    # a hold that cannot be opened is not known to be there at the next start. Something in its place that is no file is
+    put_link(self.params, HOLD_KEY, "nowhere")
+    assert not off_in_store(self.params) and is_held(self.params), "though a reader takes it as holding"
+    put_folder(self.params, HOLD_KEY)
+    assert off_in_store(self.params)
+    put_file(self.params, HOLD_KEY, None)
+    # a store that cannot be read, or stays busy, says nothing
+
+    class Nowhere(Watched):
+      def get_param_path(self, key=""):
+        return os.path.join("/no/such/folder/d", key)
+
+    class Unasked(Watched):
+      def get_param_path(self, key=""):
+        raise OSError("no store")
+
+    put_file(self.params, CENTERING_KEY, b"0")
+    assert off_in_store(self.params) and not off_in_store(Nowhere(self.params)) and not off_in_store(Unasked(self.params))
+    holder = hold_store(self.params, 0.4)
+    assert not off_in_store(self.params, 0.05)
+    holder.join(10)
+    assert off_in_store(self.params, 0.05) and values == self.params.get_param_path()
+
+  def test_whether_a_cleanup_must_keep_what_shows_it_was_no_choice(self):
+    from openpilot.sunnypilot.system import params_migration
+    keep = params_migration.keep_lane_centering_evidence
+    tuning = frozenset(key.encode() for key in TUNING)
+    assert params_migration.withheld_defaults(True) == tuning and params_migration.withheld_defaults(False) == frozenset()
+    assert CENTERING_KEY.encode() not in tuning, "the switch's own default is off, and is stored as ever"
+    # a start that settled it: nothing is read or written, whatever is stored
+    for retired, centering in ((True, True), (False, True), (False, False)):
+      self.configure(retired, centering)
+      store = Watched(self.params)
+      with mock.patch.object(lane_correction, "off_in_store", side_effect=AssertionError("read")):
+        assert keep(store) is False and store.changes == []
+    # a start that holds it off in its environment, with a store that holds it off as well: nothing more is asked
+    for held, centering, chosen in ((True, True, True), (None, False, True), (None, True, False)):
+      self.configure(True, centering, chosen=chosen, held=held)
+      os.environ[HOLD_ENV] = "1"
+      store = Watched(self.params)
+      assert keep(store) is False and store.changes == []
+    # one whose store holds nothing: everything that keeps it off is tried again, and where it lands nothing is kept
+    self.configure(True, True)
+    os.environ[HOLD_ENV] = "1"
+    store = Watched(self.params)
+    assert keep(store) is False and store.changes == [*SWITCH_OFF, *CHOICE_GONE, ("put_bool", HOLD_KEY, True)]
+    assert raw(self.params, CENTERING_KEY) == b"0" and raw(self.params, CHOICE_KEY) is None and raw(self.params, HOLD_KEY) == b"1"
+    put_file(self.params, HOLD_KEY, None)
+    # and where nothing lands, as often as a start tries, the evidence is kept
+    self.configure(True, True)
+    os.environ[HOLD_ENV] = "1"
+    store = NothingOfItLands(self.params)
+    with no_hold_file():
+      assert keep(store) is True
+    assert params_migration.HOLD_ATTEMPTS == 3 and store.changes == EVERYTHING * 3
+    assert raw(self.params, CENTERING_KEY) == b"1" and raw(self.params, CHOICE_KEY) == b"1" and raw(self.params, HOLD_KEY) is None
+    store = NothingOfItLands(self.params)
+    with no_hold_file():
+      assert keep(store, attempts=1, wait=0.05) is True and store.changes == EVERYTHING
+      assert keep(store, attempts=0) is True and store.changes == EVERYTHING, "with no try at all, what is stored is still read"
+    # what cannot be checked is kept, and it never raises
+
+    class Broken:
+      def __getattr__(self, name):
+        raise OSError(name)
+
+    assert keep(Broken()) is True
+    with mock.patch.object(lane_correction, "off_in_store", side_effect=RuntimeError("broken")):
+      assert keep(self.params) is True
+    del os.environ[HOLD_ENV]
+    assert keep(Broken()) is False
+
+  def unsettled_start(self, manager, steps, ends: bool):
+    """One start as the manager runs it, with those of its steps on lane centering made on a store in which
+    nothing that keeps it off lands, and, where `ends`, cut short straight before its last step."""
+    def failing(step):
+      real = getattr(manager, step)
+
+      def run(params, *args, **kwargs):
+        with no_hold_file():
+          return real(NothingOfItLands(params), *args, **kwargs)
+      return mock.patch.object(manager, step, run)
+
+    def cut_short(params):
+      raise Ended
+
+    with contextlib.ExitStack() as stack:
+      for step in steps:
+        stack.enter_context(failing(step))
+      if ends:
+        stack.enter_context(mock.patch.object(manager, "hold_lane_centering_off", cut_short))
+        with self.assertRaises(Ended):
+          manager.manager_init()
+      else:
+        manager.manager_init()
+
+  def other_settings(self):
+    """Things of other functions that a start clears or stores a default for, set as a drive before it left them."""
+    self.params.put_bool("ControlsReady", True, block=True)  # cleared at a manager start and at both ends of a drive
+    self.params.put_bool("DriverTooDistracted", True, block=True)  # cleared at a manager start and when the ignition comes on
+    self.params.put_bool("JoystickDebugMode", True, block=True)  # cleared at a manager start and at the end of a drive
+    self.params.remove("LongitudinalPersonality")  # has a declared default
+    self.params.put_bool("IsMetric", True, block=True)  # a setting somebody chose, which no start touches
+    put_file(self.params, self.OTHER_FILE, b"1")
+
+  def test_a_start_that_could_store_nothing_keeps_what_shows_it_was_no_choice(self):
+    # Off could not be stored, the switch not removed, the record not taken away and no hold made, by the start's
+    # first step or by the tries after it. The switch is on beside its record, and only the leftover, or a setting
+    # of its own that is missing, shows that this was never a chosen, whole configuration. The cleanup used to
+    # delete the one and the defaults fill in the other regardless, so a start that ended before its last step,
+    # by a crash or a power cut, left the next start a switch on beside its record with everything whole: kept on
+    from openpilot.system.manager import manager
+    steps = ("settle_lane_centering", "keep_lane_centering_evidence", "hold_lane_centering_off")
+    with mock.patch.object(manager, "save_bootlog"), mock.patch.object(manager, "register", return_value="0" * 16), \
+         mock.patch.object(manager, "migrate_rivpilot"):
+      for name, state in self.UNSETTLED:
+        for ends in (True, False):
+          with self.subTest(case=name, ends=ends):
+            self.configure(**state)
+            self.other_settings()
+            self.params.remove("Version")
+            before = self.files()
+            self.unsettled_start(manager, steps, ends)
+            after = self.files()
+            # nothing of lane centering landed, and what shows it was no choice is where it was
+            own = (CENTERING_KEY, CHOICE_KEY, HOLD_KEY, RETIRED_KEY, *TUNING)
+            assert {key: after.get(key) for key in own} == {key: before.get(key) for key in own}
+            assert after[CENTERING_KEY] == b"1" and after[CHOICE_KEY] == b"1" and HOLD_KEY not in after
+            assert after[RETIRED_KEY] == before[RETIRED_KEY] and all(key not in after for key in state.get("missing", ()))
+            assert os.environ.get(HOLD_ENV) == "1" and not centering_selected(self.params), "held off in the processes of this start"
+            # every other function finds the store as after any start
+            assert all(self.params.get(key) is None for key in ("ControlsReady", "DriverTooDistracted", "JoystickDebugMode"))
+            default = self.params.get_default_value("LongitudinalPersonality")
+            assert default is not None and self.params.get("LongitudinalPersonality") == default
+            assert self.params.get("IsMetric") is True
+            assert (self.params.get("Version") is None) is ends, "and the rest of the start went on, where it was not cut short"
+            assert after[self.OTHER_FILE] == b"1", "a file nothing reads is left for a later cleanup with the leftover"
+            # the start after it: a new manager process, and a store that takes what it is asked
+            del os.environ[HOLD_ENV]
+            manager.manager_init()
+            assert HOLD_ENV not in os.environ and not centering_selected(self.params), "not kept: it was never a chosen, whole configuration"
+            assert raw(self.params, CENTERING_KEY) == b"0" and raw(self.params, CHOICE_KEY) is None and raw(self.params, HOLD_KEY) is None
+            assert raw(self.params, RETIRED_KEY) is None and raw(self.params, self.OTHER_FILE) is None, "and now the cleanup is the store's own"
+            assert all(raw(self.params, key) is not None for key in TUNING) and self.params.get("Version") is not None
+            self.never_on(1)
+            assert turn_on(self.params, PARKED) == CONFIRMED and self.restart() == (KEPT, []), "until it is chosen, parked"
+
+  def test_a_start_whose_store_takes_a_write_by_its_cleanup_holds_it_off_before_anything_is_deleted(self):
+    # Only the start's first step found a store that took nothing. By the cleanup it takes writes again: lane
+    # centering is stored off and held off before the leftover is deleted and before a default is stored, so the
+    # start can end at any point after that
+    from openpilot.system.manager import manager
+    with mock.patch.object(manager, "save_bootlog"), mock.patch.object(manager, "register", return_value="0" * 16), \
+         mock.patch.object(manager, "migrate_rivpilot"):
+      for name, state in self.UNSETTLED:
+        for ends in (True, False):
+          with self.subTest(case=name, ends=ends):
+            self.configure(**state)
+            self.other_settings()
+            order = []
+            real_keep, real_clear = manager.keep_lane_centering_evidence, manager.clear_settings
+
+            def keep(params, order=order, real_keep=real_keep):
+              order.append(("kept", real_keep(params), raw(self.params, RETIRED_KEY) is not None, off_in_store(params)))
+              return order[-1][1]
+
+            def clear(params, flag, keep_evidence=False, order=order, real_clear=real_clear):
+              order.append(("cleared", keep_evidence, off_in_store(params)))
+              real_clear(params, flag, keep_evidence)
+
+            with mock.patch.object(manager, "keep_lane_centering_evidence", keep), mock.patch.object(manager, "clear_settings", clear):
+              self.unsettled_start(manager, ("settle_lane_centering",), ends)
+            # held off in the store, with the leftover still there, before the first cleanup, which is then the store's own
+            assert order == [("kept", False, True, True)] + [("cleared", False, True)] * 4
+            assert raw(self.params, CENTERING_KEY) == b"0" and raw(self.params, CHOICE_KEY) is None and raw(self.params, HOLD_KEY) == b"1"
+            assert raw(self.params, RETIRED_KEY) is None and raw(self.params, self.OTHER_FILE) is None
+            assert all(raw(self.params, key) is not None for key in TUNING), "nothing is withheld"
+            assert not centering_selected(self.params)
+            del os.environ[HOLD_ENV]
+            assert not centering_selected(self.params)
+            self.never_on()
+
+  def test_the_cleanups_at_a_drive_keep_it_too_until_the_store_holds_it_off(self):
+    # The manager cleans the store again when a drive starts, when it ends and when the ignition comes on. The
+    # store's own cleanup deletes the leftover each time, so after a start that could store nothing the first
+    # drive would have taken it away
+    from openpilot.sunnypilot.system import params_migration
+    clear = params_migration.clear_at_transition
+    cleanups = ((ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION, "ControlsReady"), (ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION, "JoystickDebugMode"),
+                (ParamKeyFlag.CLEAR_ON_IGNITION_ON, "DriverTooDistracted"))
+    self.configure(True, True)
+    self.other_settings()
+    os.environ[HOLD_ENV] = "1"  # as that start left its environment, for the manager itself too
+    before = self.files()
+    for flag, cleared in cleanups:
+      with self.subTest(flag=flag):
+        self.params.put_bool(cleared, True, block=True)
+        store = NothingOfItLands(self.params)
+        with no_hold_file():
+          clear(store, flag)
+        assert self.params.get(cleared) is None, "what that cleanup is for is cleared"
+        assert store.changes[:len(EVERYTHING)] == EVERYTHING, "everything that keeps it off was tried once more, first"
+        after = self.files()
+        kept = (CENTERING_KEY, CHOICE_KEY, RETIRED_KEY, self.OTHER_FILE, "IsMetric", *TUNING)
+        assert {key: after.get(key) for key in kept} == {key: before[key] for key in kept} and HOLD_KEY not in after
+        assert after[RETIRED_KEY] == b"1" and after[self.OTHER_FILE] == b"1" and not centering_selected(self.params)
+    # a store that takes a write by then: held off first, and then the cleanup is the store's own
+    self.params.put_bool("ControlsReady", True, block=True)
+    clear(self.params, ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
+    assert off_in_store(self.params) and raw(self.params, CENTERING_KEY) == b"0" and raw(self.params, CHOICE_KEY) is None
+    assert raw(self.params, RETIRED_KEY) is None and raw(self.params, self.OTHER_FILE) is None and self.params.get("ControlsReady") is None
+    del os.environ[HOLD_ENV]
+    assert not centering_selected(self.params)
+    self.never_on(1)
+    # after a start that settled lane centering it is the store's own cleanup and nothing else: nothing of lane
+    # centering is read, and nothing is asked of the store but that cleanup
+    self.configure(False, True)
+    self.other_settings()
+    before = self.files()
+    store = Watched(self.params)
+    with mock.patch.object(lane_correction, "off_in_store", side_effect=AssertionError("read")):
+      for flag, cleared in cleanups:
+        self.params.put_bool(cleared, True, block=True)
+        clear(store, flag)
+        assert self.params.get(cleared) is None
+    assert store.changes == [] and raw(self.params, self.OTHER_FILE) is None and raw(self.params, RETIRED_KEY) is None
+    assert centering_selected(self.params) and self.params.get("IsMetric") is True
+    # and one cleanup, asked to keep nothing, is exactly the store's own
+    for keep_evidence in (False, True):
+      self.other_settings()
+      assert raw(self.params, self.OTHER_FILE) == b"1"
+      params_migration.clear_settings(self.params, ParamKeyFlag.CLEAR_ON_MANAGER_START, keep_evidence)
+      assert (raw(self.params, self.OTHER_FILE) is not None) is keep_evidence
+      assert all(self.params.get(key) is None for key in ("ControlsReady", "DriverTooDistracted", "JoystickDebugMode"))
+      assert self.params.get("IsMetric") is True and self.params.get("LongitudinalPersonality") is None
+

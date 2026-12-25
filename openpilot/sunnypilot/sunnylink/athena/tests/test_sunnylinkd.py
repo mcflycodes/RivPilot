@@ -1192,6 +1192,167 @@ class TestSaveParamsLaneCenteringSettings(OpenpilotTestCase):
         assert not os.path.lexists(self.params.get_param_path(name)), "and nothing is stored for it, in any case"
         self.params.put("LongitudinalPersonality", 1, block=True)
 
+  # --- review follow-up: a name the text of a request holds twice in the very same spelling
+
+  @staticmethod
+  def _held_as(*pairs: tuple[str, str]) -> str:
+    """The text of one object that holds those names and values in that order, a name as often as it is given.
+    Nothing here is ever a dict, which could not hold one name twice."""
+    return "{" + ", ".join(f'"{name}": "{value}"' for name, value in pairs) + "}"
+
+  @staticmethod
+  def _text(settings: str, method: str = '"method": "saveParams"', more: str = "") -> str:
+    """A request as it arrives: text. `settings` is the text of the object of settings to save."""
+    return '{"jsonrpc": "2.0", "id": 9, ' + method + ', "params": {"params_to_update": ' + settings + more + "}}"
+
+  def test_a_name_the_request_text_holds_twice_is_refused_where_the_text_is_read(self):
+    # Decoded to a dict, an object keeps the last value of a name it holds twice and nothing shows there were
+    # two: saveParams, which is handed that dict, cannot see it. So off then on in the same spelling turned lane
+    # centering on, and a Blendful named on and then off did not keep it from being turned on. It is seen where
+    # the text is decoded, and nothing of such a request is saved
+    on, off, held = _b64("1"), _b64("0"), self._held_as
+    switch, gain = "LaneCenteringEnabled", "LaneCenteringGain"
+    self.params.put("LongitudinalPersonality", 1, block=True)
+    self.params.put_bool("IsMetric", False, block=True)
+    store_pair(self.params, None, False)
+    saved = held(("LongitudinalPersonality", _b64("2")))
+    turned_on = held((switch, on))
+    asked = '"params": {"params_to_update": ' + turned_on + "}"
+    cases = {
+      "the switch, off then on": (held((switch, off), (switch, on)), {}, switch),
+      "the switch, on then off": (held((switch, on), (switch, off)), {}, switch),
+      "the switch, on twice": (held((switch, on), ("IsMetric", on), (switch, on)), {}, switch),
+      "Blendful, on then off": (held((RETIRED_KEY, on), (switch, on), (RETIRED_KEY, off)), {}, RETIRED_KEY),
+      "Blendful, off then on": (held((RETIRED_KEY, off), (switch, on), (RETIRED_KEY, on)), {}, RETIRED_KEY),
+      "one of its settings": (held((gain, _b64("0.2")), (gain, _b64("0.9"))), {}, gain),
+      "another setting": (held(("IsMetric", off), ("LongitudinalPersonality", _b64("2")), ("IsMetric", on)), {}, "IsMetric"),
+      "a setting in another case": (held((switch, off), (switch.upper(), on)), {}, switch.upper()),
+      "the settings themselves": (turned_on, {"more": ', "params_to_update": ' + saved}, "params_to_update"),
+      "the settings, the other way round": (saved, {"more": ', "params_to_update": ' + turned_on}, "params_to_update"),
+      "the settings in another case": (saved, {"more": ', "Params_To_Update": ' + turned_on}, "Params_To_Update"),
+      "how they are packed": (saved, {"more": ', "compression": true, "compression": false'}, "compression"),
+      "the method": (saved, {"method": '"method": "getParams", "method": "saveParams"'}, "method"),
+      "the method in another case": (saved, {"method": '"Method": "getParams", "method": "saveParams"'}, "method"),
+      "what is asked of it": (saved, {"method": asked + ', "method": "saveParams"'}, "params"),
+      "what is asked of it in another case": (saved, {"method": asked.replace("params", "PARAMS", 1) + ', "method": "saveParams"'}, "params"),
+    }
+    for name, (settings, rest, twice) in cases.items():
+      for raw in (str, str.encode):
+        with self.subTest(case=name, raw=raw.__name__):
+          text = self._text(settings, **rest)
+          before, version, pair = self._held(), self._version(), lane_correction.stored(self.params)
+          response = json.loads(rpc.handle(raw(text)))
+          assert response == {"jsonrpc": "2.0", "id": 9, "error": {
+            "code": rpc.INVALID_REQUEST, "message": f"refused, nothing was saved: the request names more than once: {twice}"}}
+          assert self._held() == before and self._version() == version and lane_correction.stored(self.params) == pair == (False, False)
+          assert self.params.get("LongitudinalPersonality") == 1 and self.params.get("IsMetric") is False
+          assert self.params.get(lane_correction.CHOICE_KEY) is None and not os.path.lexists(self.params.get_param_path(RETIRED_KEY))
+    # what the last value alone would have done, which is all a dict holds of the first two of them
+    for name in ("the switch, off then on", "Blendful, on then off"):
+      as_dict = json.loads(self._text(cases[name][0]))
+      assert as_dict["params"]["params_to_update"][switch] == on
+      assert as_dict["params"]["params_to_update"].get(RETIRED_KEY) in (None, off), "and nothing in it says Blendful is on"
+      response = json.loads(rpc.handle(as_dict))
+      assert "error" not in response and lane_correction.centering_selected(self.params), "a dict holds nothing to refuse"
+      assert lane_correction.turn_off(self.params, lambda: True)
+    # each name once: saved as ever, text or dict
+    for settings in (held((switch, on), (RETIRED_KEY, off), ("LongitudinalPersonality", _b64("2"))), turned_on):
+      assert json.loads(rpc.handle(self._text(settings))) == {"jsonrpc": "2.0", "id": 9, "result": None}
+      assert lane_correction.centering_selected(self.params)
+      assert lane_correction.turn_off(self.params, lambda: True)
+    assert self.params.get("LongitudinalPersonality") == 2
+    # one name in two different objects of the request is named once in each
+    text = self._text(held(("LongitudinalPersonality", _b64("0"))), more=', "compression": false').replace('"id": 9', '"id": {"id": 9}')
+    assert json.loads(rpc.handle(text)) == {"jsonrpc": "2.0", "id": {"id": 9}, "result": None} and self.params.get("LongitudinalPersonality") == 0
+
+  def test_the_worker_that_takes_requests_off_the_connection_refuses_it_too(self):
+    # The whole way a request takes from the socket: its text is put on the queue as it arrived, and the worker
+    # decodes it and calls the method. Nothing in between holds it as text again
+    from openpilot.system.athena import athenad
+    on, off = _b64("1"), _b64("0")
+    store_pair(self.params, None, False)
+    end_event = threading.Event()
+    with mock.patch.object(athenad, "recv_queue", type(athenad.recv_queue)()), mock.patch.object(athenad, "send_queue", type(athenad.send_queue)()), \
+         mock.patch.object(athenad, "log_recv_queue", type(athenad.log_recv_queue)()):
+      worker = threading.Thread(target=athenad.jsonrpc_handler, args=(end_event,), daemon=True)
+      worker.start()
+      try:
+        version = self._version()
+        athenad.recv_queue.put_nowait(self._text(self._held_as(("LaneCenteringEnabled", off), ("LaneCenteringEnabled", on))))
+        _, _, response = athenad.send_queue.get(timeout=10)
+        assert json.loads(response)["error"] == {"code": rpc.INVALID_REQUEST,
+                                                 "message": "refused, nothing was saved: the request names more than once: LaneCenteringEnabled"}
+        assert lane_correction.stored(self.params) == (False, False) and self._version() == version
+        athenad.recv_queue.put_nowait(self._text(self._held_as(("LaneCenteringEnabled", on))))
+        _, _, response = athenad.send_queue.get(timeout=10)
+        assert json.loads(response) == {"jsonrpc": "2.0", "id": 9, "result": None} and lane_correction.centering_selected(self.params)
+        # an answer that names something twice is still an answer, passed on as it arrived
+        answer = '{"jsonrpc": "2.0", "id": 0, "result": {"success": 0, "success": 1}}'
+        athenad.recv_queue.put_nowait(answer)
+        assert athenad.log_recv_queue.get(timeout=10) == answer
+      finally:
+        end_event.set()
+        athenad.recv_queue.put_nowait(json.dumps({"result": None, "id": 0, "jsonrpc": "2.0"}))  # wakes it from its wait
+        worker.join(10)
+      assert not worker.is_alive()
+
+  def test_nothing_else_about_a_message_changes(self):
+    # What a text decodes to is what it always decoded to, and only saveParams refuses a call for naming
+    # something twice: every other method is called with the last value, as before
+    assert rpc.dispatcher.named_once == {"saveParams"} and "saveParams" in rpc.dispatcher
+    texts = ('{"jsonrpc": "2.0", "id": 1, "method": "m", "params": {"a": 1, "a": 2, "b": {"c": [1, {"d": 1, "D": 2}], "c": 3}}}',
+             '{"jsonrpc": "2.0", "id": 1, "method": "m", "params": [{"a": 1}, {"a": 2}]}',
+             '{"id": 1, "result": {"a": {"x": 1}, "b": {"x": 2}, "X": 3}}', '{"a": 1, "A": 2, "a": 3}', '{}', '{"method": "m"}',
+             '{"jsonrpc": "2.0", "id": 1, "method": "m", "params": {"a": NaN, "b": 1e400}}')
+    twice = (("D", "c", "a"), (), (), ("A", "a"), (), (), ())  # in the order the objects of a text end
+    for text, names in zip(texts, twice, strict=True):
+      for raw in (text, text.encode()):
+        message = rpc.loads(raw)
+        assert repr(dict(message)) == repr(json.loads(text)) and isinstance(message, dict)
+        assert message.named_twice == names, text
+        assert rpc.is_call(message) == ("method" in json.loads(text)) and rpc.is_response(message) == rpc.is_response(json.loads(text))
+    for not_a_message in ("[]", "1", '"a"', "null", "{", ""):
+      with self.assertRaises(ValueError):
+        rpc.loads(not_a_message)
+      assert json.loads(rpc.handle(not_a_message))["error"]["code"] == rpc.PARSE_ERROR
+    assert rpc.Message().named_twice == () and rpc.Message({"a": 1}) == {"a": 1}
+    # another set of methods: one that refuses, one that does not
+    methods = rpc.Dispatcher()
+    assert methods.named_once == set()
+    calls = []
+
+    @methods.add_method(a=rpc.integer(0, 9), b=rpc.dict_of(rpc.regex("[a-z]"), rpc.integer(0, 9)))
+    def lenient(a: int, b: dict | None = None):
+      calls.append(("lenient", a, b))
+      return a
+
+    @methods.add_method(a=rpc.integer(0, 9), b=rpc.dict_of(rpc.regex("[a-z]"), rpc.integer(0, 9)))
+    def strict(a: int, b: dict | None = None):
+      calls.append(("strict", a, b))
+      return a
+
+    methods.refuse_named_twice("strict")
+    assert methods.named_once == {"strict"} and rpc.dispatcher.named_once == {"saveParams"}, "each set of methods has its own"
+
+    def call(method: str, params: str) -> dict:
+      return json.loads(rpc.handle('{"jsonrpc": "2.0", "id": 3, "method": "' + method + '", "params": ' + params + "}", methods))
+
+    for params in ('{"a": 1, "a": 2}', '{"a": 2, "b": {"x": 1, "x": 2}}', '{"b": {"x": 1}, "a": 0, "a": 2}'):
+      del calls[:]
+      assert call("lenient", params) == {"jsonrpc": "2.0", "id": 3, "result": 2} and calls[0][:2] == ("lenient", 2)
+    for params, names in (('{"a": 1, "a": 2}', "a"), ('{"a": 2, "b": {"x": 1, "x": 2}}', "x"), ('{"a": 2, "b": {"x": 1, "y": 2, "x": 3, "y": 4}}', "x, y")):
+      del calls[:]
+      refused = call("strict", params)
+      assert refused["error"] == {"code": rpc.INVALID_REQUEST, "message": f"refused, nothing was saved: the request names more than once: {names}"}
+      assert calls == [] and refused["id"] == 3
+    assert call("strict", '{"a": 2, "b": {"x": 1}}') == {"jsonrpc": "2.0", "id": 3, "result": 2} and calls == [("strict", 2, {"x": 1})]
+    assert call("strict", "[4]")["result"] == 4 and call("strict", '{"a": "1"}')["error"]["code"] == rpc.INVALID_PARAMS
+    # a method that is not there is not there, whatever the call names twice, and a dict is called as it is
+    assert call("missing", '{"a": 1, "a": 2}')["error"]["code"] == rpc.METHOD_NOT_FOUND
+    assert json.loads(rpc.handle({"jsonrpc": "2.0", "id": 3, "method": "strict", "params": {"a": 5}}, methods))["result"] == 5
+    assert json.loads(rpc.handle({"id": 3, "method": "strict", "params": {"a": 5}}, {"strict": lambda a: a + 1}))["result"] == 6
+    assert json.loads(rpc.handle('{"id": 3, "method": "strict", "params": {"a": 5, "a": 6}}', {"strict": lambda a: a + 1}))["result"] == 7
+
   def test_a_malformed_switch_is_neither_on_nor_off(self):
     # Text for lane centering's switch that is no spelling of on or of off. The general decoding takes every such
     # text for off. Here nothing is made of it: the request is refused whole, and the switch stays what it was

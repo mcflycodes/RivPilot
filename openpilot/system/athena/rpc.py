@@ -53,11 +53,29 @@ def struct(required: dict[str, Validator], optional_fields: dict[str, Validator]
   return lambda v: isinstance(v, dict) and required.keys() <= v.keys() <= fields.keys() and all(fields[k](x) for k, x in v.items())
 
 
+class Message(dict[str, Any]):
+  """A decoded message, with the names the text it was decoded from held more than once: in any of its objects,
+  however deep, and in the same spelling or in another mix of capital and small letters. Made into a dict, an
+  object keeps the last value of a name it holds twice and says nothing of the others, so that is noted here
+  while the text is decoded, before it is one. Otherwise the dict the text has always decoded to."""
+  named_twice: tuple[str, ...] = ()
+
+
 class Dispatcher(dict[str, Callable[..., Any]]):
   """Every param of every method must have a validator, all input is rejected by default."""
 
+  def __init__(self) -> None:
+    super().__init__()
+    self.named_once: set[str] = set()  # the methods a call of which is refused when it names anything twice
+
   def __setitem__(self, name: str, fn: Callable[..., Any]) -> None:
     raise TypeError("register methods with add_method")
+
+  def refuse_named_twice(self, method: str) -> None:
+    """From now on a call of `method` whose text named anything more than once is refused whole, before the
+    method runs (Message.named_twice): which of two values was meant cannot be told. Every other method is
+    called as before, with the last value of such a name."""
+    self.named_once.add(method)
 
   def add_method(self, f: Callable[..., Any] | None = None, *, name: str | None = None, **validators: Validator):
     def decorator(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -99,13 +117,28 @@ def dumps_error(request_id: Any, message: str, code: int = SERVER_ERROR) -> str:
   })
 
 
-def loads(raw: str | bytes) -> JsonDict:
+def loads(raw: str | bytes) -> Message:
+  """The message a text holds. Every object in it becomes the dict it always has, the last value of a name it
+  holds twice included, and the names held twice are kept with the message (Message.named_twice): this is the
+  one place they can still be seen."""
   if isinstance(raw, bytes):
     raw = raw.decode()
-  data = json.loads(raw)
+  twice: list[str] = []
+
+  def as_sent(pairs: list[tuple[str, Any]]) -> JsonDict:
+    seen: set[str] = set()
+    for name, _ in pairs:
+      if name.lower() in seen:
+        twice.append(name)
+      seen.add(name.lower())
+    return dict(pairs)
+
+  data = json.loads(raw, object_pairs_hook=as_sent)
   if not isinstance(data, dict):
     raise ValueError("message must be a JSON object")
-  return data
+  message = Message(data)
+  message.named_twice = tuple(twice)
+  return message
 
 
 def is_call(msg: JsonDict) -> bool:
@@ -146,6 +179,10 @@ def handle(raw: str | bytes | JsonDict, methods: MethodMap | None = None) -> str
     fn = methods[name]
   except KeyError:
     return dumps_error(req_id, f"method not found: {name}", METHOD_NOT_FOUND)
+
+  twice = getattr(msg, "named_twice", ())
+  if twice and name in getattr(methods, "named_once", ()):
+    return dumps_error(req_id, f"refused, nothing was saved: the request names more than once: {', '.join(twice)}", INVALID_REQUEST)
 
   try:
     return dumps_result(req_id, _invoke(fn, msg.get("params")))

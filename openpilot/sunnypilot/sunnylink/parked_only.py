@@ -33,8 +33,8 @@ from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS, \
                                                                         TUNING_RANGES, tuning_usable
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_KEY, REJECTED, RETIRED_KEY, \
-                                                                         UNCONFIRMED, store_value, turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING, CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_KEY, REJECTED, \
+                                                                         RETIRED_KEY, UNCONFIRMED, Reading, selected, store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -419,6 +419,46 @@ def _retired_clear(retired: bool | None) -> bool:
   return retired is None or retired is False
 
 
+def hold_sent(encoded: Any) -> bool:
+  """What a backup that names the hold says of it, from the value as sent: not held only for base64 text of a
+  spelling of off. Anything else holds: every spelling of on, and a value that cannot be read, so nothing that
+  cannot be read counts as not held. The device that made the backup had lane centering held off, or could not
+  tell that it ran as a parked choice (backed_up)."""
+  try:
+    return switch_sent(sent_bytes(encoded)) is not False
+  except Exception:
+    return True
+
+
+_SENT_ON, _SENT_OFF = (base64.b64encode(text).decode("ascii") for text in (b"True", b"False"))  # a switch, as a backup holds it
+
+
+def backed_up(config: dict[str, str], read: Reading | None) -> dict[str, str]:
+  """What a backup being made holds of lane centering's switch, the record of its parked choice and the hold,
+  given everything else it holds (`config`, each value as base64 text) and one reading of the store
+  (lane_correction.reading, or None where the store stayed busy).
+
+  A backup holds lane centering as on, with the record beside it, only where this device runs it as a parked
+  choice at that moment: the switch on beside its record, nothing holding it off, and what an earlier build left
+  not there or off. Then the two are put in as on, from that one reading and not from two reads at two moments.
+
+  Anywhere else the backup holds no record, whatever the store holds under that name, and a switch that is in
+  the backup is in it as off. Where the switch does not plainly read as off, or lane centering is held off, or
+  the store could not be read, the backup also holds the hold, as on, and the switch as off even where no value
+  was collected for it: a switch stored on without its record, one beside a leftover that is on or cannot be
+  read, one that cannot be read itself, one held off by the store or by this start. So no backup made on a
+  device in such a state turns lane centering on where it is put back, on this build or on one that knows
+  nothing of the record. `config` is not changed."""
+  made = {key: value for key, value in config.items() if key not in DEVICE_KEPT_KEYS}
+  if read is not None and selected(*read.pair) == CENTERING:
+    return {**made, CENTERING_KEY: _SENT_ON, CHOICE_KEY: _SENT_ON}
+  if read is None or read.held or read.switch is not False:
+    return {**made, CENTERING_KEY: _SENT_OFF, HOLD_KEY: _SENT_ON}
+  if CENTERING_KEY in made:
+    made[CENTERING_KEY] = _SENT_OFF
+  return made
+
+
 def _whole_configuration(items: dict[str, Any]) -> bool:
   """Whether a backup holds each of lane centering's seven own settings as a value that can be used: a switch
   as a plain on or off, a number as a finite one within the setting's own range (lane_centering.tuning_usable)."""
@@ -426,16 +466,18 @@ def _whole_configuration(items: dict[str, Any]) -> bool:
 
 
 def verified_restore(items: dict[str, Any], retired: bool | None, source: str, chosen: bool = False,
-                     malformed: Iterable[str] = ()) -> dict[str, Any]:
+                     malformed: Iterable[str] = (), held: bool = False) -> dict[str, Any]:
   """What a backup being put back may store of lane centering. It is turned on from a backup only as the whole
   configuration that was chosen where the backup was made: its switch on, the record that it was turned on while
   parked in the backup as on (`chosen`), each of its seven own settings in the backup as a value of its own type
   within its own range, none of the eight in the backup as something that is no such value (`malformed`, the
-  names of those that were), and the backup holding nothing of Blendful, or holding it as off. A backup that
-  holds the switch on without that puts it back off. Without the record, the switch and its settings may be
-  what an earlier build stored by default. With Blendful on beside it, neither ran, or both did. And a switch
-  without its own settings is no configuration. A switch the backup names as something that is neither on nor
-  off is put back off as well: it is not left as it was, and never taken for on.
+  names of those that were), the backup holding nothing of Blendful, or holding it as off, and the backup not
+  holding the hold as anything but off (`held`, hold_sent). A backup that holds the switch on without that puts
+  it back off. Without the record, the switch and its settings may be what an earlier build stored by default.
+  With Blendful on beside it, neither ran, or both did. A switch without its own settings is no configuration.
+  And a backup that holds the hold was made where lane centering was held off, or could not be told to run as a
+  parked choice: it did not run there. A switch the backup names as something that is neither on nor off is put
+  back off as well: it is not left as it was, and never taken for on.
 
   `items` holds what was made of the backup, and never a value that was malformed. Everything else the backup
   holds is put back as it is. A backup that does not name the switch leaves the stored one alone, and one that
@@ -446,10 +488,10 @@ def verified_restore(items: dict[str, Any], retired: bool | None, source: str, c
     return {**items, CENTERING_KEY: False}
   if items.get(CENTERING_KEY) is not True:
     return items
-  if chosen is True and not malformed and _retired_clear(retired) and _whole_configuration(items):
+  if chosen is True and held is False and not malformed and _retired_clear(retired) and _whole_configuration(items):
     return items
   cloudlog.warning(f"{source}.parked_only: the backup holds lane centering on without the record of a parked choice, without the " +
-                   "whole configuration it ran with, or beside Blendful: put back off")
+                   "whole configuration it ran with, beside Blendful, or held off: put back off")
   return {**items, CENTERING_KEY: False}
 
 
