@@ -651,6 +651,58 @@ class RivianControlLoop(OpenpilotTestCase):
       self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
       self.assertEqual(self.cc.longActive, cruise)
 
+  def check_steering_only(self):
+    self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    long = self.t.sent_values("ACM_longitudinalRequest")
+    self.assertEqual((long["ACM_longInterfaceEnable"], long["ACM_AccelerationRequest"]), (0, 0))
+
+  def check_cruise_rejection(self, reason):
+    self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    self.t.eac_status = 2  # EPAS acknowledges the ongoing steering request
+    self.assertEqual(self.status, "lat_only")
+    if reason == "dip":
+      self.t.speed = 2.24  # just above 5 mph
+    for _ in range(20):
+      self.cycle()
+      self.check_steering_only()
+    self.t.stalk = 3
+    self.cycle()
+    self.assertEqual(self.t.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"], 3)
+    self.t.stalk, self.t.acc = 0, True
+    # Delay only the enable publication to controlsd. Its previous sample stays
+    # fresh, but the new command reaches card exactly at the 100 ms deadline.
+    if reason == "timeout":
+      frozen = self.controls.sm["selfdriveState"]
+      for age in range(DT_NS, CONTROL_AGE_NS, DT_NS):
+        self.cycle(stale="selfdriveState", frozen=frozen, age=age)
+        self.assertTrue(self.sd.enabled and not self.cc.enabled)
+        self.check_steering_only()
+    self.cycle()
+    self.assertTrue(self.sd.enabled and self.cc.enabled and self.cc.longActive)
+    self.check_steering_only()
+    if reason == "dip":
+      self.t.speed = 2.23  # below the floor before card receives the command
+    self.cycle()
+    self.check_steering_only()
+    self.assertTrue(self.card.CC_prev.cruiseControl.cancel)
+    self.cycle()
+    self.assertEqual(self.status, "lat_only")
+    ss = self.messages["selfdriveState"].selfdriveState
+    self.assertEqual(ss.alertText1, "Cruise Off, Steering Stays On")
+    self.assertEqual(ss.alertSound, log.SelfdriveState.AudibleAlert.disengage)
+    self.t.speed = 15.
+    for _ in range(12):
+      self.assertFalse(self.sd.enabled or self.cc.enabled or self.cc.longActive or self.cc.cruiseControl.resume)
+      self.assertTrue(self.cc.latActive and self.cc.cruiseControl.cancel)
+      self.check_steering_only()
+      self.cycle()
+    self.t.acc = False
+    for _ in range(4):
+      self.cycle()
+      self.check_steering_only()
+    self.engage(True)
+    self.assertTrue(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
+
   def check_off(self):
     self.assertFalse(self.cc.enabled or self.cc.latActive or self.cc.longActive or self.cc.actuators.accel or self.cc.cruiseControl.resume)
     self.assertFalse(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
@@ -805,17 +857,31 @@ class TestRivianControlLoop(RivianControlLoop):
       self.check_off()
     self.engage(False)
 
-  def test_brake_with_delayed_stock_acc_withdrawal(self):
+  @parameterized.expand(["dip", "timeout"])
+  def test_cruise_rejected_while_steering(self, reason):
+    self.engage(False)
+    self.check_cruise_rejection(reason)
+
+  @parameterized.expand([False, True])
+  def test_brake_with_delayed_stock_acc_withdrawal(self, delayed_command):
     self.engage(True)
+    active, stamp = self.cc, self.card.sm.logMonoTime["carControl"]
     self.t.brake = True
     for _ in range(4):
       self.cycle()
       self.assertEqual(self.status, "lat_only")
-      self.assertTrue(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
-      self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
-    self.t.acc, self.t.brake = False, False
-    self.cycle()
-    self.assertTrue(self.cc.latActive)
+      self.check_steering_only()
+      if delayed_command:
+        # Card keeps the last pre-brake command through release, still within 100 ms.
+        self.card.sm.data["carControl"] = active
+        self.card.sm.logMonoTime["carControl"] = stamp
+    self.t.brake, self.t.acc = False, delayed_command
+    for _ in range(4):
+      self.cycle()
+      self.assertEqual(self.status, "lat_only")
+      self.assertTrue(self.cc.latActive)
+      self.assertEqual(self.cc.cruiseControl.cancel, delayed_command)
+      self.check_steering_only()
 
 
 class TestRivianBrakePause(RivianControlLoop):
@@ -827,6 +893,25 @@ class TestRivianBrakePause(RivianControlLoop):
     for _ in range(4):
       self.cycle()
       self.check_paused()
+
+  @parameterized.expand(["dip", "timeout"])
+  def test_cruise_rejected_after_resume(self, reason):
+    self.pause(True)
+    self.t.brake = False
+    for _ in range(5):
+      self.cycle()
+    self.check_cruise_rejection(reason)
+
+  def test_sustained_pause_and_release_at_stop(self):
+    self.pause(False)
+    self.t.speed = 0.
+    for _ in range(100):
+      self.cycle()
+      self.check_paused()
+    self.t.brake = False
+    for self.t.speed in (0., 0., 5., 15.):
+      self.cycle()
+      self.check_off()
 
   def check_paused(self):
     self.assertEqual(self.status, "override", self.sd.events.names)

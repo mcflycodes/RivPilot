@@ -155,6 +155,10 @@ class ModularAssistiveDrivingSystem:
     self.events.remove(EventName.buttonEnable)
     if not self.rivian_entry or CS.blockPcmEnable or not CS.cruiseState.enabled or self.selfdrive.CS_prev.cruiseState.enabled:
       self.events.remove(EventName.pcmEnable)
+    # The stock ACM can stay on after card rejects a late cruise command.
+    # End cruise through the normal manual-speed warning, preserving steering.
+    if self.selfdrive.enabled and CS.cruiseState.enabled and CS.carNotReady:
+      self.events.add(EventName.pcmDisable)
     if left_drive or cancel:
       if self.selfdrive.enabled and not self.events.has(EventName.buttonCancel):
         self.events.add(EventName.buttonCancel)

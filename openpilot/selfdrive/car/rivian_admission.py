@@ -63,6 +63,7 @@ class RivianAdmission:
     self.cruise = False
     self.moving = False
     self.denied = False
+    self.cruise_denied = False
     self.cancel_time: int | None = None
     self.pause_time = 0
     self.pause_seen = False
@@ -164,6 +165,11 @@ class RivianAdmission:
     if cancel and not any(b.type == Button.Type.cancel for b in CS.buttonEvents):
       CS.buttonEvents = [*CS.buttonEvents, Button(type="cancel", pressed=True)]
 
+    # Report a rejected cruise command until controls withdraw it. A cancel
+    # button would also revoke the independently authorized steering session.
+    if self.cruise_denied and cruise and not brake and not cancel:
+      CS.carNotReady = True
+
     radar_blocked = harness is not None and harness.angle and self.CI.CP.openpilotLongitudinalControl and not harness.radar_ready
     can_request = self.moving and not self.pause_time and not cancel and not radar_blocked and not CS.blockPcmEnable
     self.update_stalk(CS, now, stalk, stamp, contiguous, cancel, can_request, status_time if rising else 0, can_now)
@@ -248,8 +254,10 @@ class RivianAdmission:
     lateral = not self.pause_time and self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
                                                      mads.active if mads.available else enabled, self.moving)
     CS = self.CI.CS.out
-    self.denied = ((not CS.brakePressed and not CS.regenBraking and CC.enabled and self.cruise and not enabled and
-                    not self.long.pending and not lateral and not self.pause_time) or
+    refused = (not CS.brakePressed and not CS.regenBraking and CC.enabled and self.cruise and not enabled and
+               not self.long.pending and not self.pause_time)
+    self.cruise_denied = refused and lateral
+    self.denied = ((refused and not lateral) or
                    (CC.latActive and not lateral and not self.lat.pending and not self.pause_time and (mads.active or self.cruise)))
     if ((CC.latActive and not lateral) or
         (not enabled and (CC.enabled or CC.longActive or CC.actuators.accel or CC.cruiseControl.resume))):
