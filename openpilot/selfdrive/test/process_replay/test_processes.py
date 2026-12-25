@@ -2,6 +2,7 @@
 import argparse
 import concurrent.futures
 import copy
+import hashlib
 import os
 import sys
 import traceback
@@ -44,6 +45,9 @@ source_segments = [
   #("VOLKSWAGEN2", "3cfdec54aa035f3f|2022-07-19--23-45-10--2"),  # VOLKSWAGEN.VOLKSWAGEN_PASSAT_NMS
 ]
 
+RIVIAN_SEGMENT = "regen5FCAC896BBE|2025-04-08--23-13-35--0"
+RIVIAN_RLOG_SHA256 = "2f2574c057b7cb55fbb2e05c99c5f1b1d6d894222422c4b51d4363ad66e6c840"
+
 segments = [
   ("HYUNDAI", "regenAA0FC4ED71E|2025-04-08--22-57-50--0"),
   ("HYUNDAI2", "regenAFB9780D823|2025-04-08--23-00-34--0"),
@@ -61,7 +65,7 @@ segments = [
   ("VOLKSWAGEN", "regen0F2F06C9539|2025-04-08--23-06-56--0"),
   ("MAZDA", "regenACF84CCF482|2024-08-30--03-21-55--0"),
   ("FORD", "regen755D8CB1E1F|2025-04-08--23-13-43--0"),
-  ("RIVIAN", "regen5FCAC896BBE|2025-04-08--23-13-35--0"),
+  ("RIVIAN", RIVIAN_SEGMENT),
   ("TESLA", "aebd8f1d4ea16066|000002d8--5850d3ea5c--2"),
 ]
 
@@ -72,11 +76,21 @@ excluded_interfaces = {brand for brand, platforms in interface_names.items()
 BASE_URL = "https://raw.githubusercontent.com/sunnypilot/ci-artifacts/refs/heads/process-replay/"
 REF_COMMIT_FN = os.path.join(PROC_REPLAY_DIR, "ref_commit")
 EXCLUDED_PROCS = {"modeld", "dmonitoringmodeld"}
-RIVIAN_SEGMENT = dict(segments)["RIVIAN"]
+# Require the complete payload on every step, including any future schema additions.
+NEUTRAL_SP = {
+  "mads": {"available": False, "enabled": False, "active": False, "state": "disabled"},
+  "intelligentCruiseButtonManagement": {"state": "inactive", "sendButton": "none", "vTarget": 0.0},
+  "buttonsPressed": 0,
+  "buttonsReleaseToggle": 0,
+}
 
 
 def rivian_controls_inputs(messages, produced):
-  """Keep the legacy controlsd trigger schedule, using selfdrived's own state, events and SP together."""
+  """Supplement the legacy controlsd recording with only the missing neutral SP stream.
+
+  The producer is checked separately. Its state and events never replace recorded inputs.
+  See rivian_producers for the coordinated replay.
+  """
   cars = [m for m in messages if m.which() == "carState"]
   triggers = [m for m in messages if m.which() == "selfdriveState"]
   if any(m.which() == "selfdriveStateSP" for m in messages):
@@ -94,7 +108,7 @@ def rivian_controls_inputs(messages, produced):
 
   batches = groupby(produced, key=lambda m: m.logMonoTime)
   previous = 0
-  replacements = []
+  supplements = {}
   for i, (car, trigger, (stamp, batch)) in enumerate(zip(cars, triggers[1:], batches, strict=True)):
     if previous >= car.logMonoTime or stamp != car.logMonoTime + 4_000_000 or stamp != trigger.logMonoTime:
       raise ValueError(f"misaligned Rivian selfdrived step {i}")
@@ -105,14 +119,11 @@ def rivian_controls_inputs(messages, produced):
       raise ValueError(f"missing or duplicate Rivian selfdrived output at {i}: {names}")
     if not trigger.valid or not all(m.valid for m in outputs):
       raise ValueError(f"invalid Rivian selfdrived output at {i}")
-    state, *events, sp = outputs
+    state, sp = outputs[0], outputs[-1]
     payload = sp.selfdriveStateSP
     if not payload._has("mads") or not payload._has("intelligentCruiseButtonManagement"):
       raise ValueError(f"incomplete Rivian selfdriveStateSP at {i}")
-    mads = payload.mads
-    icbm = payload.intelligentCruiseButtonManagement
-    if (mads.available or mads.enabled or mads.active or mads.state != "disabled" or
-        icbm.state != "inactive" or icbm.sendButton != "none" or icbm.vTarget != 0 or payload.buttonsPressed or payload.buttonsReleaseToggle):
+    if payload.to_dict(verbose=True) != NEUTRAL_SP:
       raise ValueError(f"unexpected Rivian SP authority at {i}")
 
     # The historical REPLAY shortcut enabled on retained Panda permission. The current producer
@@ -126,20 +137,16 @@ def rivian_controls_inputs(messages, produced):
       raise ValueError(f"Rivian engagement disagreement at {i}")
     if old.personality != new.personality or old.alertHudVisual != new.alertHudVisual:
       raise ValueError(f"Rivian control input disagreement at {i}")
-    # Publish SP before the poll. Retain selfdrived's usual state -> onroadEvents ordering.
-    replacements.append([sp, state, *events])
-    if i == 0:
-      if state.to_dict() != echo.to_dict():
-        raise ValueError("Rivian startup echo differs from selfdrived")
-      replacements.append([echo])
+    if i == 0 and state.to_dict() != echo.to_dict():
+      raise ValueError("Rivian startup echo differs from selfdrived")
+    supplements[stamp] = sp
 
-  steps = iter(replacements)
+  # Insert each real publication before its first poll. Only the startup echo shares a stamp.
   inputs = []
   for m in messages:
-    if m.which() == "selfdriveState":
-      inputs.extend(next(steps))
-    elif m.which() != "onroadEvents":
-      inputs.append(m)
+    if m.which() == "selfdriveState" and m.logMonoTime in supplements:
+      inputs.append(supplements.pop(m.logMonoTime))
+    inputs.append(m)
   return inputs
 
 
@@ -166,14 +173,21 @@ def run_test_process(data):
     # New routes have no ref yet, still replay and publish new refs.
     ref_log_msgs = []
     ref_error = f"Failed to load reference {ref_log_path}:\n{traceback.format_exc()}"
-  lr = LogReader.from_bytes(lr_dat)
+  rivian_controls = cfg.proc_name == "controlsd" and segment == RIVIAN_SEGMENT
   try:
+    if rivian_controls and hashlib.sha256(lr_dat).hexdigest() != RIVIAN_RLOG_SHA256:
+      raise ValueError("unexpected Rivian comparison recording")
+    lr = LogReader.from_bytes(lr_dat)
     res, log_msgs = test_process(cfg, lr, segment, ref_log_msgs, cur_log_fn, args.ignore_fields, args.ignore_msgs)
   except Exception:
-    if args.update_refs or cfg.proc_name != "controlsd" or segment != RIVIAN_SEGMENT:
+    if args.update_refs or not rivian_controls:
       raise
     # Keep the rest of the comparisons and the full failure in both reports. Never save a partial replay.
     error = (ref_error or "") + traceback.format_exc()
+    return (segment, cfg.proc_name, error, error)
+  if rivian_controls and not args.update_refs and isinstance(res, str):
+    # A validity or comparison error must not appear as a pass in the structured report.
+    error = (ref_error or "") + res
     return (segment, cfg.proc_name, error, error)
   # save logs so we can update refs
   save_log(cur_log_fn, log_msgs)
@@ -183,6 +197,8 @@ def run_test_process(data):
     diff_data = diff_process(cfg, ref_log_msgs, log_msgs)
   except Exception:
     diff_data = traceback.format_exc()
+    if rivian_controls and not args.update_refs:
+      res = diff_data + (f"\nComparison differences: {res}" if res else "")
   return (segment, cfg.proc_name, res, diff_data)
 
 
