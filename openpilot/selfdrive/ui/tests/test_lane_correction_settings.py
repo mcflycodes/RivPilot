@@ -1006,6 +1006,37 @@ class TestTheScreensOwnLoop(Screens):
               assert lane_correction.presses.results[-1] == (key, turning_on, REJECTED if starts else CONFIRMED)
               assert self.params.get(key) is (turning_on if not starts else not turning_on)
 
+  @contextlib.contextmanager
+  def _busy_after_write(self):
+    """Only the holder takes the lock. A late press can signal it after cleanup, but cannot take the lock itself."""
+    written, held, release, timed_out = threading.Event(), threading.Event(), threading.Event(), threading.Event()
+
+    def hold():
+      if not written.wait(20) or release.is_set():
+        return
+      with store_busy(self.params):
+        held.set()
+        # A blocking frame must unblock and fail, even if it shows the expected value after release.
+        if not release.wait(20):
+          timed_out.set()
+
+    def before_readback():
+      written.set()
+      if not held.wait(20):
+        timed_out.set()
+
+    holder = threading.Thread(target=hold, daemon=True)
+    holder.start()
+    try:
+      yield before_readback
+    finally:
+      release.set()
+      written.set()
+      held.set()
+      holder.join(20)
+      assert not holder.is_alive(), "the store lock holder did not finish"
+      assert not timed_out.is_set(), "timed out holding the store busy through the frame"
+
   def test_a_press_that_lands_while_the_store_stays_busy_is_shown_as_soon_as_it_can_be_read(self):
     # The write lands, and other writers keep the store's lock for longer than the press waits to read its value
     # back. It is not called stored and not called not stored, and the switch shows what the store holds as soon
@@ -1018,14 +1049,14 @@ class TestTheScreensOwnLoop(Screens):
             self.loop(False)
             screen = self.screen(small, key == BLENDFUL and not turning_on, key == CENTERING and not turning_on)
             touched = threading.Event()
-            with contextlib.ExitStack() as busy:
-              def then_busy(params, name, value, block=False, touched=touched, busy=busy):
+            with self._busy_after_write() as before_readback:
+              def then_busy(params, name, value, block=False, touched=touched, before_readback=before_readback):
                 if name not in (BLENDFUL, CENTERING):
                   return real(params, name, value, block)
                 # Let the touch finish reading the old pair before the press changes it.
                 assert touched.wait(20), "the touch did not finish"
                 real(params, name, value, block)
-                busy.enter_context(store_busy(params))
+                before_readback()
 
               # Keep this press in the parked frame even if setup or the writer is slow. The store still times
               # its real read-back wait on its own clock.
