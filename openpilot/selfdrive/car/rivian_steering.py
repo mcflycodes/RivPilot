@@ -11,7 +11,8 @@ Button = structs.CarState.ButtonEvent
 STEERING_OFF = Button.Type.altButton2
 NATIVE_CUTOFF = "RivianSteeringCutoff"
 STEERING_PAIR = "RivianSteeringPair"
-PAIR = Struct(">QQQQ")  # carControl, preceding demand, first demand in this run, source carState
+BRAKE_PAIR = "RivianBrakePair"
+PAIR = Struct(">QQQQ")  # carControl, preceding command, first command in this run, source carState
 PAIR_WAIT_NS = 30_000_000  # three 100 Hz periods from the newer command, never from receipt
 
 
@@ -23,14 +24,15 @@ class SteeringHistory:
   def __init__(self):
     self.previous = self.start = 0
 
-  def params(self, stamp, cutoff, state_time):
+  def params(self, stamp, cutoff, state_time, *, paused=False):
     # Keep the first stamp across any number of conflated publications.
     # A missing demand ends the run even if neither socket delivers it.
     if not stamp:
       self.previous = self.start = 0
       return []
     self.start = self.start or stamp
-    params = [{"key": STEERING_PAIR, "type": "bytes", "value": PAIR.pack(stamp, self.previous, self.start, state_time)}]
+    key = BRAKE_PAIR if paused else STEERING_PAIR
+    params = [{"key": key, "type": "bytes", "value": PAIR.pack(stamp, self.previous, self.start, state_time)}]
     if cutoff:
       params.append({"key": NATIVE_CUTOFF, "type": "time", "value": stamp.to_bytes(8)})
     self.previous = stamp
@@ -80,19 +82,44 @@ class SteeringContinuity:
     if not (self.boundary or self.moving_since or self.waiting or self.cutoff):
       return False
 
-    stamp, sp_stamp = stamps["carControl"], stamps["carControlSP"]
     torque = not self.CP.steerAtStandstill
     mads = CC_SP.mads
-    pairs = [p for p in CC_SP.params if p.key == STEERING_PAIR]
     cutoffs = [p for p in CC_SP.params if p.key == NATIVE_CUTOFF]
     if (mads.available != bool(self.CP.alternativeExperience & Experience.ENABLE_MADS) or
         (mads.available and not (mads.enabled and mads.active)) or
         (torque and (not CC.enabled or (mads.available and abs(CS.steeringAngleDeg) >= MAX_STEERING_ANGLE))) or
-        (not torque and (not CC.latActive or cutoffs)) or
-        len(pairs) != 1 or pairs[0].type != "bytes" or len(pairs[0].value) != PAIR.size):
+        (not torque and (not CC.latActive or cutoffs))):
       self.releasing = True
       return True
 
+    state_time = self.match_pair(CC_SP, stamps, now, cutoffs, applying=applying)
+    if not state_time:
+      return True
+    if CC.latActive == bool(cutoffs):
+      self.releasing = True
+    if applying and state_time >= self.moving_since:
+      # A command published after roll-away can still use a stopped carState.
+      self.moving_since = 0
+    return bool(cutoffs) or self.inhibited or state_time < self.resume_since
+
+  def check_pause(self, CC, CC_SP, stamps, now):
+    # Preserve the last applied command and any split deadline until
+    # release. A paused pair can prove continuity but never grant steering.
+    cutoffs = [p for p in CC_SP.params if p.key == NATIVE_CUTOFF]
+    state_time = self.match_pair(CC_SP, stamps, now, cutoffs, applying=True, pausing=True)
+    if state_time:
+      paused = any(p.key == BRAKE_PAIR for p in CC_SP.params)
+      if cutoffs or CC.latActive == paused or (not paused and not CC_SP.mads.active):
+        self.releasing = True
+    return state_time
+
+  def match_pair(self, CC_SP, stamps, now, cutoffs, *, applying, pausing=False):
+    stamp, sp_stamp = stamps["carControl"], stamps["carControlSP"]
+    pairs = [p for p in CC_SP.params if p.key in (STEERING_PAIR, BRAKE_PAIR)]
+    if (len(pairs) != 1 or pairs[0].type != "bytes" or len(pairs[0].value) != PAIR.size or
+        (not pausing and pairs[0].key == BRAKE_PAIR)):
+      self.releasing = True
+      return 0
     paired, previous, start, state_time = PAIR.unpack(pairs[0].value)
     # The run must cover the last command applied by card, even when the
     # immediately preceding publication was itself skipped. A repeated
@@ -104,7 +131,7 @@ class SteeringContinuity:
         (previous < stamp < paired) or
         (cutoffs and (len(cutoffs) != 1 or cutoffs[0].type != "time" or cutoffs[0].value != paired.to_bytes(8)))):
       self.releasing = True
-      return True
+      return 0
 
     if stamp != paired:
       # Neither half can grant steering. Never slide the deadline forward
@@ -113,20 +140,14 @@ class SteeringContinuity:
         self.waiting = max(stamp, paired)
       if max(stamp, paired) != self.waiting or not 0 <= now - self.waiting < PAIR_WAIT_NS:
         self.releasing = True
-      return True
+      return 0
 
     if self.waiting:
       if (stamp != self.waiting and previous < self.waiting) or not 0 <= now - self.waiting < PAIR_WAIT_NS:
         self.releasing = True
-    if CC.latActive == bool(cutoffs):
-      self.releasing = True
     if applying:
       self.waiting = 0
-      # A command published after roll-away can still use a stopped
-      # carState. End the guard only on evidence from the moving side.
-      if state_time >= self.moving_since:
-        self.moving_since = 0
-    return bool(cutoffs) or self.inhibited or state_time < self.resume_since
+    return state_time
 
   def publish(self, CS):
     # Repeat until the publishers acknowledge. A cleared admission still

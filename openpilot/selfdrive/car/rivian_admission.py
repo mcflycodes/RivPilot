@@ -135,10 +135,10 @@ class RivianAdmission:
              pt.vl["ESP_Status"]["ESP_Vehicle_Speed_Q"] == 1 and pt.vl["iBESP2"]["iBESP2_BrakePedalApplied_Q"] == 1 and
              len(pt.vl_all["ESP_Status"]["ESP_Vehicle_Speed"]) <= 1 and len(pt.vl_all["VDM_PropStatus"]["VDM_VehicleSpeed"]) <= 1 and
              len(statuses) <= 1)
-    # Inspect the last applied request before starting a pause. Once paused,
-    # inactive steering is intentional and the brake release rules own restart.
+    # Inspect the last applied request before starting a pause. During
+    # the pause, controls checks the pair against that same request.
     moving = eligible_for_entry(CS, self.CI.CP) and speed >= MIN_RAW_ENTRY_SPEED
-    self.continuity.update(CS, self.CI.CC, self.lat.active and not self.pause_time, moving, now, sm)
+    self.continuity.update(CS, self.CI.CC, self.lat.active and not self.pause_time, moving, now, None if self.pause_time else sm)
     self.moving = valid and not brake and moving and not self.continuity.releasing
     counter = int(pt.vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
     contiguous = (len(stalk) == 1 and 0 < stamp - self.last_stalk <= CAN_AGE_NS and counter == (self.counter + 1) % 15)
@@ -259,28 +259,32 @@ class RivianAdmission:
     if self.pause_time:
       # Require the paused heartbeat to make the round trip. An old active command
       # crossing the release boundary is never evidence of renewed permission.
-      if not mads.available or not mads.enabled or (not self.pause_seen and now - self.pause_time >= CONTROL_AGE_NS):
+      state_time = self.continuity.check_pause(CC, CC_SP, sm.logMonoTime, now)
+      if (self.continuity.releasing or not mads.available or not mads.enabled or
+          (not self.pause_seen and now - self.pause_time >= CONTROL_AGE_NS)):
         self.revoke()
-      elif not mads.active:
-        if mads.state != "paused":
+      elif state_time:  # A split can neither acknowledge a pause nor end it.
+        if not mads.active:
+          if mads.state != "paused":
+            self.revoke()
+          elif command_time > self.pause_time and state_time >= self.pause_time:
+            self.pause_seen = True
+        elif self.pause_seen and not self.release_time:
           self.revoke()
-        elif command_time > self.pause_time:
-          self.pause_seen = True
-      elif self.pause_seen and not self.release_time:
-        self.revoke()
-      elif mads.active and self.release_time and command_time > self.release_time:
-        if self.pause_seen:
-          self.pause_time = self.release_time = 0
-          self.pause_seen = False
-        else:
-          self.revoke()
+        elif self.release_time and command_time > self.release_time:
+          if self.pause_seen and CC.latActive and state_time >= self.release_time:
+            self.pause_time = self.release_time = 0
+            self.pause_seen = False
+          else:
+            self.revoke()
     elif mads.available and mads.enabled and mads.state == "paused" and not self.lat.active:
       # A restarted card has no session to resume.
       self.revoke()
     lateral = not self.pause_time and self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
                                                      mads.active if mads.available else enabled, self.moving)
     CS = self.CI.CS.out
-    self.continuity.observe_command(CS, lateral, CC, CC_SP, sm.logMonoTime, now)
+    if not self.pause_time:
+      self.continuity.observe_command(CS, lateral, CC, CC_SP, sm.logMonoTime, now)
     steer = lateral and not self.continuity.cutoff and not self.continuity.releasing
     refused = (not CS.brakePressed and not CS.regenBraking and CC.enabled and self.cruise and not enabled and
                not self.long.pending and not self.pause_time)

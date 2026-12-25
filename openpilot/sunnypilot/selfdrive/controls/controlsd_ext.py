@@ -15,7 +15,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
-from openpilot.selfdrive.car.rivian_steering import NATIVE_CUTOFF, STEERING_PAIR, SteeringHistory
+from openpilot.selfdrive.car.rivian_steering import BRAKE_PAIR, NATIVE_CUTOFF, STEERING_PAIR, SteeringHistory
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
@@ -41,8 +41,10 @@ class ControlsExt(ModelStateBase):
     self.command_proofs = CommandProofs()
     self._command_proof_sock = messaging.sub_sock('modelDataV2SP', conflate=True)
     self.lat_active = False
+    self.blinker_inhibited = False
     self.rivian_command_time = 0
     self.rivian_cutoff = False
+    self.rivian_paused = False
     self.rivian_history = SteeringHistory()
     self._lead_frame = -1
     self._leads: tuple[dict, dict] = ({}, {})
@@ -105,7 +107,8 @@ class ControlsExt(ModelStateBase):
     return self.lat_active
 
   def _get_lat_active(self, sm: messaging.SubMaster) -> bool:
-    if self.blinker_pause_lateral.update(sm['carState']):
+    self.blinker_inhibited = self.blinker_pause_lateral.update(sm['carState'])
+    if self.blinker_inhibited:
       return False
 
     ss_sp = sm['selfdriveStateSP']
@@ -174,9 +177,10 @@ class ControlsExt(ModelStateBase):
       stamp = self.rivian_command_time
       # Preserve other extensions, including binary data. Consume the proof
       # once, even if an extension reuses a builder or run_ext is called twice.
-      proof = self.rivian_history.params(stamp, self.rivian_cutoff, sm.logMonoTime["carState"])
-      if proof or any(p.key in (NATIVE_CUTOFF, STEERING_PAIR) for p in CC_SP.params):
-        params = [p.to_dict() for p in CC_SP.params if p.key not in (NATIVE_CUTOFF, STEERING_PAIR)]
+      proof = self.rivian_history.params(stamp, self.rivian_cutoff, sm.logMonoTime["carState"], paused=self.rivian_paused)
+      keys = (NATIVE_CUTOFF, STEERING_PAIR, BRAKE_PAIR)
+      if proof or any(p.key in keys for p in CC_SP.params):
+        params = [p.to_dict() for p in CC_SP.params if p.key not in keys]
         CC_SP.params = params + proof
       self.rivian_command_time = 0
     self.publish_ext(CC_SP, sm, pm)

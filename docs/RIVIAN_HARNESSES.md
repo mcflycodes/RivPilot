@@ -47,6 +47,8 @@ For both profiles, including steering alone, `controlsd` links each positive ste
 
 The two sockets can deliver at different times. During the check, a split inhibits steering for up to 30 ms from the newer command timestamp. A matching pair or a proven successor can resolve it within that window. Another unresolved split with a newer timestamp, a timeout or missing evidence ends steering. Equal timestamps alone cannot establish continuity.
 
+An angle MADS brake pause carries the same history in a separate `RivianBrakePair` entry. It cannot request steering. Through release, `card` checks that the run still covers the last command applied before braking. A blinker inhibition or steering fault breaks that history even when the first paused heartbeat replaces the inhibited command on both sockets. A moving release requires a confirmed pause, fresh Panda permission and a matched active command based on a post-release state. A single stopped sample during braking still prevents automatic restart.
+
 The [CAN regressions](../openpilot/selfdrive/selfdrived/tests/test_rivian_stopped_steering.py) exercise the unsigned path separately from signed speeds injected after decoding. A negative speed cannot authorize a new session, but its magnitude can clear the torque cutoff in a continuing session. The [joint regressions](../openpilot/selfdrive/selfdrived/tests/test_rivian_joint_restart.py) use packed speeds and controlled reads on conflating sockets. They cannot establish physical direction, detect an event unseen by both processes or confirm which commands reach the actuators.
 
 ## Steering without cruise

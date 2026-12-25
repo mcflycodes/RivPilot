@@ -54,8 +54,8 @@ class TestJointRestart(LowSpeedLoop):
           r.step()
         self.assertEqual(steering(t) != OFF, allowed)
 
-  def command_loop(self, angle, cruise, speed):
-    r, t = self.start(angle)
+  def command_loop(self, angle, cruise, speed, mode=0):
+    r, t = self.start(angle, mode=mode)
     # Use conflating sockets and control which card reads take place.
     # Give the two actual publications distinct monotonic envelope times.
     services = ("carControl", "carControlSP")
@@ -71,6 +71,18 @@ class TestJointRestart(LowSpeedLoop):
     def receive(sm, *names):
       if sm is not r.card.sm or "carControl" not in names:
         return deliver(sm, *names)
+      if reads == ["after_poll"]:
+        # Finish the preceding controlsd cycle between card's nonblocking
+        # poll and its brake decision. Neither socket is read again here.
+        def poll(_):
+          sm.update.side_effect = None
+          for name in services:
+            self.assertIsNone(messaging.recv_one_or_none(subs[name]))
+          for name in services:
+            pubs[name].send(r.messages[name].to_bytes())
+
+        sm.update.side_effect = poll
+        return
       for name in services:
         pubs[name].send(r.messages[name].to_bytes())
       for name in reads:
@@ -93,6 +105,140 @@ class TestJointRestart(LowSpeedLoop):
     self.assertEqual(steering(t) != OFF, angle or bool(speed))
     self.assertLess(r.card.sm.logMonoTime["carControl"], r.card.sm.logMonoTime["carControlSP"])
     return r, t, reads
+
+  @parameterized.expand([(angle, cruise, interrupted, stop, first, skip)
+                         for angle, cruise in ((True, False), (True, True), (False, True))
+                         for interrupted in (False, True) for stop in (False, True)
+                         for first, skip in ((None, 0), (None, 3), ("carControl", 1), ("carControlSP", 1))])
+  def test_conflated_pause(self, angle, cruise, interrupted, stop, first, skip):
+    r, t, reads = self.command_loop(angle, cruise, 2.20, mode=1)
+    self.assertFalse(r.card.admission.moving)
+    pause = r.controls.blinker_pause_lateral
+    pause.enabled, pause.min_speed, pause.reengage_delay = True, 10, 0
+    pack, publish = t._msg, r.controls.publish
+    brake_time = 10_000_000_000 + (t.frame + 2) * DT_NS
+
+    def signal(packer, name, bus, values):
+      if name == "IndicatorLights":
+        values["TurnLightLeft"] = int(interrupted)
+      return pack(packer, name, bus, values)
+
+    def delayed(*args):
+      # Publish at +0.1/+0.2 ms after the poll and +1.0/+1.1 ms for
+      # the paused pair. Admission uses the retained pair at +0.3 ms.
+      stamp = brake_time + (700_000 if t.brake else -200_000)
+      with patch("time.monotonic", return_value=stamp / 1e9):
+        publish(*args)
+
+    reads[:] = ["after_poll"]
+    with patch.object(t, "_msg", signal), patch.object(r.controls, "publish", delayed):
+      r.cycle()
+    self.assertEqual(r.controls.sm["carState"].leftBlinker, interrupted)
+    self.assertEqual(r.messages["carControl"].carControl.latActive, not interrupted)
+    self.assertLess(r.messages["carControlSP"].logMonoTime, brake_time)
+    self.assertTrue(r.cc.latActive)
+    t.brake, t.acc = True, False
+    both = ["carControl", "carControlSP"]
+    reads[:] = [] if skip else both
+    with patch.object(r.controls, "publish", delayed):
+      r.cycle()
+    self.assertEqual(steering(t), OFF)
+    self.assertEqual(bool(r.card.admission.pause_time), angle)
+    self.assertFalse(r.messages["carControl"].carControl.latActive)
+    if angle:
+      self.assertEqual(r.messages["carControlSP"].carControlSP.mads.state, "paused")
+      t.eac_status = 1  # EPAS returns to available once card drops angle steering.
+    for i in range(1, 7):
+      reads[:] = [] if i < skip else [first] if first and i == skip else both
+      t.speed = 0. if stop and i == 1 else 2.20
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+    t.speed = 15.
+    for _ in range(8):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+    t.brake = False
+    resume = angle and not interrupted and not stop
+    for i in range(10):
+      r.cycle(panda_updated=i >= 3)
+      if i < 3 or not resume:
+        self.assertEqual(steering(t), OFF)
+    if resume:
+      r.check_steering_only()
+      self.assertEqual(r.status, "lat_only")
+    else:
+      self.assertEqual(r.status, "disengaged")
+      self.assertFalse(r.card.admission.lat.active or r.sd.mads.enabled or r.cc.latActive or r.cc.enabled)
+
+  @parameterized.expand([(first, timeout) for first in ("carControl", "carControlSP") for timeout in (False, True)])
+  def test_split_pause_release(self, first, timeout):
+    r, t, reads = self.command_loop(True, False, 2.20, mode=1)
+    t.brake = True
+    for t.speed in (2.20, 2.20, 5., 15., 15.):
+      r.cycle()
+      r.check_paused()
+      t.eac_status = 1
+    t.brake = False
+    r.cycle()
+    r.check_paused()
+    reads[:] = [first]
+    r.cycle()
+    self.assertTrue(r.messages["carControl"].carControl.latActive)
+    # Each cycle applies the previous read. The successor reaches apply
+    # at +20 ms normally or exactly +30 ms with one missed read.
+    for i in range(6):
+      reads[:] = [] if timeout and i == 0 else ["carControl", "carControlSP"]
+      r.cycle()
+      if timeout or i == 0:
+        self.assertEqual(steering(t), OFF)
+      if i == 0:
+        self.assertTrue(r.card.admission.continuity.waiting)
+      if i == 2:
+        self.assertEqual(r.card.admission.lat.active, not timeout)
+    if timeout:
+      r.check_off()
+    else:
+      r.check_steering_only()
+
+  @parameterized.expand(["missing", "duplicate", "during_pause", "before_brake"])
+  def test_pause_evidence(self, loss):
+    r, t, reads = self.command_loop(True, False, 2.20, mode=1)
+    pause = r.controls.blinker_pause_lateral
+    pause.enabled = True
+    if loss == "before_brake":
+      # Conflate the interruption and several later positive commands.
+      reads.clear()
+      pause.blinker_off_timer = .015
+      for i in range(4):
+        r.cycle()
+        self.assertEqual(r.messages["carControl"].carControl.latActive, i > 0)
+      reads[:] = ["carControl", "carControlSP"]
+    t.brake = True
+    r.cycle()
+    t.eac_status = 1
+    if loss in ("missing", "duplicate"):
+      sm = r.card.sm
+      sp = sm["carControlSP"].as_builder()
+      sp.params = [] if loss == "missing" else [p.to_dict() for p in sp.params] * 2
+      sm.data["carControlSP"] = sp.as_reader()
+      sm.logMonoTime["carControlSP"] = sm.logMonoTime["carControl"]
+    elif loss == "during_pause":
+      for _ in range(3):
+        r.cycle()
+        r.check_paused()
+      pause.blinker_off_timer = .015
+      reads.clear()
+      r.cycle()
+      reads[:] = ["carControl", "carControlSP"]
+    for t.speed in (2.20, 2.20, 5., 15., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+    t.brake = False
+    for _ in range(8):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+    r.check_off()
+    r.engage(False)
 
   @parameterized.expand([(angle, cruise, speed, first, skip, roll)
                          for angle, cruise in ((False, True), (True, True), (True, False))

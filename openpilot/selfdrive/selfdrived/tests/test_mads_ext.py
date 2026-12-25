@@ -72,7 +72,8 @@ class Rig:
         c_sp.mads.state = structs.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.paused
       stamp = now - self.command_age
       cutoff = c.latActive and native_cutoff(self.CP, self.truck.car_state)
-      proof = history.params(stamp if c.latActive else 0, cutoff, stamp)
+      paused = self.mads.brake_pause and self.mads.state_machine.state == State.paused
+      proof = history.params(stamp if c.latActive or paused else 0, cutoff, stamp, paused=paused)
       c_sp.params = [structs.CarControlSP.Param(**p) for p in proof]
       if cutoff:
         cc = c.as_builder()

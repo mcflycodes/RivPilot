@@ -259,6 +259,7 @@ class Controls(ControlsExt):
     cc_send.valid = CS.canValid and not (self.rivian_session is not None and self.rivian_session.refused)
     cc_send.carControl = CC
     self.rivian_command_time = 0
+    self.rivian_paused = False
     # Angle MADS may steer without cruise, including through keep-steering
     # braking. Only a torque cruise session can claim the native cutoff.
     if (self.rivian_session is not None and cc_send.valid and self.lat_active and
@@ -267,6 +268,13 @@ class Controls(ControlsExt):
         (CC.latActive or native_cutoff(self.CP, CS))):
       self.rivian_command_time = cc_send.logMonoTime
       self.rivian_cutoff = not CC.latActive
+    elif (self.rivian_session is not None and cc_send.valid and self.rivian_session.paused and
+          not (CC.latActive or self.blinker_inhibited or CS.steerFaultTemporary or CS.steerFaultPermanent)):
+      # A brake-only pause extends the run, even if the brake reached
+      # controlsd ahead of the paused MADS state. Other losses break it.
+      self.rivian_command_time = cc_send.logMonoTime
+      self.rivian_cutoff = False
+      self.rivian_paused = True
     self.pm.send('carControl', cc_send)
 
   def run(self):
