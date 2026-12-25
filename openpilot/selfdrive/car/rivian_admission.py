@@ -11,6 +11,9 @@ from openpilot.selfdrive.car.rivian_steering import SteeringContinuity
 
 Button = structs.CarState.ButtonEvent
 DRIVE = structs.CarState.GearShifter.drive
+# Both CAN signals round to 0.01 km/h. Exactly 5 mph (8.04672 km/h)
+# shares the 8.05 code with slower samples. Use the next whole code.
+MIN_RAW_ENTRY_SPEED = 8.06 * CV.KPH_TO_MS
 CAN_AGE_NS = 50_000_000
 CONTROL_AGE_NS = 100_000_000
 ACM_TIMEOUT_NS = int(ACM_ENGAGE_TIMEOUT_FRAMES * DT_CTRL * 1e9)
@@ -23,7 +26,7 @@ def moving_in_drive(CS, CP) -> bool:
 
 
 def eligible_for_entry(CS, CP) -> bool:
-  return moving_in_drive(CS, CP) and min(CS.vEgoRaw, CS.vEgo) > STALK_MIN_REQUEST_SPEED
+  return moving_in_drive(CS, CP) and CS.vEgoRaw >= MIN_RAW_ENTRY_SPEED and CS.vEgo > STALK_MIN_REQUEST_SPEED
 
 
 def fresh_messages(sm, services, now: int, max_age: int = CONTROL_AGE_NS) -> bool:
@@ -134,9 +137,9 @@ class RivianAdmission:
              len(statuses) <= 1)
     # Inspect the last applied request before starting a pause. Once paused,
     # inactive steering is intentional and the brake release rules own restart.
-    moving = eligible_for_entry(CS, self.CI.CP)
+    moving = eligible_for_entry(CS, self.CI.CP) and speed >= MIN_RAW_ENTRY_SPEED
     self.continuity.update(CS, self.CI.CC, self.lat.active and not self.pause_time, moving, now, sm)
-    self.moving = valid and not brake and moving and speed > STALK_MIN_REQUEST_SPEED and not self.continuity.releasing
+    self.moving = valid and not brake and moving and not self.continuity.releasing
     counter = int(pt.vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
     contiguous = (len(stalk) == 1 and 0 < stamp - self.last_stalk <= CAN_AGE_NS and counter == (self.counter + 1) % 15)
     if stalk:

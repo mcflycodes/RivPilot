@@ -9,6 +9,7 @@ from opendbc.car.rivian.tests.harness_sim import DT_NS, Truck
 from openpilot.cereal import log
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.rivian_admission import RivianAdmission
+from openpilot.selfdrive.car.rivian_steering import SteeringHistory, native_cutoff
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.sunnypilot.mads.helpers import get_mads_limited_brands, set_alternative_experience, set_car_specific_params
@@ -53,6 +54,7 @@ class Rig:
     self.admission = RivianAdmission(self.truck.CI)
     self.ready = True
     self.command_age = DT_NS
+    history = SteeringHistory()
     self.long_state = "off"
     # Insert card's two hooks in Truck.step, retaining real CAN packing, the port and safety hooks.
     update, apply = self.truck.CI.update, self.truck.CI.apply
@@ -68,8 +70,16 @@ class Rig:
       c_sp.mads.active = self.mads.active
       if self.mads.state_machine.state == State.paused:
         c_sp.mads.state = structs.ModularAssistiveDrivingSystem.ModularAssistiveDrivingSystemState.paused
+      stamp = now - self.command_age
+      cutoff = c.latActive and native_cutoff(self.CP, self.truck.car_state)
+      proof = history.params(stamp if c.latActive else 0, cutoff, stamp)
+      c_sp.params = [structs.CarControlSP.Param(**p) for p in proof]
+      if cutoff:
+        cc = c.as_builder()
+        cc.latActive = False
+        c = cc.as_reader()
       sm = SimpleNamespace(valid={"carControl": True, "carControlSP": True},
-                           logMonoTime={"carControl": now - self.command_age, "carControlSP": now - self.command_age})
+                           logMonoTime={"carControl": stamp, "carControlSP": stamp + 100_000})
       return apply(self.admission.controls(c, c_sp, sm, now), c_sp, now)
 
     self.truck.CI.update = read

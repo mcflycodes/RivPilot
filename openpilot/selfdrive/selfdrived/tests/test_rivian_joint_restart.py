@@ -3,12 +3,15 @@ import math
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from opendbc.car import Bus
+from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.car.rivian.tests.harness_sim import DT_NS
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
+from openpilot.cereal import messaging
 from openpilot.common.parameterized import parameterized
 from openpilot.selfdrive.car.rivian_admission import CONTROL_AGE_NS, RivianAdmission, RivianControlSession, eligible_for_entry
-from openpilot.selfdrive.car.rivian_steering import STEERING_OFF
+from openpilot.selfdrive.car.rivian_steering import STEERING_OFF, STEERING_PAIR
 from openpilot.selfdrive.selfdrived.tests.test_mads_ext import Rig, SP
 from openpilot.selfdrive.selfdrived.tests.test_rivian_stopped_steering import LowSpeedLoop, OFF, steering
 
@@ -23,8 +26,186 @@ class TestJointRestart(LowSpeedLoop):
     floor = STALK_MIN_REQUEST_SPEED
     above = math.nextafter(floor, math.inf)
     cs = SimpleNamespace(canValid=True, canTimeout=False, gearShifter=r.CS_prev.gearShifter, standstill=False)
-    for cs.vEgo, cs.vEgoRaw in ((floor, above), (above, floor), (above, above)):
-      self.assertEqual(eligible_for_entry(cs, r.CP), min(cs.vEgo, cs.vEgoRaw) == above)
+    cs.vEgoRaw = 8.06 * CV.KPH_TO_MS
+    for cs.vEgo in (floor, above):
+      self.assertEqual(eligible_for_entry(cs, r.CP), cs.vEgo == above)
+
+  @parameterized.expand([(False, True), (True, True), (True, False)])
+  def test_packed_entry(self, angle, cruise):
+    for esp, vdm in ((8.04, 8.06), (8.0451, 8.06), (8.04672, 8.04672), (8.05, 8.06), (8.06, 8.05), (8.06, 8.06)):
+      with self.subTest(esp=esp, vdm=vdm):
+        r = Rig(angle=angle, kit=True)
+        t = r.truck
+        t.speed, t.speed_vdm = esp * CV.KPH_TO_MS, vdm * CV.KPH_TO_MS
+        for _ in range(20):
+          r.step()
+        pt = t.CI.can_parsers[Bus.pt]
+        self.assertAlmostEqual(pt.vl["ESP_Status"]["ESP_Vehicle_Speed"], round(esp, 2))
+        self.assertAlmostEqual(pt.vl["VDM_PropStatus"]["VDM_VehicleSpeed"], round(vdm, 2))
+        if esp >= 8.045:
+          self.assertGreater(r.CS_prev.vEgo, STALK_MIN_REQUEST_SPEED)
+        if cruise:
+          r.cruise()
+        else:
+          r.tap()
+        allowed = min(esp, vdm) >= 8.06
+        self.assertEqual((r.enabled, r.mads.active), (allowed and cruise, allowed))
+        for _ in range(4):
+          r.step()
+        self.assertEqual(steering(t) != OFF, allowed)
+
+  def command_loop(self, angle, cruise, speed):
+    r, t = self.start(angle)
+    # Use conflating sockets and control which card reads take place.
+    # Give the two actual publications distinct monotonic envelope times.
+    services = ("carControl", "carControlSP")
+    pubs = {s: messaging.pub_sock(s) for s in services}
+    subs = {s: messaging.sub_sock(s, conflate=True) for s in services}
+    reads = list(services)
+    deliver, run_ext = r.deliver, r.controls.run_ext
+
+    def publish_sp(*args):
+      with patch("time.monotonic", return_value=(r.messages["carControl"].logMonoTime + 100_000) / 1e9):
+        run_ext(*args)
+
+    def receive(sm, *names):
+      if sm is not r.card.sm or "carControl" not in names:
+        return deliver(sm, *names)
+      for name in services:
+        pubs[name].send(r.messages[name].to_bytes())
+      for name in reads:
+        msg = messaging.recv_one_or_none(subs[name])
+        assert msg is not None
+        self.assertEqual(msg.logMonoTime, r.messages[name].logMonoTime)
+        sm.data[name], sm.valid[name], sm.logMonoTime[name] = getattr(msg, name), msg.valid, msg.logMonoTime
+
+    self.enterContext(patch.object(r.controls, "run_ext", publish_sp))
+    self.enterContext(patch.object(r, "deliver", receive))
+    if cruise:
+      self.cruise(r, t)
+    else:
+      r.engage(False)
+    if angle:
+      t.eac_status = 2
+    t.speed = speed
+    for _ in range(8):
+      r.cycle()
+    self.assertEqual(steering(t) != OFF, angle or bool(speed))
+    self.assertLess(r.card.sm.logMonoTime["carControl"], r.card.sm.logMonoTime["carControlSP"])
+    return r, t, reads
+
+  @parameterized.expand([(angle, cruise, speed, first, skip, roll)
+                         for angle, cruise in ((False, True), (True, True), (True, False))
+                         for speed in (0., 1.)
+                         for first, skip, roll in ((None, 0, False), (None, 3, False), (None, 3, True),
+                                                   ("carControlSP", 1, True), ("carControl", 1, True))])
+  def test_conflated_interruption(self, angle, cruise, speed, first, skip, roll):
+    r, t, reads = self.command_loop(angle, cruise, speed)
+    # Publish a real one-cycle blinker inhibition. Deliver neither socket
+    # or only the indicated half, then conflate subsequent active pairs.
+    pause = r.controls.blinker_pause_lateral
+    pause.enabled, pause.min_speed, pause.reengage_delay = True, 10, 0
+    pack = t._msg
+
+    def signal(packer, name, bus, values):
+      if name == "IndicatorLights":
+        values["TurnLightLeft"] = 1
+      return pack(packer, name, bus, values)
+
+    reads[:] = [first] if first else []
+    with patch.object(t, "_msg", signal):
+      r.cycle()
+    self.assertTrue(r.controls.sm["carState"].leftBlinker)
+    self.assertFalse(r.messages["carControl"].carControl.latActive)
+    self.assertFalse(any(p.key == STEERING_PAIR for p in r.messages["carControlSP"].carControlSP.params))
+    if roll:
+      t.speed = 15.
+    for i in range(skip + 1):
+      reads[:] = [] if i < skip else ["carControl", "carControlSP"]
+      r.cycle()
+      if first:
+        self.assertEqual(steering(t), OFF)
+      elif angle or speed or roll:
+        self.assertTrue(r.messages["carControl"].carControl.latActive)
+    for t.speed in (15. if roll else speed, .2, 1., 5., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertFalse(r.sd.mads.enabled or r.card.admission.lat.active)
+      self.assertEqual(r.cc.longActive, cruise)
+
+  @parameterized.expand([(angle, cruise, first) for angle, cruise in ((False, True), (True, True), (True, False))
+                         for first in (None, "carControl", "carControlSP")])
+  def test_uninterrupted_delivery(self, angle, cruise, first):
+    r, t, reads = self.command_loop(angle, cruise, 0.)
+    # Repeated reads, skipped publications, then a split resolved by
+    # a newer pair inside the deadline must preserve authorization.
+    for speed in (0., 1., 15.):
+      reads.clear()
+      for _ in range(3):
+        r.cycle()
+      if first:
+        reads.append(first)
+      t.speed = speed
+      r.cycle()
+      reads[:] = ["carControl", "carControlSP"]
+      r.cycle()
+      if first:
+        self.assertEqual(steering(t), OFF)
+      for _ in range(6):
+        r.cycle()
+        self.assertTrue(r.card.admission.lat.active)
+        self.assertEqual(r.status, "engaged" if cruise else "lat_only")
+      self.assertEqual(steering(t) != OFF, angle or bool(speed))
+
+  @parameterized.expand([(False, True), (True, True), (True, False)])
+  def test_delayed_creep_state(self, angle, cruise):
+    r, t, reads = self.command_loop(angle, cruise, 1.)
+    # controlsd is still handling queued creep samples as card crosses
+    # the moving boundary. Conflate the last sample's blinker inhibition.
+    sm = r.controls.sm
+    creep, stamp = sm["carState"], sm.logMonoTime["carState"]
+    deliver = r.deliver
+    pause = r.controls.blinker_pause_lateral
+    pause.enabled, pause.min_speed, pause.reengage_delay = True, 10, 0
+
+    def queued(target, *names):
+      deliver(target, *names)
+      if target is sm and "carState" in names:
+        cs = creep.as_builder()
+        cs.leftBlinker = not reads
+        sm.data["carState"] = cs.as_reader()
+        sm.logMonoTime["carState"] = stamp if reads else stamp + DT_NS
+
+    with patch.object(r, "deliver", queued):
+      r.cycle()
+      t.speed = 15.
+      r.cycle()
+      self.assertTrue(r.cc.latActive)
+      reads.clear()
+      r.cycle()
+      self.assertFalse(r.messages["carControl"].carControl.latActive)
+    reads[:] = ["carControl", "carControlSP"]
+    r.cycle()
+    self.assertTrue(r.cc.latActive)
+    for _ in range(3):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertEqual(r.cc.enabled, cruise)
+      self.assertFalse(r.sd.mads.enabled)
+
+  @parameterized.expand([(False, True), (True, True), (True, False)])
+  def test_missing_pair_equal_stamps(self, angle, cruise):
+    r, t, _ = self.command_loop(angle, cruise, 1.)
+    sm = r.card.sm
+    sp = sm["carControlSP"].as_builder()
+    sp.params = []
+    sm.data["carControlSP"] = sp.as_reader()
+    sm.logMonoTime["carControlSP"] = sm.logMonoTime["carControl"]
+    for t.speed in (1., 5., 15.):
+      r.cycle()
+      self.assertEqual(steering(t), OFF)
+      self.assertEqual(r.cc.enabled, cruise)
+      self.assertFalse(r.sd.mads.enabled)
 
   @parameterized.expand(["steering", "cruise", "hold", "one_stop"])
   def test_stopped_pause(self, phase):

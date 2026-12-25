@@ -599,7 +599,7 @@ class TestRivianAdmission(OpenpilotTestCase):
     self.assertTrue(moving_in_drive(cs, r.CP))
     cs.vEgo = math.nextafter(floor, 0.)
     self.assertFalse(moving_in_drive(cs, r.CP))
-    for kph, expected in ((8.04, False), (8.05, True)):
+    for kph, expected in ((8.04, False), (8.05, False), (8.06, True)):
       r = Rig(kit=True)
       r.truck.speed = kph * CV.KPH_TO_MS
       for _ in range(20):

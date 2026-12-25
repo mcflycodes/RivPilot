@@ -15,7 +15,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.livedelay.helpers import get_lat_delay
 from openpilot.sunnypilot.modeld_v2.modeld_base import ModelStateBase
-from openpilot.selfdrive.car.rivian_steering import NATIVE_CUTOFF, STEERING_PAIR
+from openpilot.selfdrive.car.rivian_steering import NATIVE_CUTOFF, STEERING_PAIR, SteeringHistory
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.sunnypilot.selfdrive.controls.lib.blinker_pause_lateral import BlinkerPauseLateral
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import LaneCenteringController
@@ -43,7 +43,7 @@ class ControlsExt(ModelStateBase):
     self.lat_active = False
     self.rivian_command_time = 0
     self.rivian_cutoff = False
-    self.rivian_previous_time = 0
+    self.rivian_history = SteeringHistory()
     self._lead_frame = -1
     self._leads: tuple[dict, dict] = ({}, {})
 
@@ -174,13 +174,9 @@ class ControlsExt(ModelStateBase):
       stamp = self.rivian_command_time
       # Preserve other extensions, including binary data. Consume the proof
       # once, even if an extension reuses a builder or run_ext is called twice.
-      if stamp or any(p.key in (NATIVE_CUTOFF, STEERING_PAIR) for p in CC_SP.params):
+      proof = self.rivian_history.params(stamp, self.rivian_cutoff, sm.logMonoTime["carState"])
+      if proof or any(p.key in (NATIVE_CUTOFF, STEERING_PAIR) for p in CC_SP.params):
         params = [p.to_dict() for p in CC_SP.params if p.key not in (NATIVE_CUTOFF, STEERING_PAIR)]
-        if stamp:
-          params.append({"key": STEERING_PAIR, "type": "bytes", "value": stamp.to_bytes(8) + self.rivian_previous_time.to_bytes(8)})
-          if self.rivian_cutoff:
-            params.append({"key": NATIVE_CUTOFF, "type": "time", "value": stamp.to_bytes(8)})
-        CC_SP.params = params
-      self.rivian_previous_time = stamp
+        CC_SP.params = params + proof
       self.rivian_command_time = 0
     self.publish_ext(CC_SP, sm, pm)
