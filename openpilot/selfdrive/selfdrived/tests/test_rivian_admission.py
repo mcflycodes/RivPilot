@@ -417,6 +417,111 @@ class TestRivianAdmission(OpenpilotTestCase):
         self.assertEqual(bool(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"]), mode == 0)
         self.assertFalse(t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
 
+  @parameterized.expand([(kit, detent, phase, hold) for kit in (False, True) for detent in (1, 2)
+                         for phase in range(10) for hold in (0, 1, 5)])
+  def test_brake_cancel_first_request(self, kit, detent, phase, hold):
+    # 10 Hz reports and heartbeats against 100 Hz CAN. A short tap can fit between reports.
+    r = Rig(1, kit=kit)
+    t = r.truck
+
+    def step():
+      r.step(fresh=r.sm.frame % 10 == phase)
+
+    t.stalk = 1
+    step()
+    t.stalk = 0
+    for _ in range(12):
+      step()
+    self.assertTrue(r.mads.active and t.safety.get_controls_allowed_lateral())
+    t.brake = True
+    for _ in range(4):
+      step()
+      self.assertTrue(r.mads.enabled and not r.mads.active)
+    t.stalk = detent
+    step()
+    self.assert_idle(r)
+    t.stalk = 0
+    # Let Panda receive the disengaged heartbeat before brake release.
+    for _ in range(12):
+      step()
+      self.assert_idle(r)
+    t.brake = False
+    cruise = hold == 0
+    for _ in range(12 if cruise else 63):
+      step()
+      self.assert_idle(r)
+      self.assertFalse(t.safety.get_controls_allowed_lateral())
+    self.assertFalse(r.sm["pandaStates"][0].controlsAllowedLateral)
+
+    t.stalk = 3 if cruise else 1
+    for _ in range(hold or 1):
+      step()
+      self.assertFalse(r.enabled or r.mads.enabled)
+    t.stalk, t.acc = 0, cruise
+    for _ in range(22):
+      step()
+      self.assertTrue(t.safety.get_controls_allowed_lateral())
+      self.assertEqual((r.enabled, r.mads.active), (cruise, True))
+      self.assertFalse(r.events.has(E.controlsMismatch))
+    self.assertTrue(r.admission.lat.active and t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    self.assertEqual(r.admission.long.active, cruise)
+    if kit:
+      self.assertEqual(t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"], cruise)
+
+  @parameterized.expand([False, True])
+  def test_brake_stop_invalidates_only_that_pause(self, kit):
+    r = Rig(1, kit=kit)
+    t = r.truck
+    r.cruise()
+    for _ in range(4):
+      r.step()
+    for t.speed in (0., 0., 15.):
+      r.step()
+      self.assertTrue(r.enabled and r.mads.active)
+    t.acc = False
+    for minimum in (1., 0., 1.):
+      t.brake = True
+      for t.speed in (minimum, 1., 4., 15.):
+        r.step()
+        self.assertTrue(r.mads.enabled and not r.mads.active)
+        self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      t.brake = False
+      r.step()
+      self.assertTrue(t.safety.get_controls_allowed_lateral())
+      for _ in range(12):
+        r.step()
+        if minimum == 0.:
+          self.assert_idle(r)
+      if minimum == 0.:
+        r.tap()
+        for _ in range(4):
+          r.step()
+      self.assertTrue(r.mads.active and t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertFalse(r.enabled)
+
+  @parameterized.expand(["denied", "no_report", "lost"])
+  def test_brake_pause_lost_permission(self, reason):
+    r = Rig(1, kit=True)
+    r.cruise()
+    for _ in range(4):
+      r.step()
+    t = r.truck
+    t.brake, t.acc = True, False
+    for _ in range(4):
+      r.step()
+    self.assertTrue(r.mads.enabled and not r.mads.active)
+    t.brake = False
+    for _ in range(25):
+      r.step(fresh=False)
+      self.assertTrue(r.mads.enabled and not r.mads.active)
+      self.assertFalse(t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    r.step(fresh=reason != "no_report", allowed=reason != "denied", loss=reason == "lost")
+    self.assertTrue(r.events.has(E.controlsMismatch))
+    self.assert_idle(r)
+    for _ in range(12):
+      r.step()
+      self.assert_idle(r)
+
   def test_gesture_during_pending_pause_cancels(self):
     r = Rig(1)
     r.tap()
@@ -601,12 +706,14 @@ class RivianControlLoop(OpenpilotTestCase):
       sm.valid[service] = msg.valid
       sm.logMonoTime[service] = msg.logMonoTime
 
-  def cycle(self, stale=None, first=None, age=CONTROL_AGE_NS, frozen=None, panda_age=0):
+  def cycle(self, stale=None, first=None, age=CONTROL_AGE_NS, frozen=None, panda_age=0, panda_updated=True):
     self.t.frame += 1
     now = 10_000_000_000 + self.t.frame * DT_NS
-    self.card.sm.frame = self.sd.sm.frame = self.sd.sm.recv_frame["pandaStates"] = self.t.frame
-    self.sd.sm.updated["pandaStates"] = True
-    self.sd.sm.logMonoTime["pandaStates"] = now - panda_age
+    self.card.sm.frame = self.sd.sm.frame = self.t.frame
+    self.sd.sm.updated["pandaStates"] = panda_updated
+    if panda_updated:
+      self.sd.sm.recv_frame["pandaStates"] = self.t.frame
+      self.sd.sm.logMonoTime["pandaStates"] = now - panda_age
     with patch("time.monotonic", return_value=now / 1e9), patch("time.monotonic_ns", return_value=now), \
          patch("time.clock_gettime_ns", return_value=now):
       raw = can_list_to_can_capnp(self.t.bus_frames())
@@ -912,6 +1019,67 @@ class TestRivianBrakePause(RivianControlLoop):
     for self.t.speed in (0., 0., 5., 15.):
       self.cycle()
       self.check_off()
+
+  @parameterized.expand([False, True])
+  def test_brake_stop_then_moving_release(self, cruise):
+    self.pause(cruise)
+    for self.t.speed in (0., 1., 3., 0., *[i / 10 for i in range(51)]):
+      self.cycle()
+      self.check_paused()
+    self.assertTrue(moving_in_drive(self.sd.CS_prev, self.t.CP))
+    self.t.brake = False
+    self.cycle()
+    self.check_off()
+    self.assertEqual(self.messages["selfdriveState"].selfdriveState.alertText1, "RivPilot Off")
+    for _ in range(12):
+      self.cycle()
+      self.check_off()
+    assert self.controls.rivian_session is not None
+    self.assertFalse(self.sd.mads.enabled or self.controls.rivian_session.paused or self.card.admission.pause_time)
+    self.assertIsNone(self.card.admission.cancel_time)
+    self.t.speed = 15.
+    self.cycle()
+    self.engage(cruise)
+
+  @parameterized.expand([False, True])
+  def test_brake_cancel_then_permission_mismatch(self, cruise):
+    self.pause(True)
+    self.t.speed, self.t.stalk = 0., 2
+    self.cycle()
+    self.check_off()
+    self.assertEqual(self.messages["selfdriveState"].selfdriveState.alertText1, "RivPilot Off")
+    self.t.stalk, self.t.speed = 0, 15.
+    panda = self.sd.sm["pandaStates"][0]
+    panda.controlsAllowedLateral = False
+    for _ in range(76):
+      self.cycle()
+      self.check_off()
+    self.t.brake = False
+    for _ in range(4):
+      self.cycle()
+      self.check_off()
+    # The new request supplies native permission between publications.
+    self.t.stalk = 3 if cruise else 1
+    self.cycle(panda_updated=False)
+    self.t.stalk, self.t.acc = 0, cruise
+    self.cycle(panda_updated=False)
+    self.assertEqual(self.status, "engaged" if cruise else "lat_only")
+    panda.controlsAllowedLateral = True
+    for _ in range(4):
+      self.cycle()
+    self.assertTrue(self.cc.latActive and self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    panda.controlsAllowedLateral = False
+    self.cycle()
+    self.assertTrue(self.sd.mads.active)
+    self.cycle()
+    self.assertTrue(self.sd.events.has(E.controlsMismatch))
+    self.assertFalse(self.sd.mads.enabled or self.sd.enabled or self.cc.latActive or self.cc.longActive)
+    self.assertEqual(self.cc.cruiseControl.cancel, cruise)
+    for _ in range(5):
+      self.cycle()
+      self.assertFalse(self.t.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+      self.assertFalse(self.t.sent_values("ACM_longitudinalRequest")["ACM_longInterfaceEnable"])
+      self.assertEqual(self.card.CC_prev.cruiseControl.cancel, cruise)
 
   def check_paused(self):
     self.assertEqual(self.status, "override", self.sd.events.names)

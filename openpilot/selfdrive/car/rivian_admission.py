@@ -67,6 +67,7 @@ class RivianAdmission:
     self.cancel_time: int | None = None
     self.pause_time = 0
     self.pause_seen = False
+    self.pause_stopped = False
     self.release_time = 0
 
   def revoke(self):
@@ -76,7 +77,7 @@ class RivianAdmission:
     self.long.clear()
     self.lat.clear()
     self.pause_time = self.release_time = 0
-    self.pause_seen = False
+    self.pause_seen = self.pause_stopped = False
 
   def update(self, CS, now: int, ready: bool, can_packets, can_now: int):
     # One timestamp per pandad event, shared by every frame inside it. Reject a
@@ -151,10 +152,13 @@ class RivianAdmission:
         self.revoke()
 
     if self.pause_time:
+      # Keep the paused indication under brake, but rolling again cannot undo a stop.
+      self.pause_stopped |= CS.standstill or speed == 0.
       # No other gesture, ambiguous batch, fault or new ACC edge can be part of a brake-only pause.
       neutral = not pt.vl["VDM_AdasSts"]["VDM_UserAdasRequest"] and (not stalk or contiguous)
       if (not valid or not neutral or len(brakes) > 1 or (cruise and not self.cruise) or
-          CS.steerFaultTemporary or CS.steerFaultPermanent or (brake and self.release_time) or (not brake and not self.moving)):
+          CS.steerFaultTemporary or CS.steerFaultPermanent or (brake and self.release_time) or
+          (not brake and (self.pause_stopped or not self.moving))):
         self.revoke()
       elif not brake and not self.release_time:
         self.release_time = now

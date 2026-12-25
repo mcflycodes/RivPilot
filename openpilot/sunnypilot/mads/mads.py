@@ -14,7 +14,7 @@ from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
 from openpilot.selfdrive.car.rivian_admission import moving_in_drive
-from openpilot.selfdrive.selfdrived.events import ET
+from openpilot.selfdrive.selfdrived.events import ET, Priority
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON, rivian_angle
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -42,7 +42,6 @@ class ModularAssistiveDrivingSystem:
     self.car_state_fresh = False
     self.rivian_entry = False
     self.brake_pause = False
-    self.awaiting_brake_grant = False
     self.release_time = 0
     self.panda_uptime = 0
     self.resume_confirmed = False
@@ -129,6 +128,9 @@ class ModularAssistiveDrivingSystem:
     for i, alert in enumerate(alerts):
       if alert.alert_type == "manualSteeringRequired/userDisable":
         notice = copy(alert)
+        # Match the silent pause alert so the newer off notice wins even on a short pause.
+        if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE:
+          notice.priority = Priority.MID
         notice.event_type = "rivianOff"
         notice.alert_text_1 = "RivPilot Off"
         notice.alert_text_2 = "Cruise and Steering Off"
@@ -184,7 +186,7 @@ class ModularAssistiveDrivingSystem:
       self.events.remove(EventName.buttonEnable)
       self.selfdrive.state_machine.state = log.SelfdriveState.OpenpilotState.disabled
       self.state_machine.state = State.disabled
-      self.enabled = self.active = self.brake_pause = self.awaiting_brake_grant = False
+      self.enabled = self.active = self.brake_pause = False
       self.selfdrive.enabled_prev = False
       self.lateral_mismatch_counter = 0
       return
@@ -195,11 +197,9 @@ class ModularAssistiveDrivingSystem:
     braking = CS.brakePressed or CS.regenBraking
     resuming = self.state_machine.state == State.paused and not braking
     self.resume_confirmed = False
-    if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and self.enabled and braking:
-      self.awaiting_brake_grant = True
-      if self.active:
-        self.brake_pause = True
-        self.release_time = 0
+    if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE and self.active and braking:
+      self.brake_pause = True
+      self.release_time = 0
     if self.brake_pause:
       if not braking and not self.release_time:
         self.release_time = self.selfdrive.last_car_state_time
@@ -216,13 +216,11 @@ class ModularAssistiveDrivingSystem:
         elif resuming and sm.updated["pandaStates"] and sm.logMonoTime["pandaStates"] > self.release_time:
           self.resume_confirmed = ps.controlsAllowedLateral
           lost |= not self.resume_confirmed
-      if (not braking and not self.rivian_entry) or (braking and self.release_time):
+      # A simultaneous cancel already carries the visible off notice.
+      if not self.events_sp.has(EventNameSP.manualSteeringRequired) and ((not braking and not self.rivian_entry) or (braking and self.release_time)):
         self.events_sp.add(EventNameSP.lkasDisable)
-    # Even after an interrupted pause, retain the existing fresh-grant requirement for a new request.
-    if self.awaiting_brake_grant and not braking and self.car_state_fresh and not missing and sm.updated["pandaStates"]:
-      if pandas[0].controlsAllowedLateral and not pandas[0].heartbeatLost and (not self.brake_pause or self.resume_confirmed):
-        self.awaiting_brake_grant = False
-    if self.brake_pause or self.awaiting_brake_grant:
+      # A post-release report authorizes only this pause. After cancel, a new
+      # stalk gesture can establish its own permission between Panda reports.
       self.events.remove(EventName.pcmEnable)
       self.rivian_entry = False
     if not missing:
