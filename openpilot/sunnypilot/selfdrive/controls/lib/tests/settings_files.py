@@ -137,11 +137,26 @@ def put_link(params, key: str, to: str) -> None:
   os.symlink(to, os.path.join(values_folder(params), key))
 
 
+def as_stored(key: str, value) -> bytes | None:
+  """One of lane centering's seven own settings as the store writes it: its switch as 1 or 0, a number as its
+  text. None, for one that is not stored, is no file. A value that is not of the setting's own type is written
+  as something the store makes no value of."""
+  if value is None:
+    return None
+  if isinstance(TUNING[key][0], bool):
+    return (b"1" if value else b"0") if isinstance(value, bool) else b"not a switch: " + repr(value).encode()
+  if isinstance(value, bool) or not isinstance(value, (int, float)):
+    return b"not a number: " + repr(value).encode()
+  return str(float(value)).encode()
+
+
 class Switches(dict):
   """The values of a stand-in store. The two switches are kept as files as well, written as the store writes them:
   True as 1, False as 0. Any other value, a 0 or a 1 that is not a bool included, is written as something no read
   can take for either. Lane centering's switch set to True is stored as a parked choice, with its record beside
-  it, and set to anything else with none. The record and the hold are kept as files too when set by name."""
+  it, and set to anything else with none. The record and the hold are kept as files too when set by name, and so
+  is each of lane centering's seven own settings (as_stored): lane centering is selected only as the whole
+  configuration, read from those files with the switch."""
   def __init__(self, params, values):
     super().__init__()
     self._params = params
@@ -155,6 +170,8 @@ class Switches(dict):
         put_file(self._params, CHOICE_KEY, b"1" if value is True else None)
     elif key in (CHOICE_KEY, HOLD_KEY):
       put_file(self._params, key, None if value is None else b"1" if value is True else b"0" if value is False else bytes(value))
+    elif key in TUNING:
+      put_file(self._params, key, as_stored(key, value))
 
   def update(self, *args, **kwargs):
     for key, value in dict(*args, **kwargs).items():
@@ -163,16 +180,25 @@ class Switches(dict):
 
 class SwitchFiles:
   """What a stand-in store needs for the two switches to be read from it: a folder of values with the store's own
-  lock file beside it, and the declared defaults."""
+  lock file beside it, and the declared defaults. Lane centering's seven own settings are files in it too, as
+  every start leaves them in the real store: each at its declared default unless `values` names it."""
   folder: tempfile.TemporaryDirectory
   values: Switches
 
   def keep(self, values: dict, unreadable=()) -> None:
     self.folder = tempfile.TemporaryDirectory()
     os.mkdir(os.path.join(self.folder.name, "d"))
+    for key, (default, _value, _held) in TUNING.items():
+      if key not in values:
+        put_file(self, key, as_stored(key, default))
     self.values = Switches(self, values)
     for key in unreadable:
       put_folder(self, key)
+
+  def cpp2python(self, key, held: bytes):
+    """One of lane centering's own settings made from its bytes, as the store makes it: a switch on for exactly 1,
+    a number from its text. Raises for text that is no number."""
+    return held == b"1" if isinstance(TUNING[key][0], bool) else float(held)
 
   def get_param_path(self, key=""):
     return os.path.join(self.folder.name, "d", key)

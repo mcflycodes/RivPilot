@@ -38,7 +38,7 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import (CENTER_E
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY, CommandHistory, LaneCorrection, publish_command, stamp_command
 from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold, leave, publish_as_a_build_with_blendful, put_file, put_folder, \
-                                                                             record_choice, store_centering, store_switch
+                                                                             record_choice, store_centering, store_switch, store_tuning
 
 SERVICES = ('lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState', 'extrinsicsCalibration',
             'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput', 'driverMonitoringState',
@@ -162,6 +162,7 @@ def make_controls(rivian=True, angle=True, statements=True, started=True, **sett
       store_centering(params, value)
     else:
       params.put(key, value, block=True)
+  store_tuning(params)  # as every start leaves them: lane centering is selected only beside all seven of its own settings
   if rivian:
     truck = Truck(angle=angle, check_safety=False)
     CP, CP_SP = truck.CP, truck.CP_SP
@@ -856,25 +857,63 @@ class TestControlsdLaneCentering(OpenpilotTestCase):
       assert 0.0 <= controls.lane_centering.correction <= cap
 
   def test_settings_that_are_not_finite_numbers_read_as_the_defaults(self):
-    # The store keeps a NaN or an infinity as written. The controller reads each as the setting's default, and
-    # steers exactly as it does on the defaults.
+    # The store keeps a NaN or an infinity as written. The controller reads each as the setting's default. Stored
+    # like that, a setting is no value that can be used, and lane centering is not selected beside it: it steers
+    # exactly as it does with lane centering off, and not on a default in that setting's place.
     floats = [key for key in PARAM_KEYS if isinstance(Params().get_default_value(key), float)]
     assert len(floats) == 6
-    reference, sm = make_controls(LaneCenteringEnabled=True)
+    defaults = tuple(Params().get_default_value(key) for key in ("LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
+                                                                 "LaneCenteringDeadband", "LaneCenteringSingleLineEdgeDist",
+                                                                 "LaneCenteringSingleLineLaneDist"))
+    declared = {key: Params().get_default_value(key) for key in floats}
+    reference, sm = make_controls(LaneCenteringEnabled=True, **declared)
     set_model(sm, path_y=-0.3, command=0.0002)
     expected = run(reference)
     assert expected[-1] > 0.0002
+    without, sm = make_controls(LaneCenteringEnabled=False)
+    set_model(sm, path_y=-0.3, command=0.0002)
+    uncorrected = run(without)
+    assert uncorrected != expected and without.lane_centering.correction == 0.0
     for value in (math.nan, math.inf, -math.inf):
-      with self.subTest(value=value):
-        controls, sm = make_controls(LaneCenteringEnabled=True, **dict.fromkeys(floats, value))
-        for key in floats:
-          stored = Params().get(key)
-          assert stored == value or (math.isnan(stored) and math.isnan(value)), "the store really holds it"
+      for spoiled in (floats, *([key] for key in floats)):
+        with self.subTest(value=value, spoiled=spoiled):
+          # all of them, or one of them beside the others at their defaults
+          controls, sm = make_controls(LaneCenteringEnabled=True, **{**declared, **dict.fromkeys(spoiled, value)})
+          for key in floats:
+            stored = Params().get(key)
+            if key in spoiled:
+              assert stored == value or (math.isnan(stored) and math.isnan(value)), "the store really holds it"
+            else:
+              assert stored == declared[key]
+          lc = controls.lane_centering
+          assert (lc.offset, lc.e2e_authority, lc.gain, lc.deadband, lc.edge_line_distance, lc.lane_line_distance) == defaults
+          assert not lc.enabled
+          set_model(sm, path_y=-0.3, command=0.0002)
+          out = run(controls)
+          assert all(math.isfinite(c) for c in out)
+          assert out == uncorrected and lc.correction == 0.0
+
+    # One that reaches the controller's own read all the same, changed after the selection was read beside all
+    # seven, reads as the setting's default, and lane centering steers exactly as it does on the defaults.
+    class ReadAs:
+      """The store, with each of `values` read through it as that value."""
+      def __init__(self, params, values):
+        self.params, self.values = params, values
+
+      def get(self, key, *args, **kwargs):
+        return self.values[key] if key in self.values else self.params.get(key, *args, **kwargs)
+
+      def __getattr__(self, name):
+        return getattr(self.params, name)
+
+    for value in (math.nan, math.inf, -math.inf):
+      with self.subTest(read_as=value):
+        controls, sm = make_controls(LaneCenteringEnabled=True, **declared)
         lc = controls.lane_centering
-        assert (lc.offset, lc.e2e_authority, lc.gain, lc.deadband, lc.edge_line_distance, lc.lane_line_distance) == \
-               tuple(Params().get_default_value(key) for key in ("LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
-                                                                 "LaneCenteringDeadband", "LaneCenteringSingleLineEdgeDist",
-                                                                 "LaneCenteringSingleLineLaneDist"))
+        assert lc.enabled
+        lc.params = ReadAs(lc.params, dict.fromkeys(floats, value))
+        lc.get_params()
+        assert lc.enabled and (lc.offset, lc.e2e_authority, lc.gain, lc.deadband, lc.edge_line_distance, lc.lane_line_distance) == defaults
         set_model(sm, path_y=-0.3, command=0.0002)
         out = run(controls)
         assert all(math.isfinite(c) for c in out)

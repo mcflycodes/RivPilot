@@ -36,6 +36,17 @@ def landed():
   assert lane_correction.presses.wait(20), "a press was never dealt with"
 
 
+def shown_by_a_frame_that_read_the_store() -> bool:
+  """Whether the screen shows lane centering on, by a frame that read the store. A frame that finds the store busy
+  shows the pair read last, and here that is the one from before the press: the remote settings service stores
+  its count of saves straight after the switch, from a process of its own."""
+  lane_correction._shown = (None, None)
+  deadline = time.monotonic() + 10.0
+  while lane_correction.pair() == (None, None) and time.monotonic() < deadline:
+    time.sleep(0.001)
+  return lane_correction.stored_on()
+
+
 REAL_DEVICE = lane_correction.device
 
 
@@ -75,12 +86,12 @@ class Asked:
       return read(params, keys, wait)
 
     def reading(params=None, wait=0.0):
-      # the pair, the record of the parked choice and the hold, in one read: what a frame and turning it on ask for
+      # the pair, the record of the parked choice and the hold, in one read
       self.of_the_store.append((threading.current_thread().name, "read", wait))
       return whole(params, wait)
 
     def configuration(params, wait=0.0):
-      # the same with lane centering's seven own settings, in one read: what turning it on asks for
+      # the same with lane centering's seven own settings, in one read: what a frame and turning it on ask for
       self.of_the_store.append((threading.current_thread().name, "read", wait))
       return all_of_it(params, wait)
 
@@ -102,8 +113,8 @@ class Asked:
         self.storing -= 1
 
     self.patchers = [patch.object(core, "read_switches", read_switches), patch.object(core, "selection_lock", selection_lock),
-                     patch.object(core, "reading", reading), patch.object(lane_correction, "reading", reading),
-                     patch.object(core, "configuration", configuration),
+                     patch.object(core, "reading", reading), patch.object(core, "configuration", configuration),
+                     patch.object(lane_correction, "configuration", configuration),
                      patch.object(Params, "put_bool", put), patch.object(lane_correction, "store", one_press)]
     for patcher in self.patchers:
       patcher.start()
@@ -143,17 +154,19 @@ def press_on_a_screen(contending, barrier, results):
   with reaching_turn_on(lane_correction, contending) as contended, held_before_writing(barrier) as together:
     lane_correction.press(True)
     landed()
-    shown = lane_correction.stored_on()
+    shown = shown_by_a_frame_that_read_the_store()
   results.put(("screen", shown, ui_state.params.get(CENTERING), list(together), list(contended)))
 
 
 def remote_write(contending, barrier, results):
-  """A process of its own, as the remote settings service is: a save that turns lane centering on, held the same way."""
+  """A process of its own, as the remote settings service is: a save that turns lane centering on, held the same way.
+  It takes its turn for everything the request holds of lane centering, here the switch alone, before it comes
+  to turn_on: it is met where it asks for that turn, so that either of the two may be the one to get it."""
   from openpilot.sunnypilot.sunnylink import parked_only
   from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
   with patch.object(sunnylinkd, "device_state", lambda: (False, 0.0)), \
        patch.object(sunnylinkd, "device_started", lambda: False), \
-       reaching_turn_on(parked_only, contending) as contended, held_before_writing(barrier) as together:
+       reaching_turn_on(parked_only, contending, "selection_lock") as contended, held_before_writing(barrier) as together:
     try:
       sunnylinkd.saveParams({CENTERING: base64.b64encode(b"1").decode()})
       saved = True
@@ -184,12 +197,13 @@ class held_before_writing:
 
 
 class reaching_turn_on:
-  """Proves a worker reached its real turn_on, before the selection lock can make it lose without a store write."""
-  def __init__(self, module, barrier):
-    self.module, self.barrier, self.reached = module, barrier, []
+  """Proves a worker reached its real turn_on, before the selection lock can make it lose without a store write.
+  `at`: where it is met, for a worker that takes its turn before it comes to turn_on: where it asks for that turn."""
+  def __init__(self, module, barrier, at="turn_on"):
+    self.module, self.barrier, self.reached, self.at = module, barrier, [], at
 
   def __enter__(self):
-    real = self.module.turn_on
+    real = getattr(self.module, self.at)
 
     def turn_on(*args, **kwargs):
       try:
@@ -199,7 +213,7 @@ class reaching_turn_on:
         self.reached.append(False)
       return real(*args, **kwargs)
 
-    self.patcher = patch.object(self.module, "turn_on", turn_on)
+    self.patcher = patch.object(self.module, self.at, turn_on)
     self.patcher.start()
     return self.reached
 
@@ -451,6 +465,35 @@ class TestLaneCenteringSwitch(Screens):
           from openpilot.sunnypilot.system.params_migration import settle_lane_centering
           with start_environment():
             assert settle_lane_centering(self.params) == core.KEPT
+          screen.press()
+          assert self.file() == b"0" and not screen.shown()
+
+  def test_on_beside_a_setting_of_its_own_that_is_missing_or_cannot_be_used_is_shown_off(self):
+    # review follow-up: steering selected lane centering on a default in place of a setting of its own that was
+    # missing, or stored as no value of it. It does not now, and the screen shows what steering does: off, though
+    # the switch's own file says on beside its record. A press turns nothing on beside that setting. The setting
+    # stored again while parked stores lane centering off first, and a press then turns it on
+    gain = "LaneCenteringGain"
+    for small in (False, True):
+      for contents in (None, b"5.0", b""):
+        with self.subTest(small=small, gain=contents):
+          screen = self.screen(small, None, True)
+          assert screen.shown() and lane_correction.stored_on() and core.selection(self.params) == core.CENTERING
+          put_file(self.params, gain, contents)
+          screen.update()
+          assert not screen.shown() and not lane_correction.stored_on() and lane_correction.pair() == (False, None)
+          assert core.selection(self.params) == core.NONE and core.snapshot(self.params) == (False, None)
+          assert lane_correction.notice() == "" and screen.enabled()
+          screen.press()
+          assert lane_correction.presses.results[-1] == (CENTERING, True, REJECTED) and not screen.shown()
+          assert self.file() == b"1" and self.file(core.CHOICE_KEY) == b"1" and self.file(gain) == contents, "nothing was stored"
+          assert lane_correction.store(self.params, gain, 0.6) == CONFIRMED
+          assert self.file() == b"0" and self.file(core.CHOICE_KEY) is None, "stored off first, as a start would have stored it"
+          screen.update()
+          assert not screen.shown() and core.selection(self.params) == core.NONE
+          screen.press()
+          assert lane_correction.presses.results[-1] == (CENTERING, True, CONFIRMED)
+          assert self.file() == b"1" and screen.shown() and core.selection(self.params) == core.CENTERING
           screen.press()
           assert self.file() == b"0" and not screen.shown()
 

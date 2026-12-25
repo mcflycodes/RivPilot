@@ -22,7 +22,7 @@ from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, HOLD_KEY, RETIRED_KEY, WRITER_WAIT, configuration
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CHOICE_KEY, HOLD_KEY, RETIRED_KEY, WRITER_WAIT, configuration, selection_lock
 from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, RemoteWriteRefused, backed_up, hold_sent, \
                                                        lane_centering_sent, named_twice, retired_sent, schema_rules, sent_bytes, switch_sent, \
                                                        verified_restore, write_guarded
@@ -34,6 +34,7 @@ class NamedValues(list):
 
 
 DEVICE_STATE_WAIT = 2.0  # s, the longest a restore waits for a first device state of its own. It is sent twice a second
+READINGS_TRIED = 2  # how many times a backup being made asks for one reading of lane centering's whole configuration
 
 
 class OperationType(Enum):
@@ -90,17 +91,25 @@ class BackupManagerSP:
     the store: the switch, the record and its seven own settings as they were held together. The settings are
     collected one at a time below, and another writer may change one and turn lane centering on in between.
     Held off, or on in the switch alone, or beside settings that are not whole, or anything that cannot be told,
-    it goes in as off and held, with no record (parked_only.backed_up)."""
+    it goes in as off and held, with no record (parked_only.backed_up). Its seven settings go in from that one
+    reading in every case, on or off. The reading is made in a writer's turn (lane_correction.Turn), so it is
+    never one from the middle of another writer's changes: a backup being put back stores all it holds of lane
+    centering in one turn. Where no turn or no reading can be had, the backup holds none of the seven."""
     config_data = {}
     params_to_backup = [k.decode('utf-8') for k in self.params.all_keys(ParamKeyFlag.BACKUP)]
     for param in params_to_backup:
       value = get_param_as_byte(param)
       if value is not None:
         config_data[param] = base64.b64encode(value).decode('utf-8')
-    try:
-      held = configuration(self.params, WRITER_WAIT)
-    except Exception:
-      held = None  # what cannot be read is not backed up as a choice
+    held = None
+    for _ in range(READINGS_TRIED):
+      try:
+        with selection_lock(self.params):
+          held = configuration(self.params, WRITER_WAIT)
+      except Exception:
+        held = None  # what cannot be read is not backed up as a choice
+      if held is not None:
+        break
     return backed_up(config_data, held)
 
   def _get_metadata_value(self, metadata_list, key, default_value=None):

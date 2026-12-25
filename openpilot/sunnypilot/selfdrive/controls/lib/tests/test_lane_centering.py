@@ -71,6 +71,13 @@ class FakeParams(SwitchFiles):
     return self.values[key]
 
 
+def _read_as(params, key, value):
+  """That setting as the controller's own read of it meets it, with the file the store holds left as it is: one
+  that changed after the selection was read beside all seven. A setting stored as a value that cannot be used is
+  another matter: with it lane centering is not selected at all."""
+  dict.__setitem__(params.values, key, value)
+
+
 def _path(y, y_std=0.1):
   return SimpleNamespace(x=XS.copy(), y=np.full_like(XS, float(y)), yStd=np.full_like(XS, float(y_std)))
 
@@ -594,8 +601,22 @@ class TestLaneCentering(unittest.TestCase):
     # An out of range value must not let the nudge exceed MAX_RAW_CORRECTION
     controller = _controller(gain=99.0)
     assert controller.gain == MAX_GAIN
+    # stored like that, lane centering is not selected in the first place: nothing is added at all
+    assert not controller.enabled
     _, output = _converge(_model(left=-1.0, right=2.6, path_std=0.9), gain=99.0, frames=600, speed=6.0)
-    assert abs(output) <= MAX_RAW_CORRECTION + 1e-12
+    assert output == 0.0
+    # and one that reaches the controller's own read all the same is held to the ceiling, and steers as the ceiling does
+    outputs = []
+    for gain in (99.0, MAX_GAIN):
+      params = FakeParams()
+      _read_as(params, "LaneCenteringGain", gain)
+      controller = LaneCenteringController(params)
+      controller.get_params()
+      assert controller.enabled and controller.gain == MAX_GAIN
+      for _ in range(600):
+        output = _update(controller, _model(left=-1.0, right=2.6, path_std=0.9), speed=6.0)
+      outputs.append(output)
+    assert outputs[0] == outputs[1] != 0.0 and abs(outputs[0]) <= MAX_RAW_CORRECTION + 1e-12
 
   def test_deadband_sets_how_much_of_the_error_is_acted_on(self):
     # 20 cm off the middle. A 4 cm deadband leaves 16 cm to act on, a 10 cm one leaves 10 cm.
@@ -1388,18 +1409,33 @@ class TestLaneCentering(unittest.TestCase):
   @parameterized.expand(itertools.product(FLOAT_SETTINGS, NON_FINITE))
   def test_non_finite_setting_reads_as_its_default(self, key, value):
     attribute, default = FLOAT_SETTINGS[key]
+    # Stored like that, the setting is no value that can be used: lane centering is not selected beside it, and
+    # adds nothing in either mode. It is not steered with on a default in that setting's place
     params = FakeParams(single_line=True)
     params.values[key] = value
     controller = LaneCenteringController(params)
     controller.get_params()
-    assert getattr(controller, attribute) == default
+    assert getattr(controller, attribute) == default and not controller.enabled
+    for model in (_model(**OFF_CENTER), _model(model_y=0.4), _one_line(1, near=1.0), _one_line(2, near=1.0)):
+      for _ in range(50):
+        assert _update(controller, model) == 0.0 and controller.correction == 0.0 and not controller.active
+      controller.reset()
+    # One that reaches the controller's own read all the same reads as its default
+    params = FakeParams(single_line=True)
+    _read_as(params, key, value)
+    controller = LaneCenteringController(params)
+    controller.get_params()
+    assert getattr(controller, attribute) == default and controller.enabled
     # and it steers exactly as it does on the defaults, in both modes
     for model in (_model(**OFF_CENTER), _model(model_y=0.4), _one_line(1, near=1.0), _one_line(2, near=1.0)):
       reference = LaneCenteringController(FakeParams(single_line=True))
       reference.get_params()
+      steered = False
       for _ in range(50):
         out = _update(controller, model)
         assert math.isfinite(out) and out == _update(reference, model)
+        steered = steered or out != 0.0
+      assert steered, "the defaults add something here: what is compared is not nothing with nothing"
       controller.reset()
 
   @parameterized.expand(itertools.product(FLOAT_SETTINGS, [None, "junk", b"", [1.0]]))

@@ -559,7 +559,10 @@ class TestTurningItOn(OpenpilotTestCase):
           source = f.read()
         for call in re.findall(r"(?<!def )(?<![\w.])turn_on\(([^()\n]+)\)", source):
           callers.append(name)
-          assert [part.strip() for part in call.split(",")] == ["params", "parked"], f"{name}: turn_on({call})"
+          # the check, in its place, and nothing in its place but the check. A request or a backup being put back
+          # hands over, after it, the settings it stored for lane centering to come on with, and its own turn
+          more = ["intended", "within=turn"] if name == "parked_only.py" else []
+          assert [part.strip() for part in call.split(",")] == ["params", "parked", *more], f"{name}: turn_on({call})"
     assert sorted(callers) == ["lane_correction.py", "parked_only.py"], callers
 
   def test_it_is_not_stored_on_while_held_off_and_only_a_start_lifts_that(self):

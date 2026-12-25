@@ -16,9 +16,11 @@ Policy adapted from AdventurePilot PR #27 (Geomglot) and RivPilot PR #103 (see A
 from __future__ import annotations
 
 import base64
+import contextlib
 import functools
 import gzip
 import json
+import math
 import operator
 import re
 import time
@@ -34,7 +36,8 @@ from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEY
                                                                         TUNING_RANGES, tuning_usable
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CHOICE_KEY, CONFIRMED, HOLD_KEY, REJECTED, RETIRED_KEY, \
-                                                                         UNCONFIRMED, Configuration, Reading, store_value, turn_off, turn_on
+                                                                         UNCONFIRMED, WRITER_WAIT, Configuration, Outcome, Reading, Turn, \
+                                                                         configuration, selection_lock, store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -452,6 +455,20 @@ def _chosen_whole(held: Configuration | None) -> dict[str, Any] | None:
     return None
 
 
+def _as_read_together(held: Configuration | None) -> dict[str, Any]:
+  """Those of lane centering's seven own settings that one reading of the store held as a value of the
+  setting's own type, by name: a switch as a plain on or off, a number as a finite one, whatever its range.
+  Nothing where there is no such reading."""
+  try:
+    if not isinstance(held, Configuration) or not isinstance(held.read, Reading):
+      return {}
+    each = held.each if isinstance(held.each, dict) else held.own if isinstance(held.own, dict) else {}
+    return {key: each[key] for key in LANE_CENTERING_TUNING_KEYS if key in each and
+            (type(each[key]) is bool if key not in TUNING_RANGES else type(each[key]) is float and math.isfinite(each[key]))}
+  except Exception:
+    return {}
+
+
 def backed_up(config: dict[str, str], held: Configuration | None) -> dict[str, str]:
   """What a backup being made holds of lane centering, given everything else it holds (`config`, each value as
   base64 text, as it was collected setting by setting) and one reading of the whole of lane centering's
@@ -466,7 +483,11 @@ def backed_up(config: dict[str, str], held: Configuration | None) -> dict[str, s
   nobody made, and be put back as one.
 
   Anywhere else the backup holds no record, whatever the store holds under that name, and a switch that is in
-  the backup is in it as off. Where the switch does not plainly read as off, or lane centering is held off, or
+  the backup is in it as off. Its seven own settings are in it from that one reading there as well, each one
+  the reading held as a value of its own type, and none as it was collected: collected one at a time, they
+  could come from before and after another writer's change, off or on. One the reading did not hold that way is
+  not in the backup, and none of them is where there was no reading at all. Where the switch does not plainly
+  read as off, or lane centering is held off, or
   the store could not be read, the backup also holds the hold, as on, and the switch as off even where no value
   was collected for it: a switch stored on without its record, one beside a leftover that is on or cannot be
   read, one that cannot be read itself, one held off by the store or by this start, and one that is on beside
@@ -477,6 +498,8 @@ def backed_up(config: dict[str, str], held: Configuration | None) -> dict[str, s
   own = _chosen_whole(held)
   if own is not None:
     return {**made, **{key: _as_sent(value) for key, value in own.items()}, CENTERING_KEY: _SENT_ON, CHOICE_KEY: _SENT_ON}
+  made = {**{key: value for key, value in made.items() if key not in LANE_CENTERING_TUNING_KEYS},
+          **{key: _as_sent(value) for key, value in _as_read_together(held).items()}}
   read = held.read if isinstance(held, Configuration) and isinstance(held.read, Reading) else None  # anything else is not known
   if read is None or read.held is not False or read.switch is not False:
     return {**made, CENTERING_KEY: _SENT_OFF, HOLD_KEY: _SENT_ON}
@@ -521,6 +544,19 @@ def verified_restore(items: dict[str, Any], retired: bool | None, source: str, c
   return {**items, CENTERING_KEY: False}
 
 
+def _off_before_its_settings(params, parked: Callable[[], bool], turn: Turn) -> Outcome:
+  """Lane centering stored off, in the turn of a request that turns it on with settings of its own, before the
+  first of those is stored. CONFIRMED without a write where its switch already reads as off: there is nothing on
+  for those settings to change under. Otherwise what lane_correction.turn_off makes of it."""
+  try:
+    held = configuration(params, WRITER_WAIT)
+  except Exception:
+    held = None
+  if held is not None and held.read.switch is False:
+    return CONFIRMED
+  return turn_off(params, parked, within=turn)
+
+
 def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
                   started: Callable[[], bool | None] = _no_started, unconfirmed: list[str] | None = None,
                   device: Callable[[], tuple[bool, float] | None] | None = None, retired: bool | None = None) -> None:
@@ -535,9 +571,20 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
   PARKED_EVIDENCE_KEYS (lane centering's switch and its seven own settings) are stored the same way by every
   caller and on every car: the drive state checked last of all and straight before the write, and the setting
   counted as saved only once it has been read back from the store as the bytes written. The switch is turned on
-  by lane_correction.turn_on alone, under the lock a settings screen takes for the same thing, with what an
+  by lane_correction.turn_on alone, in the turn a settings screen takes for the same thing, with what an
   earlier build left in the store read as out of the way first, and it is written after everything else in the
-  request, so it is not on beside settings of its own that did not land. turn_on is handed this function's own
+  request, so it is not on beside settings of its own that did not land.
+
+  All a request holds of them is stored in one turn (lane_correction.Turn), from the first of them to the last,
+  so no other writer stores one of them, or turns lane centering on, in between. Where the request turns lane
+  centering on and holds settings of its own, it comes on with exactly those: lane centering is stored off
+  before the first of them, where it does not already read as off, so that a request that stops part way, or a
+  device that loses power, leaves it off and not on beside some of them, and turn_on is told the values, turns
+  it on only where each is stored as that value, and keeps it on only where all seven still read as they did
+  (`intended`). Where the request turns it off, that is stored before the first of its own settings, for the
+  same reason. A request that holds settings of its own and not the switch stores them one after the other
+  beside a switch it leaves alone. Where no turn can be had, another writer keeping it for longer than a
+  writer waits, nothing of them is stored but off, which waits for no turn. turn_on is handed this function's own
   parked check, which it asks straight before each of its two writes, and it stores the record of the parked
   choice with the switch. That record and the hold (DEVICE_KEPT_KEYS) are never stored from `items`. It is turned
   off by lane_correction.turn_off, and its own settings are stored by lane_correction.store_value, which writes
@@ -567,39 +614,69 @@ def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, sour
       raise RemoteWriteRefused(f"refused, nothing was saved: the request also turns on {RETIRED_KEY}, which is no longer part of " +
                                "RivPilot. Turn Lane Centering on by itself, while parked")
     items = {**{k: v for k, v in items.items() if k != CENTERING_KEY}, CENTERING_KEY: items[CENTERING_KEY]}
-  for key, value in items.items():
-    def parked(key=key) -> bool:
-      # the stored record and what the writer was told first, the writer's own device state last
-      return not _refused_now([key], params, rules, started) and (not _needs_parked_evidence(key) or _device_parked(device, started))
+  own = [key for key in items if key in PARKED_EVIDENCE_KEYS and key != CENTERING_KEY]
+  if own and items.get(CENTERING_KEY) is False and list(items).index(CENTERING_KEY) > list(items).index(own[0]):
+    # off before the first of its own settings: a request that stops part way leaves it off, not on beside some of them
+    off_first: dict[str, Any] = {}
+    for name, held in items.items():
+      if name == own[0]:
+        off_first[CENTERING_KEY] = False
+      if name != CENTERING_KEY:
+        off_first[name] = held
+    items = off_first
+  lane = [key for key in items if key in PARKED_EVIDENCE_KEYS]
+  turning_on = bool(own) and items.get(CENTERING_KEY) is True
+  intended = {key: items[key] for key in own} if turning_on else None  # what it comes on with, or not at all
+  with contextlib.ExitStack() as turns:
+    turn: Turn | None = None  # the one turn everything the request holds of lane centering is stored in
+    for key, value in items.items():
+      def parked(key=key) -> bool:
+        # the stored record and what the writer was told first, the writer's own device state last
+        return not _refused_now([key], params, rules, started) and (not _needs_parked_evidence(key) or _device_parked(device, started))
 
-    if not parked():
-      cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
-      saved = ", ".join(written) or "nothing"
-      raise _stopped(key, saved, params, rules, started)
-    if key in PARKED_EVIDENCE_KEYS:
-      # The store does not say when a write failed, so none is counted as saved until its actual value has been
-      # read back. The switch goes on through turn_on and off through turn_off: nothing else stores it
-      if key != CENTERING_KEY:
-        outcome = store_value(params, key, value, parked)
-      elif value is True:
-        outcome = turn_on(params, parked)
-      elif value is False:
-        outcome = turn_off(params, parked)
-      else:  # neither on nor off: not something to store in a switch
-        outcome = REJECTED
-      if outcome == CONFIRMED:
-        written.append(key)
-        continue
-      saved = ", ".join(written) or "nothing"
-      if outcome == UNCONFIRMED:
-        _not_confirmed(source, key, saved, unconfirmed)
       if not parked():
         cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
+        saved = ", ".join(written) or "nothing"
         raise _stopped(key, saved, params, rules, started)
-      cloudlog.error(f"{source}.parked_only: {key} was not stored, stopped before it")
-      raise RemoteWriteRefused(f"not saved: {key} could not be stored; saved: {saved}; not saved from {key} on")
-    try:
-      params.put(key, value, block=True)
-      written.append(key)
-    except Exception as e:
-      cloudlog.error(f"{source}.exception {key}: {e}")
+      if key in PARKED_EVIDENCE_KEYS:
+        # The store does not say when a write failed, so none is counted as saved until its actual value has been
+        # read back. The switch goes on through turn_on and off through turn_off: nothing else stores it
+        stored_off = CONFIRMED
+        if key == lane[0]:
+          try:
+            turn = turns.enter_context(selection_lock(params))
+          except Exception:
+            turn = None  # another writer has it, for longer than a writer waits
+          if turn is not None and turning_on:
+            stored_off = _off_before_its_settings(params, parked, turn)
+        if stored_off != CONFIRMED:
+          outcome, failed = stored_off, CENTERING_KEY
+        elif turn is None and not (key == CENTERING_KEY and value is False):
+          outcome, failed = REJECTED, key
+        elif key != CENTERING_KEY:
+          outcome, failed = store_value(params, key, value, parked, within=turn), key
+        elif value is True:
+          outcome, failed = turn_on(params, parked, intended, within=turn), key
+        elif value is False:
+          outcome, failed = turn_off(params, parked, within=turn), key
+        else:  # neither on nor off: not something to store in a switch
+          outcome, failed = REJECTED, key
+        if key == lane[-1]:
+          turns.close()  # the turn ends with the last of them, whatever became of it
+          turn = None
+        if outcome == CONFIRMED:
+          written.append(key)
+          continue
+        saved = ", ".join(written) or "nothing"
+        if outcome == UNCONFIRMED:
+          _not_confirmed(source, failed, saved, unconfirmed)
+        if not parked():
+          cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
+          raise _stopped(key, saved, params, rules, started)
+        cloudlog.error(f"{source}.parked_only: {failed} was not stored, stopped before " + ("it" if failed == key else key))
+        raise RemoteWriteRefused(f"not saved: {failed} could not be stored; saved: {saved}; not saved from {key} on")
+      try:
+        params.put(key, value, block=True)
+        written.append(key)
+      except Exception as e:
+        cloudlog.error(f"{source}.exception {key}: {e}")

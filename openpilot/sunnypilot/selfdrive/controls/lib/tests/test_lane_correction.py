@@ -145,6 +145,7 @@ class TestSettings(OpenpilotTestCase):
     leave(params, True)
     assert stored(params) == (True, False) and selection(params) == NONE and not centering_selected(params) and not held_off(params)
     # Both stored on, where an earlier build ran neither: neither here. Nothing is rewritten to settle it by a read
+    store_tuning(params)  # as every start leaves them: lane centering is on in a pair only beside all seven of its own settings
     store_centering(params, True)
     assert stored(params) == (True, True) and selection(params) == NONE and held_off(params) and not centering_selected(params)
     assert raw(params, RETIRED_KEY) == b"1" and raw(params, CENTERING_KEY) == b"1"
@@ -309,7 +310,9 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
   through a store that still has the setting, is a writer like any other to a read."""
 
   def _store(self, retired, centering):
-    store_pair(Params(), retired, centering)
+    params = Params()
+    store_tuning(params)  # as every start leaves them: lane centering is on in a pair only beside all seven of its own settings
+    store_pair(params, retired, centering)
 
   def test_four_writes_inside_one_read_select_nothing_that_was_never_stored(self):
     # Both off. The leftover is read as off. Both are turned on. Lane centering is read as on. Both are turned off
@@ -506,6 +509,9 @@ class TestSettingsAtOneMoment(OpenpilotTestCase):
 
       def get_param_path(self, key=""):
         return params.get_param_path(key)
+
+      def cpp2python(self, key, held):  # lane centering's own settings are read beside the pair, as the store makes them
+        return params.cpp2python(key, held)
 
       def get_default_value(self, key):
         if isinstance(self.declares, Exception):

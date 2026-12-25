@@ -6,7 +6,8 @@ Lane centering is chosen while parked. It is on only where it was turned on: a p
 a screen stores it on, and nothing else in this build does for the screen. A switch that is on can always be
 turned off, while parked. The switch shows on only for a stored on that has the record of such a choice beside
 it (lane_correction.CHOICE_KEY in the controls library): a switch stored on without it, as an earlier build's
-default left it, is not running and shows as off.
+default left it, is not running and shows as off. So does one that is on beside its record with a setting of its
+own missing or not usable: the steering process does not select it either, and the next start stores it off.
 
 An earlier build had a second switch, Blendful, and this build has none. Where the file that build stored it in
 is still in the settings store and does not say off, lane centering is not running and cannot be turned on: with
@@ -40,8 +41,8 @@ from typing import Any
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS, tuning_value
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device  # noqa: F401
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, UNCONFIRMED, Outcome, reading, store_value, stored_now, \
-                                                                         turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, UNCONFIRMED, Outcome, configuration, store_value, \
+                                                                         stored_now, turn_off, turn_on
 
 LEFTOVER = "A setting an earlier build left is still stored, so Lane Centering is not running and cannot be turned on. " + \
            "Restart the device while parked, then turn it on."
@@ -59,13 +60,14 @@ def is_rivian() -> bool:
 
 def pair() -> tuple[bool | None, bool | None]:
   """What an earlier build left and lane centering, as stored, for the screen to show, read without waiting.
-  Lane centering is on only for its switch stored on as a parked choice with nothing holding it off
-  (lane_correction.Reading.pair). While something is being stored the pair read last is shown. One that cannot
-  be read is None, which shows as off and allows nothing."""
+  Lane centering is on only for its switch stored on as a parked choice with nothing holding it off and all
+  seven of its own settings usable, read at the same moment: what the steering process selects
+  (lane_correction.Configuration.pair). While something is being stored the pair read last is shown. One that
+  cannot be read is None, which shows as off and allows nothing."""
   global _shown, _held
-  read = reading(ui_state.params)
-  if read is not None:
-    _shown, _held = read.pair, read.held
+  held = configuration(ui_state.params)
+  if held is not None:
+    _shown, _held = held.pair, held.read.held
   return _shown
 
 
@@ -207,7 +209,7 @@ class Presses:
 def store(params, key: str, state: Any) -> Outcome:
   """One press, stored: on the presses' thread, whichever way the switch was pressed. Parked is asked last of all
   and straight before the write (parked_now). Turning lane centering on goes through turn_on, the one thing that
-  stores it on: under the lock a remote write takes for the same thing, with what an earlier build left read as
+  stores it on: in the turn a remote write takes for the same thing, with what an earlier build left read as
   out of the way and all seven of lane centering's own settings read as usable first, which may wait, and parked
   asked after it. What became of the write, as turn_on and turn_off tell it: confirmed only when the value was
   read back from the store. One of lane centering's own settings is stored as the value it was pressed to,

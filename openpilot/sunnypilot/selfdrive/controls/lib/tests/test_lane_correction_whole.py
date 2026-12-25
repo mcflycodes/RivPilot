@@ -270,11 +270,13 @@ class TestTheWholeOfItAtOneMoment(OpenpilotTestCase):
 
   def test_what_it_gives(self):
     held = configuration(self.params)
-    assert held == Configuration(Reading(False, False, False, False), ALL_SEVEN) and held.whole and not held.chosen
+    assert held == Configuration(Reading(False, False, False, False), ALL_SEVEN, ALL_SEVEN) and held.whole and not held.chosen
+    assert held.pair == (False, False)
     assert {key: type(value) for key, value in ALL_SEVEN.items()} == {key: bool if key == SWITCH_AMONG_THEM else float for key in TUNING}
     store_pair(self.params, False, True)
     held = configuration(self.params)
-    assert held == Configuration(Reading(False, True, True, False), ALL_SEVEN) and held.whole and held.chosen
+    assert held == Configuration(Reading(False, True, True, False), ALL_SEVEN, ALL_SEVEN) and held.whole and held.chosen
+    assert held.pair == (False, True)
     # what a start keeps on is exactly what it calls chosen
     assert settle_at_start(self.params, TUNING_KEYS, tuning_usable) == KEPT
     for spoil, restore in ((lambda: hold(self.params, True), lambda: hold(self.params, None)),
@@ -296,7 +298,11 @@ class TestTheWholeOfItAtOneMoment(OpenpilotTestCase):
           put_file(self.params, key, contents)
           held = configuration(self.params)
           assert held is not None and held.own is None and not held.whole and not held.chosen
-          assert held.read == Reading(False, True, True, False), "what a steering process reads does not look at them"
+          assert held.read == Reading(False, True, True, False), "the four are as they were stored"
+          # and the pair every reader acts on, the steering process among them, is not on with them: nor is it off
+          assert held.pair == (False, None) and lane_correction.snapshot(self.params) == (False, None)
+          others = {name: value for name, value in ALL_SEVEN.items() if name != key}
+          assert held.each is not None and {name: value for name, value in held.each.items() if name != key} == others, "the other six, read with it"
           put_file(self.params, key, TUNING[key][2])
     put_folder(self.params, GAIN)
     assert not whole_choice(self.params), "something in a setting's place that is no file"
@@ -353,9 +359,10 @@ class TestTheWholeOfItAtOneMoment(OpenpilotTestCase):
       writers[0].join(20)
       assert done.is_set() and not writers[0].is_alive()
     assert waited == [False], "the writer stored nothing while it was being read"
-    assert first == Configuration(Reading(False, False, False, False), ALL_SEVEN), "all of it as before that writer"
+    assert first == Configuration(Reading(False, False, False, False), ALL_SEVEN, ALL_SEVEN), "all of it as before that writer"
     after = configuration(self.params)
-    assert after == Configuration(Reading(False, True, True, False), {**ALL_SEVEN, GAIN: 0.8}) and after.chosen, "and then all of it as after"
+    as_stored_after = {**ALL_SEVEN, GAIN: 0.8}
+    assert after == Configuration(Reading(False, True, True, False), as_stored_after, as_stored_after) and after.chosen, "and then all of it as after"
 
 
 class TestItsOwnSettingsCompleteNoChoice(OpenpilotTestCase):
