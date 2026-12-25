@@ -226,7 +226,7 @@
               "key": "LaneCenteringEnabled",
               "widget": "toggle",
               "title": "Lane Centering",
-              "description": "Keep the car in the middle of the painted lane instead of wherever the driving model chooses to sit. Only acts when both lane lines are clearly visible (unless One-Line Mode is on), and steps aside for lane changes, turn signals and the driver's own steering. Only one of Lane Centering and Blendful can be on. With both on, neither runs, and the device refuses to turn one on while the other is on.",
+              "description": "Keep the car in the middle of the painted lane instead of wherever the driving model chooses to sit. Only acts when both lane lines are clearly visible (unless One-Line Mode is on), and steps aside for lane changes, turn signals and the driver's own steering. Off until it is turned on, while parked.",
               "details": "Corrections are deliberately small and are smoothed in over about half a second, so this should read as the car\nsitting straighter rather than as active steering. Whenever the lane lines become unreliable, a lane change starts,\na turn signal comes on or the driver steers, the correction fades away rather than being dropped in one go. One-Line\nMode is the exception: what it adds is taken away at once. It corrects to either side equally and is not a fixed trim.",
               "visibility": [
                 {
@@ -2284,21 +2284,8 @@
         {
           "id": "model_behavior",
           "title": "Model Behavior",
-          "description": "Lane desire, Blendful lane centering, and lead-vehicle awareness tuning",
+          "description": "Lane desire and lead-vehicle awareness tuning",
           "items": [
-            {
-              "key": "Blendful",
-              "widget": "toggle",
-              "title": "Blendful (Alpha)",
-              "description": "Adds a gentle nudge toward lane center on top of the model's own steering, stronger when lane lines are clear. Yields around obstacles. Not available with the Default model. On a Rivian only one of Blendful and Lane Centering can be on, and they can only be changed while parked. With both on, neither runs.",
-              "enablement": [
-                {
-                  "type": "capability",
-                  "field": "custom_model_active",
-                  "equals": true
-                }
-              ]
-            },
             {
               "key": "LaneTurnDesire",
               "widget": "toggle",

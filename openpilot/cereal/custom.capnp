@@ -468,6 +468,8 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
   laneTurnDirection @0 :TurnDirection;
   leftLaneChangeEdgeBlock @1 :Bool;
   rightLaneChangeEdgeBlock @2 :Bool;
+  # @3 to @9: Blendful's telemetry in builds that had it. Kept so that their logs still read. RivPilot has no
+  # Blendful and never sets them
   blendfulCurvature @3 :Float32;
   blendfulTrust @4 :Float32;
   modelCurvature @5 :Float32;
@@ -496,8 +498,8 @@ struct ModelDataV2SP @0xa1680744031fdb2d {
 
     enum LaneCorrection {
       unknown @0;   # nothing said: an older build, or a message that never arrived
-      none @1;      # this model process has never run Blendful, so nothing of it is in the command
-      blendful @2;  # this model process has run Blendful: its correction, or what its smoothing kept of one
+      none @1;      # the command holds nothing beside the model's own steering
+      blendful @2;  # said by builds that had Blendful, of a command that held some of it. Never said by this one
     }
   }
 }

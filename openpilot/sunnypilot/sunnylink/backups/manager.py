@@ -21,7 +21,9 @@ from openpilot.common.version import get_version
 from openpilot.cereal import messaging, custom
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.backups.utils import decrypt_compressed_data, encrypt_compressed_data, SnakeCaseEncoder
-from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, schema_rules, write_guarded
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
+from openpilot.sunnypilot.sunnylink.parked_only import DeviceStateSeen, PARKED_EVIDENCE_KEYS, retired_value, schema_rules, verified_restore, \
+                                                       write_guarded
 from openpilot.sunnypilot.sunnylink.utils import get_param_as_byte, decode_param_from_base64_encoded_string
 
 
@@ -200,7 +202,17 @@ class BackupManagerSP:
 
     to_restore: dict[str, Any] = {}
     skipped_count = 0
+    retired: bool | None = None  # what the backup holds for the Blendful switch of an earlier build
     for param, encoded_value in config_data.items():
+      if param.lower() == RETIRED_KEY.lower():
+        # Not a setting of this build: never put back. Read only to judge lane centering in the same backup
+        try:
+          retired = retired_value(base64.b64decode(encoded_value))
+        except Exception:
+          retired = retired_value(encoded_value)
+        skipped_count += 1
+        cloudlog.info(f"Skipped restoring param {param}: not a setting of this version")
+        continue
       # Find real param name (with correct casing)
       if (real_param := backupable_by_lower.get(param.lower())) is not None:
         # decode every value first, so that only the drive-state check sits between it and its write
@@ -215,10 +227,12 @@ class BackupManagerSP:
     # This process only runs offroad, but a restore that overlaps the start of a drive must not change parked-only
     # settings: refuse the whole restore before anything is written, and stop if a drive starts part way.
     restored: list[str] = []
-    # Lane centering's own settings and both lane correction switches are put back only on a device state of this
-    # restore's own that is valid, fresh and says no drive has started: the stored parked record still reads parked
-    # at the start of a drive. A new subscriber has none until the next one is sent, twice a second, so it is
-    # waited for first.
+    # Lane centering comes back on only as the whole configuration the backup holds for it, and never beside a
+    # Blendful that the same backup holds on: otherwise its switch is put back off (verified_restore).
+    to_restore = verified_restore(to_restore, retired, "backup_manager.restore")
+    # Lane centering's switch and its own settings are put back only on a device state of this restore's own that
+    # is valid, fresh and says no drive has started: the stored parked record still reads parked at the start of a
+    # drive. A new subscriber has none until the next one is sent, twice a second, so it is waited for first.
     device = None
     if any(key in PARKED_EVIDENCE_KEYS for key in to_restore):
       device = DeviceStateSeen()

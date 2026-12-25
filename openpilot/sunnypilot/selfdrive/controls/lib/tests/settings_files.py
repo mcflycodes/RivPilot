@@ -1,6 +1,7 @@
-"""For tests: stand-ins for the settings store whose Blendful and lane centering switches are real files, since
-lane_correction reads the two from their files and not through the store, and ways to put a real store's files
-into the states a read has to tell apart."""
+"""For tests: stand-ins for the settings store whose lane centering switch, and the Blendful switch an earlier
+build left, are real files, since lane_correction reads the two from their files and not through the store, and
+ways to put a real store's files into the states a read has to tell apart. And what the model process of a build
+that had Blendful said with a command, which nothing in this build says."""
 import contextlib
 import fcntl
 import os
@@ -10,9 +11,21 @@ import threading
 import time
 
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CENTERING_KEY, KEYS
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, KEYS, RETIRED_KEY, LaneCorrection, stamp_command
 
-DEFAULTS = {BLENDFUL_KEY: False, CENTERING_KEY: False}  # as declared in common/params_keys.h: neither is on until it is turned on
+DEFAULTS = {CENTERING_KEY: False}  # as declared in common/params_keys.h. The store declares nothing for the leftover
+
+
+def publish_as_a_build_with_blendful(pm, model_v2_send, sp_send) -> None:
+  """A command as the model process of a build that had Blendful published one that held some of it: the message
+  named, the statement sent and logged first, and the statement saying Blendful. Nothing in this build says that."""
+  log_mono_time = int(model_v2_send.logMonoTime)
+  stamp_command(sp_send.modelDataV2SP, model_v2_send.modelV2, log_mono_time)
+  sp_send.modelDataV2SP.command.laneCorrection = LaneCorrection.blendful
+  if sp_send.logMonoTime >= log_mono_time:
+    sp_send.logMonoTime = max(log_mono_time - 1, 0)
+  pm.send('modelDataV2SP', sp_send)
+  pm.send('modelV2', model_v2_send)
 
 
 def values_folder(params) -> str:
@@ -31,6 +44,31 @@ def put_file(params, key: str, contents: bytes | None) -> None:
   with open(path + ".new", "wb") as f:
     f.write(contents)
   os.replace(path + ".new", path)
+
+
+def leave(params, value: bool | bytes | None) -> None:
+  """What an earlier build left of its Blendful switch: a file this build's store has no setting for, with those
+  contents (True as 1, False as 0, None for no file). Put there as that build's store put it, holding the
+  store's own lock, so that a read in progress does not see it change."""
+  with store_busy(params):
+    put_file(params, RETIRED_KEY, value if value is None or isinstance(value, bytes) else b"1" if value else b"0")
+
+
+def store_pair(params, retired: bool | bytes | None, centering: bool | None) -> None:
+  """The pair as stored: the leftover as an earlier build stored it, lane centering's switch through the store."""
+  leave(params, retired)
+  if centering is None:
+    params.remove(CENTERING_KEY)
+  else:
+    params.put_bool(CENTERING_KEY, centering, block=True)
+
+
+def store_switch(params, key: str, value: bool) -> None:
+  """One of the pair, stored under the store's own lock by whoever stores it."""
+  if key == RETIRED_KEY:
+    leave(params, value)
+  else:
+    params.put_bool(key, value, block=True)
 
 
 def put_folder(params, key: str) -> None:

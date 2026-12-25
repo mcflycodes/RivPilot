@@ -54,12 +54,12 @@ XS = np.linspace(0.0, 150.0, 154)
 
 class FakeParams(SwitchFiles):
   """Stands in for Params. Only the two kinds of read the controller makes are supported, and they
-  return the same types the real store does: a bool for a BOOL key, a float for a FLOAT key. The two switches,
-  lane centering and Blendful, are read from their files as the controller reads them: setting either in
-  `values` writes its file."""
+  return the same types the real store does: a bool for a BOOL key, a float for a FLOAT key. Lane centering's
+  switch, and the Blendful switch an earlier build may have left in the store (`left`), are read from their files
+  as the controller reads them: setting either in `values` writes its file."""
   def __init__(self, enabled=True, offset=0.0, authority=1.0, gain=DEFAULT_GAIN, deadband=CENTER_ERROR_DEADBAND,
-               single_line=False, edge_dist=SINGLE_LINE_DEFAULT_DISTANCE, lane_dist=SINGLE_LINE_DEFAULT_DISTANCE, blendful=False):
-    self.keep({"LaneCenteringEnabled": bool(enabled), "Blendful": blendful, "LaneCenteringOffset": float(offset),
+               single_line=False, edge_dist=SINGLE_LINE_DEFAULT_DISTANCE, lane_dist=SINGLE_LINE_DEFAULT_DISTANCE, left=False):
+    self.keep({"LaneCenteringEnabled": bool(enabled), "Blendful": left, "LaneCenteringOffset": float(offset),
                "LaneCenteringE2EAuthority": float(authority), "LaneCenteringGain": float(gain),
                "LaneCenteringDeadband": float(deadband), "LaneCenteringSingleLine": bool(single_line),
                "LaneCenteringSingleLineEdgeDist": float(edge_dist), "LaneCenteringSingleLineLaneDist": float(lane_dist)})
@@ -809,7 +809,7 @@ class TestLaneCentering(unittest.TestCase):
     assert _update(controller, _model(left=-1.5, right=2.1)) == 0.0
 
   def test_param_keys_are_the_settings_read(self):
-    # and Blendful, read only to tell whether the settings select lane centering: lane_correction.py
+    # and what an earlier build left of its Blendful switch, read only to keep lane centering off beside it: lane_correction.py
     assert set(PARAM_KEYS) | {"Blendful"} == set(FakeParams().values)
 
   # --- review follow-ups: the hold-off under every other reason to stand aside, the curve cap on the correction
@@ -1559,7 +1559,7 @@ class TestLaneCentering(unittest.TestCase):
 
   def test_settings_that_select_neither_plainly_take_the_correction_away_at_once(self):
     # 30 m/s and 0.30 m off the middle: an established correction of about a third of a m/s^2. When the settings
-    # are then read as both on, as Blendful on, or cannot be read, none of it is left on the next frame. Fading it,
+    # are then read as on beside a leftover Blendful switch that is on, or cannot be read, none of it is left on the next frame. Fading it,
     # as for a reason to stand aside, would still be adding most of it a tenth of a second later
     speed = 30.0
     model = _model(model_y=-0.3, path_std=0.9)
@@ -1573,16 +1573,16 @@ class TestLaneCentering(unittest.TestCase):
       return controller, correction
 
     cases = {
-      "both on": {"Blendful": True},
-      "Blendful on, lane centering off": {"Blendful": True, "LaneCenteringEnabled": False},
-      "Blendful not a plain on or off": {"Blendful": None},
+      "on beside a leftover Blendful that is on": {"Blendful": True},
+      "leftover Blendful on, lane centering off": {"Blendful": True, "LaneCenteringEnabled": False},
+      "leftover Blendful not a plain on or off": {"Blendful": None},
       "lane centering not a plain on or off": {"LaneCenteringEnabled": 11},
-      "Blendful not a plain on or off, lane centering off": {"Blendful": "0", "LaneCenteringEnabled": False},
-      "Blendful unreadable": ("Blendful",),
+      "leftover Blendful not a plain on or off, lane centering off": {"Blendful": "0", "LaneCenteringEnabled": False},
+      "leftover Blendful unreadable": ("Blendful",),
       "lane centering unreadable": ("LaneCenteringEnabled",),
       "neither readable": ("Blendful", "LaneCenteringEnabled"),
-      "Blendful empty": {"Blendful": b""},
-      "Blendful with a line end": {"Blendful": b"0\n"},
+      "leftover Blendful empty": {"Blendful": b""},
+      "leftover Blendful with a line end": {"Blendful": b"0\n"},
       "lane centering empty": {"LaneCenteringEnabled": b""},
       "lane centering said in words": {"LaneCenteringEnabled": b"true"},
     }
@@ -1618,7 +1618,7 @@ class TestLaneCentering(unittest.TestCase):
         first = _update(controller, model, speed=speed)
         assert controller.active and 0.0 < first * speed ** 2 < 0.02
 
-    # Lane centering turned off with Blendful off is the driver's plain choice, and is still eased out
+    # Lane centering turned off, with no leftover in the way, is the driver's plain choice, and is still eased out
     controller, settled = established()
     controller.params.values["LaneCenteringEnabled"] = False
     controller.get_params()
@@ -1683,7 +1683,7 @@ class TestLaneCentering(unittest.TestCase):
     assert controller.enabled and controller._selection.owed == 0
 
   def test_a_store_that_stays_busy_selects_nothing_after_a_second(self):
-    # The settings were changed to both on, and the store cannot be read at the refresh or for the second after it.
+    # A leftover Blendful switch turned up on beside it, and the store cannot be read at the refresh or for the second after it.
     # The pair read last stands for that second at most. Then nothing is selected, and what was being added is
     # taken away at once: no fade. The wait after the driver steers is armed and counted all the while
     model = _model(**OFF_CENTER)
@@ -1706,7 +1706,7 @@ class TestLaneCentering(unittest.TestCase):
           _update(controller, model)
           assert controller.steer_hold_frames == HOLD - 1
         assert time.monotonic() - start < 1.0, "none of it waited for the store"
-        # the first frame the store can be read on: both on runs neither, lane centering alone waits out the driver
+        # the first frame the store can be read on: on beside a leftover that is on, nothing runs. Lane centering alone waits out the driver
         output = _update(controller, model)
         assert controller._selection.owed == 0 and controller.enabled == (not changed)
         assert output == 0.0 and not controller.active
@@ -1717,7 +1717,7 @@ class TestLaneCentering(unittest.TestCase):
           assert controller.active and 0.0 < first < 0.05 * _update(undisturbed, model), "and builds up again from nothing"
 
   def test_a_change_read_after_a_busy_refresh_is_acted_on_at_once(self):
-    # The store was busy at the refresh and is readable three frames later, with both switches now on: what was
+    # The store was busy at the refresh and is readable three frames later, with a leftover now on beside it: what was
     # being added goes on that frame, all of it. Plainly off, it is eased out as always
     model = _model(**OFF_CENTER)
     for changed, plain in (({"Blendful": True}, False), ({"Blendful": None}, False), ({"LaneCenteringEnabled": False}, True)):
@@ -1900,25 +1900,25 @@ class TestLaneCentering(unittest.TestCase):
         assert _update(controller, model) == 0.0 and controller.correction == 0.0 and not controller.active
 
   def test_a_switch_never_stored_is_off(self):
-    # A file that is not there, in a folder of values that was opened: off, for both switches. So a store that
+    # A file that is not there, in a folder of values that was opened: off, for the switch and for the leftover. So a store that
     # holds neither selects nothing, and lane centering runs only where its own file holds exactly 1 beside a
-    # Blendful that is off, stored so or never stored
-    for blendful, centering, selects in ((None, None, False), (b"0", None, False), (b"1", None, False), (b"", None, False),
+    # leftover Blendful switch that is off, stored so or not there
+    for left, centering, selects in ((None, None, False), (b"0", None, False), (b"1", None, False), (b"", None, False),
                                          (None, b"0", False), (None, b"", False), (None, b"2", False), (None, b"1\n", False),
                                          (None, b"1", True), (b"0", b"1", True), (b"1", b"1", False), (b"", b"1", False)):
       params = FakeParams()
-      put_file(params, "Blendful", blendful)
+      put_file(params, "Blendful", left)
       put_file(params, "LaneCenteringEnabled", centering)
       controller = LaneCenteringController(params)
-      assert controller.enabled is selects, (blendful, centering)
+      assert controller.enabled is selects, (left, centering)
       controller.get_params()  # and the same at every refresh of the settings
-      assert controller.enabled is selects, (blendful, centering)
+      assert controller.enabled is selects, (left, centering)
 
     # whatever default is declared for it, and where none is: never stored is not on
     for declared in (True, False, None, b"1", 1):
       class Declares(FakeParams):
         def get_default_value(self, key, declared=declared):
-          return False if key == "Blendful" else declared
+          return declared
 
       params = Declares()
       put_file(params, "LaneCenteringEnabled", None)

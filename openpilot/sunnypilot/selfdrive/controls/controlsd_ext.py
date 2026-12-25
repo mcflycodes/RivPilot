@@ -88,11 +88,11 @@ class ControlsExt(ModelStateBase):
     """Everything controlsd applies between selecting the command and steering to it: lane centering, then
     the curvature limits. The correction goes in before clip_curvature, so the jerk, lateral acceleration and
     curvature limits bound the sum, and everything downstream (the car port and the panda) sees one command.
-    Lane centering is added only to a command the model process has said holds nothing of Blendful, naming the
-    very message it was read from: `command_log_mono_time` is that modelV2 event's log time. Any other is
+    Lane centering is added only to a command the model process has said holds nothing beside the model's own
+    steering, naming the very message it was read from: `command_log_mono_time` is that modelV2 event's log time. Any other is
     treated like a frame with no valid model: nothing is added and what was being added is dropped at once.
     The driver-steering hold-off still runs on such a frame, as on any other."""
-    centering_valid = model_valid and self.command_proofs.free_of_blendful(model_v2, command_log_mono_time)
+    centering_valid = model_valid and self.command_proofs.says_none(model_v2, command_log_mono_time)
     target = shaped_target(command, self.lane_centering, model_v2, CS, lat_active, centering_valid)
     return clip_curvature(CS.vEgo, prev_curvature, target, roll)
 

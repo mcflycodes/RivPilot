@@ -5,6 +5,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import base64
+import gzip
 import json
 import os
 import threading
@@ -14,10 +15,12 @@ from unittest import mock
 from opendbc.car.structs import car
 
 from openpilot.cereal import custom
-from openpilot.common.params import Params
+from openpilot.common.params import Params, UnknownKeyName
 from openpilot.sunnypilot.sunnylink.athena import sunnylinkd
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, put_file, put_folder, store_busy, values_folder
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
+from openpilot.sunnypilot.selfdrive.controls.lib.tests.settings_files import hold_store, leave, put_file, put_folder, store_pair, \
+                                                                             values_folder
 from openpilot.sunnypilot.sunnylink.parked_only import DeviceRuleInputs, RemoteWriteRefused
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.system.athena import rpc
@@ -320,9 +323,11 @@ class TestSaveParamsParkedOnly(OpenpilotTestCase):
     assert self.params.get("ParamsVersion") == 8
 
 
-class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
-  """saveParams on the real store and save path: on a Rivian only one of Blendful and lane centering can be on, they
-  change only while parked, and a remote write does not turn the other one off for the driver."""
+class TestSaveParamsLaneCenteringSwitch(OpenpilotTestCase):
+  """saveParams on the real store and save path. Lane centering's switch changes only while parked, on every car. It
+  is turned on by lane_correction.turn_on alone, never beside what an earlier build's Blendful switch left in the
+  store, and never by a request that names Blendful as on. Nothing is ever stored for Blendful: this build has no
+  such setting."""
 
   def setup_method(self):
     self.params = Params()
@@ -337,115 +342,190 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     if this_drive:
       self.params.put("CarParams", car.CarParams.new_message(brand=brand).to_bytes(), block=True)
 
-  def _store(self, blendful, centering):
-    self.params.put_bool("Blendful", blendful, block=True)
-    self.params.put_bool("LaneCenteringEnabled", centering, block=True)
+  def _store(self, left, centering):
+    store_pair(self.params, left, centering)
 
   def _stored(self):
-    return self.params.get("Blendful", return_default=True), self.params.get("LaneCenteringEnabled", return_default=True)
+    return lane_correction.stored(self.params)
+
+  def _left(self):
+    """What the store holds where an earlier build kept its Blendful switch: the file's bytes, or None for no file."""
+    path = self.params.get_param_path(RETIRED_KEY)
+    if not os.path.lexists(path):
+      return None
+    with open(path, "rb") as f:
+      return f.read()
 
   def _save(self, **values):
     sunnylinkd.saveParams({key: _b64("1" if value else "0") for key, value in values.items()})
 
-  def test_turning_one_on_beside_the_other_is_refused(self):
-    self._car("rivian")
-    for stored, request in (((False, True), {"Blendful": True}), ((True, False), {"LaneCenteringEnabled": True}),
-                            ((False, False), {"Blendful": True, "LaneCenteringEnabled": True}),
-                            ((True, True), {"Blendful": True}), ((True, True), {"LaneCenteringEnabled": True})):
-      with self.subTest(stored=stored, request=request):
-        self._store(*stored)
-        self.params.remove("ParamsVersion")
-        with self.assertRaisesRegex(RemoteWriteRefused, "only one of Blendful and Lane Centering"):
-          self._save(**request)
-        assert self._stored() == stored, "nothing saved, and the other one not turned off"
-        assert self.params.get("ParamsVersion") is None
+  def _version(self):
+    return self.params.get("ParamsVersion") or 0
 
-  def test_lane_centering_never_stored_is_off(self):
-    # A device that never stored lane centering, or whose stored value a build without the setting deleted, has
-    # it off. Blendful is saved beside it like beside one stored off, and nothing stores lane centering for that
-    self._car("rivian")
-    self.params.remove("LaneCenteringEnabled")
-    self.params.put_bool("Blendful", False, block=True)
-    self._save(Blendful=True)
-    assert self.params.get("Blendful") is True and self.params.get("LaneCenteringEnabled") is None
-    assert lane_correction.stored(self.params) == (True, False) and lane_correction.selection(self.params) == lane_correction.BLENDFUL
-    # lane centering is then turned on only by a request that says so, and not beside Blendful
-    with self.assertRaisesRegex(RemoteWriteRefused, "only one of Blendful and Lane Centering"):
-      self._save(LaneCenteringEnabled=True)
-    assert self.params.get("LaneCenteringEnabled") is None
-    self._save(Blendful=False)
-    assert self.params.get("LaneCenteringEnabled") is None and lane_correction.selection(self.params) == lane_correction.NONE
-    # and only while parked: with a drive started nothing is stored
+  def test_the_store_has_no_blendful_setting(self):
+    assert RETIRED_KEY.encode() not in self.params.all_keys()
+    with self.assertRaises(UnknownKeyName):
+      self.params.get(RETIRED_KEY)
+
+  def test_turned_on_and_off_while_parked_on_any_car_with_any_model(self):
+    runners = (None, int(custom.ModelManagerSP.Runner.stock), int(custom.ModelManagerSP.Runner.tinygrad))
+    for brand in ("rivian", "toyota", "mock", None):
+      for runner in runners:
+        with self.subTest(brand=brand, runner=runner):
+          self.params.remove("CarParamsPersistent")
+          if brand is not None:
+            self._car(brand)
+          if runner is None:
+            self.params.remove("ModelRunnerTypeCache")
+          else:
+            self.params.put("ModelRunnerTypeCache", runner, block=True)
+          self._store(None, None)
+          self._save(LaneCenteringEnabled=True)
+          assert self.params.get("LaneCenteringEnabled") is True and self._stored() == (False, True)
+          assert lane_correction.selection(self.params) == lane_correction.CENTERING
+          self._save(LaneCenteringEnabled=False)
+          assert self.params.get("LaneCenteringEnabled") is False and lane_correction.selection(self.params) == lane_correction.NONE
+          assert self._left() is None
+
+  def test_a_request_that_names_blendful_stores_nothing_for_it(self):
+    # A page of an earlier build, still open, sends its Blendful switch. However it spells it, alone or with other
+    # settings, parked or driving: nothing is stored for it, the rest is saved, and nothing is refused for it
+    self._car("rivian", this_drive=True)
+    for said in ("1", "0", "True", "false", "", "2"):
+      for left in (None, b"1"):
+        with self.subTest(said=said, left=left):
+          self._store(left, False)
+          self.params.remove("LongitudinalPersonality")
+          version = self._version()
+          sunnylinkd.saveParams({RETIRED_KEY: _b64(said)})
+          assert self._version() == version, "nothing was saved, so the page is told of no change"
+          sunnylinkd.saveParams({RETIRED_KEY: _b64(said), "LongitudinalPersonality": _b64("2")})
+          assert self.params.get("LongitudinalPersonality") == 2 and self._version() == version + 1
+          assert self._left() == left, "what an earlier build left is neither written nor removed by a request"
+          assert self.params.get("LaneCenteringEnabled") is False
+    # and it is not even decoded as a setting: no value of it reaches the store's own conversion
+    with mock.patch.object(sunnylinkd, "decode_param_from_base64_encoded_string", side_effect=AssertionError("decoded")):
+      sunnylinkd.saveParams({RETIRED_KEY: _b64("1")})
+      sunnylinkd.saveParams({RETIRED_KEY: "not base64 at all"})
+    # while driving too: there is nothing to refuse, since nothing is written
+    self.params.put_bool("IsOffroad", False, block=True)
     self.device[0] = (True, 0.0)
-    with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled"):
+    sunnylinkd.saveParams({RETIRED_KEY: _b64("1")})
+    assert self._left() == b"1"
+
+  def test_a_request_that_turns_it_on_and_names_blendful_as_on_is_refused_whole(self):
+    # Such a request asks for both, and both is what never ran. Nothing of it is saved, on any car
+    for brand in ("rivian", None):
+      self.params.remove("CarParamsPersistent")
+      if brand is not None:
+        self._car(brand)
+      for said in ("1", "True", "", "2", "0\n"):
+        for compression in (False, True):
+          with self.subTest(brand=brand, said=said, compression=compression):
+            self._store(None, False)
+            self.params.remove("LongitudinalPersonality")
+            version = self._version()
+
+            def sent(text, compression=compression):
+              raw = gzip.compress(text.encode()) if compression else text.encode()
+              return base64.b64encode(raw).decode()
+
+            request = {"LongitudinalPersonality": sent("2"), "LaneCenteringEnabled": sent("1"), RETIRED_KEY: sent(said)}
+            for names in (list(request), list(reversed(request))):
+              with self.assertRaisesRegex(RemoteWriteRefused, "refused, nothing was saved: the request also turns on Blendful"):
+                sunnylinkd.saveParams({key: request[key] for key in names}, compression)
+              assert self._stored() == (False, False) and self.params.get("LongitudinalPersonality") is None
+              assert self._version() == version and self._left() is None
+    # a value for it that is no base64 at all is not off either
+    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved"):
+      sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1"), RETIRED_KEY: "###"})
+    assert self._stored() == (False, False)
+
+  def test_a_request_that_turns_it_on_and_names_blendful_as_off_is_saved(self):
+    # what a page of an earlier build sends to choose lane centering: this one on, that one off
+    self._car("rivian")
+    for said in ("0", "false", "False", "FALSE", "no"):
+      with self.subTest(said=said):
+        self._store(None, False)
+        sunnylinkd.saveParams({RETIRED_KEY: _b64(said), "LaneCenteringEnabled": _b64("1")})
+        assert self._stored() == (False, True) and self._left() is None
+    # turning it off is saved whatever the request says of Blendful, which is still not stored
+    for said in ("1", "0", "true", "2"):
+      self._store(None, True)
+      sunnylinkd.saveParams({RETIRED_KEY: _b64(said), "LaneCenteringEnabled": _b64("0")})
+      assert self._stored() == (False, False) and self._left() is None
+
+  def test_never_turned_on_beside_what_an_earlier_build_left_in_the_store(self):
+    # Until a start has settled and deleted it (settle_at_start, then the store's own clearing), a leftover that is
+    # not plainly off holds lane centering off, and nothing a request says turns it on beside it
+    self._car("rivian")
+    ways = (("on", lambda: leave(self.params, True)), ("empty", lambda: leave(self.params, b"")), ("a 2", lambda: leave(self.params, b"2")),
+            ("a 0 and a line end", lambda: leave(self.params, b"0\n")), ("a folder", lambda: put_folder(self.params, RETIRED_KEY)))
+    for name, spoil in ways:
+      for request in ({"LaneCenteringEnabled": True}, {"LaneCenteringEnabled": True, RETIRED_KEY: False}):
+        with self.subTest(left=name, request=request):
+          self._store(None, False)
+          self.params.remove("LongitudinalPersonality")
+          spoil()
+          version = self._version()
+          with self.assertRaisesRegex(RemoteWriteRefused, "not saved: LaneCenteringEnabled could not be stored; saved: nothing"):
+            self._save(**request)
+          assert self.params.get("LaneCenteringEnabled") is False and self._version() == version
+          # it is written last, so the rest of a request is saved, and said to be
+          with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled could not be stored; saved: LongitudinalPersonality; not saved from"):
+            sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1"), "LongitudinalPersonality": _b64("2")})
+          assert self.params.get("LaneCenteringEnabled") is False and self.params.get("LongitudinalPersonality") == 2
+          assert not lane_correction.centering_selected(self.params)
+      put_file(self.params, RETIRED_KEY, None)
+    # one that is plainly off, or not there, is not in the way
+    for left in (False, None):
+      self._store(left, False)
       self._save(LaneCenteringEnabled=True)
-    assert self.params.get("LaneCenteringEnabled") is None and lane_correction.selection(self.params) == lane_correction.NONE
-    self.device[0] = (False, 0.0)
-    self._save(LaneCenteringEnabled=True)
-    assert self.params.get("LaneCenteringEnabled") is True and lane_correction.selection(self.params) == lane_correction.CENTERING
+      assert self._stored() == (False, True)
+    # a store that stays busy for longer than a writer waits: the leftover is not known to be off. Another writer
+    # holds it, and gives it up again, so that a write that waited for it instead would land and be seen here
+    self._store(None, False)
+    holder = hold_store(self.params, 1.0)
+    with mock.patch.object(lane_correction, "WRITER_WAIT", 0.05), self.assertRaises(RemoteWriteRefused):
+      self._save(LaneCenteringEnabled=True)
+    holder.join(10)
+    assert self._stored() == (False, False)
 
-  def test_choosing_the_other_one(self):
+  def test_turning_it_off_is_always_saved(self):
     self._car("rivian")
-    # in one request that turns the first off, or in two
-    self._store(False, True)
-    self._save(Blendful=True, LaneCenteringEnabled=False)
-    assert self._stored() == (True, False)
-    self._save(LaneCenteringEnabled=True, Blendful=False)
-    assert self._stored() == (False, True)
-    self._save(LaneCenteringEnabled=False)
-    self._save(Blendful=True)
-    assert self._stored() == (True, False)
+    for name, left in (("nothing left", None), ("left off", False), ("left on", True), ("left as no value", b"2")):
+      for stored in (True, False):
+        with self.subTest(left=name, stored=stored):
+          self._store(left, stored)
+          self._save(LaneCenteringEnabled=False)
+          assert self.params.get("LaneCenteringEnabled") is False
+    # and it waits for no other writer
+    self._store(True, True)
+    with mock.patch.object(lane_correction, "LOCK_TIMEOUT", 0.05), lane_correction.selection_lock(self.params):
+      self._save(LaneCenteringEnabled=False)
+    assert self.params.get("LaneCenteringEnabled") is False
 
-  def test_the_one_turned_off_is_written_first(self):
-    # whatever order the request names them in, there is no moment with both stored on
-    self._car("rivian")
-    real_put, real_put_bool = Params.put, Params.put_bool
-    for stored, request in (((False, True), {"Blendful": True, "LaneCenteringEnabled": False}),
-                            ((True, False), {"LaneCenteringEnabled": True, "Blendful": False})):
-      self._store(*stored)
-      seen = []
-
-      def put(params, key, value, block=False, seen=seen, real=real_put):
-        real(params, key, value, block)
-        if key in ("Blendful", "LaneCenteringEnabled"):
-          seen.append(self._stored())
-
-      with mock.patch.object(Params, "put", put), mock.patch.object(Params, "put_bool", lambda *a, **k: put(*a, **k, real=real_put_bool)):
-        self._save(**request)
-      assert (True, True) not in seen and len(seen) == 2
-      assert seen[0] == (False, False)
-
-  def test_turning_either_off_is_always_saved(self):
-    self._car("rivian")
-    for stored in ((True, True), (True, False), (False, True), (False, False)):
-      for key in ("Blendful", "LaneCenteringEnabled"):
-        self._store(*stored)
-        self._save(**{key: False})
-        expected = (False, stored[1]) if key == "Blendful" else (stored[0], False)
-        assert self._stored() == expected
-
-  def test_switches_need_fresh_valid_parked_device_state(self):
+  def test_the_switch_needs_fresh_valid_parked_device_state(self):
     self._car("rivian")
     fresh = lane_correction.PARKED_FRESH
     for name, state in (("none received or invalid", None), ("stale", (False, fresh + 0.5)), ("started", (True, 0.0)),
                         ("from a clock ahead of this one", (False, -5.0))):
-      for key in lane_correction.KEYS:
-        with self.subTest(name=name, key=key):
-          self._store(True, True)
+      for stored in (True, False):
+        with self.subTest(name=name, stored=stored):
+          self._store(None, stored)
           self.params.remove("LongitudinalPersonality")
           self.device[0] = state
-          with self.assertRaisesRegex(RemoteWriteRefused, f"nothing was saved: {key} can only change while parked"):
-            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), key: _b64("0")})
-          assert self._stored() == (True, True) and self.params.get("LongitudinalPersonality") is None
+          with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: LaneCenteringEnabled can only change while parked"):
+            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0" if stored else "1")})
+          assert self._stored() == (False, stored) and self.params.get("LongitudinalPersonality") is None
 
-  def test_a_mixed_remote_request_rechecks_parked_before_each_switch(self):
+  def test_a_mixed_remote_request_rechecks_parked_before_the_switch(self):
     self._car("rivian")
     real_put = Params.put
-    for key in lane_correction.KEYS:
-      with self.subTest(key=key):
-        self._store(True, True)
+    for stored in (True, False):
+      with self.subTest(stored=stored):
+        self._store(None, stored)
         self.params.remove("LongitudinalPersonality")
-        self.params.remove("Mads")
         self.device[0] = (False, 0.0)
 
         def put_then_start(params, name, value, block=False):
@@ -454,245 +534,78 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
             self.device[0] = (True, 0.0)
 
         with mock.patch.object(Params, "put", put_then_start), \
-             self.assertRaisesRegex(RemoteWriteRefused, f"saved: LongitudinalPersonality; not saved from {key} on"):
-          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), key: _b64("0"), "Mads": _b64("0")})
-        assert self.params.get("LongitudinalPersonality") == 2 and self._stored() == (True, True)
-        assert self.params.get("Mads") is None
+             self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from LaneCenteringEnabled on"):
+          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0" if stored else "1")})
+        assert self.params.get("LongitudinalPersonality") == 2 and self._stored() == (False, stored)
 
-  def test_both_are_parked_only_on_a_rivian(self):
-    self._car("rivian", this_drive=True)
-    self._store(False, False)
-    self.params.put_bool("IsOffroad", False, block=True)
-    self.device[0] = (True, 0.0)
-    for key in ("Blendful", "LaneCenteringEnabled"):
-      for value in (True, False):
-        with self.assertRaisesRegex(RemoteWriteRefused, key):
-          self._save(**{key: value})
-    assert self._stored() == (False, False)
-    self._store(True, False)
-    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
-      self._save(Blendful=False)
-    assert self._stored() == (True, False)
-
-  def test_the_other_turned_on_during_the_request_stops_it(self):
-    # the device's own screen turns lane centering on between the check and the write
-    self._car("rivian")
-    self._store(False, False)
-    real_put = Params.put
-
-    def put(params, key, value, block=False):
-      real_put(params, key, value, block)
-      if key == "LongitudinalPersonality":
-        real_put(params, "LaneCenteringEnabled", True, True)
-
-    with mock.patch.object(Params, "put", put), self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled was turned on"):
-      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1")})
-    assert self._stored() == (False, True)
-    assert self.params.get("LongitudinalPersonality") == 2
-
-  def test_another_car_is_as_before(self):
-    # lane centering never runs there, and its stored value, on here, does not hold Blendful back
-    for brand in ("toyota", "honda"):
-      self._car(brand, this_drive=True)
-      for onroad in (False, True):
-        with self.subTest(brand=brand, onroad=onroad):
-          self._store(False, True)
-          self.params.put_bool("IsOffroad", not onroad, block=True)
-          self.device[0] = (onroad, 0.0)  # truthful fresh device state, started exactly while onroad
-          with mock.patch.object(sunnylinkd, "device_started", lambda onroad=onroad: onroad):
-            self._save(Blendful=True)
-            assert self._stored() == (True, True)
-            self._save(Blendful=False)
-            assert self._stored() == (False, True)
-      self.params.put_bool("IsOffroad", True, block=True)
+  def test_parked_only_on_every_car(self):
+    # Unlike the camera speed settings there is no car on which the switch may change while driving: not a Rivian,
+    # where lane centering runs, and not a car it never runs on, or one the device has not met
+    for brand in ("rivian", "toyota", "honda", "mock", None):
+      self.params.remove("CarParams")
+      self.params.remove("CarParamsPersistent")
+      if brand is not None:
+        self._car(brand, this_drive=True)
+      for stored in (True, False):
+        with self.subTest(brand=brand, stored=stored):
+          self.params.put_bool("IsOffroad", True, block=True)
+          self._store(None, stored)
+          self.params.put_bool("IsOffroad", False, block=True)
+          self.device[0] = (True, 0.0)
+          with mock.patch.object(sunnylinkd, "device_started", lambda: True), self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled"):
+            self._save(LaneCenteringEnabled=not stored)
+          assert self._stored() == (False, stored)
+          # the stored parked record alone, with the device itself saying a drive has started, is not enough either
+          self.params.put_bool("IsOffroad", True, block=True)
+          with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled"):
+            self._save(LaneCenteringEnabled=not stored)
+          assert self._stored() == (False, stored)
       self.device[0] = (False, 0.0)
 
-  def test_retained_identity_at_drive_start_is_not_an_onroad_exemption(self):
-    for brand in ("toyota", "honda"):
-      for value in (True, False):
-        for sample_started in (True, False):
-          with self.subTest(brand=brand, value=value, valid_sample_started=sample_started):
-            self._car(brand, this_drive=True)
-            self._store(not value, False)
-            self.params.remove("LongitudinalPersonality")
-            self.params.put_bool("IsOffroad", True, block=True)  # manager has not finished the rising-edge transition
-            # Raw started is newer. The valid sample can also be the previous parked one: that contradiction fails closed.
-            self.device[0] = (sample_started, 0.0)
-            with mock.patch.object(sunnylinkd, "device_started", lambda: True), \
-                 self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful can only change while parked"):
-              sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1" if value else "0")})
-            assert self.params.get("LongitudinalPersonality") is None and self._stored() == (not value, False)
-
-  def test_drive_start_after_admission_invalidates_retained_identity_exemption(self):
-    real_put = Params.put
-    for sample_started in (True, False):
-      with self.subTest(valid_sample_started=sample_started):
-        self._car("toyota", this_drive=True)
-        self._store(False, False)
-        self.params.remove("LongitudinalPersonality")
-        self.params.remove("IsMetric")
-        self.params.put_bool("IsOffroad", True, block=True)
-        started = [False]
-        self.device[0] = (False, 0.0)
-
-        def put_then_start(params, key, value, block=False, valid_sample_started=sample_started, state=started):
-          real_put(params, key, value, block)
-          if key == "LongitudinalPersonality":
-            # Manager has not cleared CarParams or flipped IsOffroad. Raw started can be newer than the valid sample.
-            state[0] = True
-            self.device[0] = (valid_sample_started, 0.0)
-
-        with mock.patch.object(sunnylinkd, "device_started", lambda state=started: state[0]), mock.patch.object(Params, "put", put_then_start), \
-             self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
-          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")})
-        assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("IsMetric") is None
-        assert self._stored() == (False, False)
-
-  def test_a_previous_drives_non_rivian_identity_does_not_exempt_blendful(self):
-    self._car("toyota")  # previous drive only: no current-drive CarParams
-    self._store(False, False)
-    self.params.put_bool("IsOffroad", False, block=True)
-    self.device[0] = (True, 0.0)
-    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
-      self._save(Blendful=True)
-    assert self._stored() == (False, False)
-
-  def test_non_rivian_blendful_exemption_does_not_admit_a_mixed_tuning_request(self):
-    self._car("toyota", this_drive=True)
-    self._store(False, False)
-    self.device[0] = None
-    with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved: Blendful, LaneCenteringGain"):
-      sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "LaneCenteringGain": _b64("0.2")})
-    assert self.params.get("LongitudinalPersonality") is None and self.params.get("LaneCenteringGain") is None
-    assert self._stored() == (False, False)
-
-  def test_blendful_exemption_is_rechecked_when_current_identity_changes(self):
-    real_put = Params.put
-    for identity, onroad in (("rivian", True), ("missing", True), ("missing", False)):
-      with self.subTest(identity=identity, onroad=onroad):
-        self.params.remove("CarParams")
-        self._car("toyota", this_drive=True)
-        self._store(False, False)
-        self.params.remove("LongitudinalPersonality")
-        self.params.remove("IsMetric")
-        self.params.put_bool("IsOffroad", not onroad, block=True)
-        # Offroad admission requires fresh parked evidence; losing it with current identity must still stop the write.
-        self.device[0] = (True, 0.0) if onroad else (False, 0.0)
-
-        def put_then_change_identity(params, key, value, block=False, new_identity=identity, onroad=onroad):
-          real_put(params, key, value, block)
-          if key == "LongitudinalPersonality":
-            if new_identity == "rivian":
-              real_put(params, "CarParams", car.CarParams.new_message(brand="rivian").to_bytes(), True)
-            else:
-              params.remove("CarParams")
-              if not onroad:
-                self.device[0] = None
-
-        with mock.patch.object(Params, "put", put_then_change_identity), \
-             self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Blendful on"):
-          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")})
-        assert self.params.get("LongitudinalPersonality") == 2 and self.params.get("IsMetric") is None
-        assert self._stored() == (False, False)
-
-  def test_a_device_that_has_not_met_a_car(self):
-    # no car to tell: parked, Blendful is saved as on any car. If the car turns out to be a Rivian, both on runs neither
-    self._store(False, True)
-    self._save(Blendful=True)
-    assert self._stored() == (True, True)
-    # and while driving with no CarParams yet it is parked-only, as the other Rivian-only locks are
-    self.params.put_bool("IsOffroad", False, block=True)
-    self.device[0] = (True, 0.0)
-    with self.assertRaisesRegex(RemoteWriteRefused, "Blendful"):
-      self._save(Blendful=False)
-
-  def test_a_car_that_cannot_be_read_is_taken_as_a_rivian(self):
-    self._store(False, True)
-    with mock.patch.object(DeviceRuleInputs, "capability", side_effect=OSError("unreadable")):
-      with self.assertRaises(RemoteWriteRefused):
-        self._save(Blendful=True)
-    assert self._stored() == (False, True)
-
-  def test_another_car_is_written_as_it_came(self):
-    # no reordering, no lock, both may be on: nothing of the Rivian rule touches a request on another car
-    request = {"LaneCenteringEnabled": _b64("1"), "LongitudinalPersonality": _b64("2"), "Blendful": _b64("1"), "IsMetric": _b64("1")}
-    for brand in ("toyota", "honda"):
-      self._car(brand)
-      self._store(False, False)
-      order = []
-      real_put = Params.put
-
-      def put(params, key, value, block=False, order=order, real_put=real_put):
-        order.append(key)
-        real_put(params, key, value, block)
-
-      with mock.patch.object(Params, "put", put), mock.patch.object(lane_correction, "selection_lock", side_effect=AssertionError("locked")), \
-           mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_on", side_effect=AssertionError("turn_on")), \
-           mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_off", side_effect=AssertionError("turn_off")):
-        sunnylinkd.saveParams(dict(request))
-      assert order[:4] == list(request), order
-      assert self._stored() == (True, True)
-    # on a Rivian the one turned on goes last, and a request that names neither is written as it came there too
+  def test_turned_on_it_is_written_after_everything_else_in_the_request(self):
+    # so it is never on beside settings of its own that did not land. Turned off, it is written where it stands
     self._car("rivian")
-    self._store(False, True)
-    order = []
+    real_put, real_put_bool = Params.put, Params.put_bool
+    order: list[str] = []
 
-    def put_any(params, key, value, block=False, real=real_put):
+    def put(params, key, value, block=False, real=real_put):
       order.append(key)
       real(params, key, value, block)
 
-    real_put_bool = Params.put_bool
-    with mock.patch.object(Params, "put", put_any), mock.patch.object(Params, "put_bool", lambda *a, **k: put_any(*a, **k, real=real_put_bool)):
-      sunnylinkd.saveParams({"Blendful": _b64("1"), "LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("0"), "IsMetric": _b64("1")})
-      assert order[:4] == ["LongitudinalPersonality", "LaneCenteringEnabled", "IsMetric", "Blendful"], order
-      assert self._stored() == (True, False)
+    for value, expected in ((True, ["LongitudinalPersonality", "LaneCenteringGain", "IsMetric", "LaneCenteringEnabled"]),
+                            (False, ["LaneCenteringEnabled", "LongitudinalPersonality", "LaneCenteringGain", "IsMetric"])):
+      self._store(None, not value)
       del order[:]
-      with mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_on", side_effect=AssertionError("turn_on")):
-        sunnylinkd.saveParams({"IsMetric": _b64("0"), "LongitudinalPersonality": _b64("1")})
-      assert order[:2] == ["IsMetric", "LongitudinalPersonality"], order
+      with mock.patch.object(Params, "put", put), mock.patch.object(Params, "put_bool", lambda *a, **k: put(*a, **k, real=real_put_bool)):
+        sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1" if value else "0"), "LongitudinalPersonality": _b64("2"),
+                               "LaneCenteringGain": _b64("0.2"), "IsMetric": _b64("1")})
+      assert order[:4] == expected, order
+      assert self.params.get("LaneCenteringEnabled") is value
+    # and only turn_on stores it on, only turn_off off: a request that names neither goes near neither
+    with mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_on", side_effect=AssertionError("turn_on")), \
+         mock.patch("openpilot.sunnypilot.sunnylink.parked_only.turn_off", side_effect=AssertionError("turn_off")):
+      sunnylinkd.saveParams({"IsMetric": _b64("0"), "LongitudinalPersonality": _b64("1")})
+    for value, used in ((True, "turn_on"), (False, "turn_off")):
+      self._store(None, not value)
+      with mock.patch(f"openpilot.sunnypilot.sunnylink.parked_only.{used}", return_value=lane_correction.REJECTED) as writer, \
+           self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled could not be stored"):
+        self._save(LaneCenteringEnabled=value)
+      writer.assert_called_once()
+      assert self.params.get("LaneCenteringEnabled") is not value, "nothing else stored it"
 
-  def test_both_on_is_cleared_remotely_whatever_the_model(self):
-    # Both stored on, as an update or a restored backup can leave them, with the Default model, where Blendful has
-    # nothing to run in, or any other: turning either off is saved, alone or with the other turned on, and so is a
-    # request that names neither. Turning one off waits for nobody.
+  def test_turning_it_on_takes_its_turn_and_stores_nothing_when_it_cannot(self):
     self._car("rivian")
-    runners = (None, int(custom.ModelManagerSP.Runner.stock), int(custom.ModelManagerSP.Runner.tinygrad))
-    for runner in runners:
-      if runner is None:
-        self.params.remove("ModelRunnerTypeCache")
-      else:
-        self.params.put("ModelRunnerTypeCache", runner, block=True)
-      with self.subTest(runner=runner):
-        for request, expected in (({"Blendful": False}, (False, True)), ({"LaneCenteringEnabled": False}, (True, False)),
-                                  ({"Blendful": False, "LaneCenteringEnabled": True}, (False, True)),
-                                  ({"LaneCenteringEnabled": False, "Blendful": True}, (True, False)),
-                                  ({"Blendful": False, "LaneCenteringEnabled": False}, (False, False))):
-          self._store(True, True)
-          self._save(**request)
-          assert self._stored() == expected, request
-        self._store(True, True)
-        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2")})
-        assert self.params.get("LongitudinalPersonality") == 2 and self._stored() == (True, True)
-        with mock.patch.object(lane_correction, "LOCK_TIMEOUT", 0.05), lane_correction.selection_lock(self.params):
-          self._save(Blendful=False)
-          assert self._stored() == (False, True)
-          self._store(True, True)
-          self._save(LaneCenteringEnabled=False)
-          assert self._stored() == (True, False)
-
-  def test_turning_one_on_takes_its_turn_and_stores_nothing_when_it_cannot(self):
-    self._car("rivian")
-    self._store(False, False)
+    self._store(None, False)
     with mock.patch.object(lane_correction, "LOCK_TIMEOUT", 0.05), lane_correction.selection_lock(self.params):
-      with self.assertRaisesRegex(RemoteWriteRefused, "busy"):
-        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "Blendful": _b64("1")})
+      with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled could not be stored; saved: LongitudinalPersonality"):
+        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("2"), "LaneCenteringEnabled": _b64("1")})
     assert self._stored() == (False, False) and self.params.get("LongitudinalPersonality") == 2
-    self._save(Blendful=True)
-    assert self._stored() == (True, False)
+    self._save(LaneCenteringEnabled=True)
+    assert self._stored() == (False, True)
 
   def test_a_drive_that_starts_while_it_waits_its_turn_is_seen_before_the_write(self):
     self._car("rivian", this_drive=True)
-    self._store(False, False)
+    self._store(None, False)
     held = threading.Event()
 
     def another_writer():
@@ -704,101 +617,86 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     thread = threading.Thread(target=another_writer)
     thread.start()
     assert held.wait(5)
-    with self.assertRaisesRegex(RemoteWriteRefused, "drive started"):
-      self._save(Blendful=True)
-    thread.join(5)
+    # it waits its turn out, however long the other one's write takes on a loaded host
+    with mock.patch.object(lane_correction, "LOCK_TIMEOUT", 20.0), self.assertRaisesRegex(RemoteWriteRefused, "drive started"):
+      self._save(LaneCenteringEnabled=True)
+    thread.join(30)
     assert self._stored() == (False, False)
-
-  # --- review follow-up: nothing is reported saved until it is read back, and only a plain 0 in the other's file is off
-
-  def _version(self):
-    return self.params.get("ParamsVersion") or 0
 
   def test_a_write_the_store_drops_is_not_reported_saved(self):
     # The store tells its caller nothing about a write that failed. A request whose write did not land is refused,
     # says what was saved before it, and what comes after it in the request is not written
     self._car("rivian")
     real_put_bool = Params.put_bool
+    key = "LaneCenteringEnabled"
 
-    def dropping(*dropped):
-      def put_bool(params, key, value, block=False):
-        if key not in dropped:
-          real_put_bool(params, key, value, block)
-      return mock.patch.object(Params, "put_bool", put_bool)
+    def put_bool(params, name, value, block=False):
+      if name != key:
+        real_put_bool(params, name, value, block)
 
-    for key in lane_correction.KEYS:
-      other = lane_correction.other(key)
-      with self.subTest(key=key, request="on"):
-        self._store(False, False)
-        version = self._version()
-        with dropping(key), self.assertRaisesRegex(RemoteWriteRefused, f"{key} could not be stored; saved: nothing; not saved from {key} on"):
-          self._save(**{key: True})
-        assert self._stored() == (False, False) and self._version() == version
-      with self.subTest(key=key, request="off"):
-        self._store(True, True)
-        version = self._version()
-        with dropping(key), self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
-          self._save(**{key: False})
-        assert self._stored() == (True, True) and self._version() == version
-      with self.subTest(key=key, request="this one off, the other on: the off does not land"):
-        # the one to be turned on is not stored beside one whose off did not land, and the off is not reported saved
-        self._store(*(name == key for name in lane_correction.KEYS))
-        with dropping(key), self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing; not saved from {key} on"):
-          self._save(**{other: True, key: False})
-        assert self._stored() == tuple(name == key for name in lane_correction.KEYS)
-      with self.subTest(key=key, request="another setting, then this one on"):
-        self._store(False, False)
-        version = self._version()
-        with dropping(key), self.assertRaisesRegex(RemoteWriteRefused, f"saved: LongitudinalPersonality, IsMetric; not saved from {key} on"):
-          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("1"), key: _b64("1"), "IsMetric": _b64("1")})
-        assert self._stored() == (False, False) and self.params.get("LongitudinalPersonality") == 1
-        assert self._version() == version + 1, "what was saved before it is still announced"
+    dropping = mock.patch.object(Params, "put_bool", put_bool)
+    with self.subTest(request="on"):
+      self._store(None, False)
+      version = self._version()
+      with dropping, self.assertRaisesRegex(RemoteWriteRefused, f"{key} could not be stored; saved: nothing; not saved from {key} on"):
         self._save(**{key: True})
-        assert self.params.get(key) is True, "and one that lands is saved"
+      assert self._stored() == (False, False) and self._version() == version
+    with self.subTest(request="off"):
+      self._store(None, True)
+      version = self._version()
+      with dropping, self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing"):
+        self._save(**{key: False})
+      assert self._stored() == (False, True) and self._version() == version
+    with self.subTest(request="another setting, then this one on"):
+      self._store(None, False)
+      version = self._version()
+      with dropping, self.assertRaisesRegex(RemoteWriteRefused, f"saved: LongitudinalPersonality, IsMetric; not saved from {key} on"):
+        sunnylinkd.saveParams({"LongitudinalPersonality": _b64("1"), key: _b64("1"), "IsMetric": _b64("1")})
+      assert self._stored() == (False, False) and self.params.get("LongitudinalPersonality") == 1
+      assert self._version() == version + 1, "what was saved before it is still announced"
+      self._save(**{key: True})
+      assert self.params.get(key) is True, "and one that lands is saved"
 
-  # --- review follow-up: the drive state is checked after everything a write waits for, and a write that could not
-  # --- be read back is reported as neither saved nor not saved
-
-  def test_a_drive_that_starts_while_the_other_switch_is_read_is_seen_before_the_write(self):
-    # Turning one on reads the other as off first, under the lock, and that read may wait for a write in progress.
-    # The drive starts during it: the device says so, or the manager has stored it
+  def test_a_drive_that_starts_while_the_leftover_is_read_is_seen_before_the_write(self):
+    # Turning it on reads what an earlier build left as out of the way first, under the lock, and that read may
+    # wait for a write in progress. The drive starts during it: the device says so, or the manager has stored it
     self._car("rivian", this_drive=True)
     read, write = lane_correction.read_switches, lane_correction._write
-    for key in lane_correction.KEYS:
-      for how in ("the device says so", "the manager stored it", "it does not start"):
-        with self.subTest(key=key, how=how):
-          self.params.put_bool("IsOffroad", True, block=True)
-          self._store(False, False)
-          version = self._version()
-          started, writing, during = [None], [False], []
+    key = "LaneCenteringEnabled"
+    for how in ("the device says so", "the manager stored it", "it does not start"):
+      with self.subTest(how=how):
+        self.params.put_bool("IsOffroad", True, block=True)
+        self._store(None, False)
+        version = self._version()
+        started, writing, during = [None], [False], []
 
-          def one_write(*args, write=write, writing=writing, **kwargs):
-            writing[0] = True
-            try:
-              return write(*args, **kwargs)
-            finally:
-              writing[0] = False
+        def one_write(*args, write=write, writing=writing, **kwargs):
+          writing[0] = True
+          try:
+            return write(*args, **kwargs)
+          finally:
+            writing[0] = False
 
-          def reading(params, keys, wait=0.0, read=read, writing=writing, during=during, started=started, how=how):
-            held = read(params, keys, wait)
-            if writing[0]:  # the read turn_on makes of the other switch, not the look at the whole request before it
-              during.append((keys, wait))
-              if how == "the device says so":
-                started[0] = True
-              elif how == "the manager stored it":
-                params.put_bool("IsOffroad", False, block=True)
-            return held
+        def reading(params, keys, wait=0.0, read=read, writing=writing, during=during, started=started, how=how):
+          held = read(params, keys, wait)
+          if writing[0]:
+            during.append((keys, wait))
+            if how == "the device says so":
+              started[0] = True
+            elif how == "the manager stored it":
+              params.put_bool("IsOffroad", False, block=True)
+          return held
 
-          with mock.patch.object(lane_correction, "read_switches", reading), mock.patch.object(lane_correction, "_write", one_write), \
-               mock.patch.object(sunnylinkd, "device_started", lambda started=started: started[0]):
-            if how == "it does not start":
+        with mock.patch.object(lane_correction, "read_switches", reading), mock.patch.object(lane_correction, "_write", one_write), \
+             mock.patch.object(sunnylinkd, "device_started", lambda started=started: started[0]):
+          if how == "it does not start":
+            self._save(**{key: True})
+          else:
+            with self.assertRaisesRegex(RemoteWriteRefused, f"drive started during the request; saved: nothing; not saved from {key} on"):
               self._save(**{key: True})
-            else:
-              with self.assertRaisesRegex(RemoteWriteRefused, f"drive started during the request; saved: nothing; not saved from {key} on"):
-                self._save(**{key: True})
-          assert during == [((lane_correction.other(key),), lane_correction.WRITER_WAIT)]
-          stored_it = how == "it does not start"
-          assert self.params.get(key) is stored_it and self._version() == version + stored_it
+        assert during == [((RETIRED_KEY,), lane_correction.WRITER_WAIT)]
+        stored_it = how == "it does not start"
+        assert self.params.get(key) is stored_it and self._version() == version + stored_it
 
   def test_a_write_that_lands_while_the_store_stays_busy_is_not_reported_unsaved(self):
     # The write lands, and other writers keep the store's lock for longer than the request waits to read its value
@@ -806,159 +704,107 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
     self._car("rivian")
     real_put_bool = Params.put_bool
     holders = []
+    key = "LaneCenteringEnabled"
 
-    def then_busy(params, key, value, block=False):
-      real_put_bool(params, key, value, block)
-      if key in lane_correction.KEYS:
+    def then_busy(params, name, value, block=False):
+      real_put_bool(params, name, value, block)
+      if name == key:
         holders.append(hold_store(params, lane_correction.WRITER_WAIT + 0.75))
 
-    for key in lane_correction.KEYS:
-      for value in (True, False):
-        with self.subTest(key=key, value=value):
-          self._store(not value, False) if key == "Blendful" else self._store(False, not value)
-          version = self._version()
-          # one turned on is written after everything else in the request, one turned off where it stands in it
-          saved = "LongitudinalPersonality, IsMetric" if value else "LongitudinalPersonality"
-          self.params.remove("IsMetric")
-          with mock.patch.object(Params, "put_bool", then_busy), \
-               self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} was written and could not be read back, so it may or may not be " +
-                                                          f"saved; saved: {saved}; nothing after {key} was written") as refused:
-            sunnylinkd.saveParams({"LongitudinalPersonality": _b64("1"), key: _b64("1" if value else "0"), "IsMetric": _b64("1")})
-          for holder in holders:
-            holder.join(10)
-          assert "not saved" not in str(refused.exception) and "could not be stored" not in str(refused.exception)
-          assert self.params.get(key) is value, "it landed"
-          assert bool(self.params.get("IsMetric")) is value, "and nothing after it was written"
-          assert self._version() == version + 1, "the page is told to look again"
-          # on its own, with nothing saved before it: still announced, since it may have changed
-          self._store(not value, False) if key == "Blendful" else self._store(False, not value)
-          version = self._version()
-          with mock.patch.object(Params, "put_bool", then_busy), self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} .* saved: nothing;"):
-            self._save(**{key: value})
-          for holder in holders:
-            holder.join(10)
-          assert self.params.get(key) is value and self._version() == version + 1
+    for value in (True, False):
+      with self.subTest(value=value):
+        self._store(None, not value)
+        version = self._version()
+        # turned on it is written after everything else in the request, turned off where it stands in it
+        saved = "LongitudinalPersonality, IsMetric" if value else "LongitudinalPersonality"
+        self.params.remove("IsMetric")
+        with mock.patch.object(Params, "put_bool", then_busy), \
+             self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} was written and could not be read back, so it may or may not be " +
+                                                        f"saved; saved: {saved}; nothing after {key} was written") as refused:
+          sunnylinkd.saveParams({"LongitudinalPersonality": _b64("1"), key: _b64("1" if value else "0"), "IsMetric": _b64("1")})
+        for holder in holders:
+          holder.join(10)
+        assert "not saved" not in str(refused.exception) and "could not be stored" not in str(refused.exception)
+        assert self.params.get(key) is value, "it landed"
+        assert bool(self.params.get("IsMetric")) is value, "and nothing after it was written"
+        assert self._version() == version + 1, "the page is told to look again"
+        # on its own, with nothing saved before it: still announced, since it may have changed
+        self._store(None, not value)
+        version = self._version()
+        with mock.patch.object(Params, "put_bool", then_busy), self.assertRaisesRegex(RemoteWriteRefused, f"not confirmed: {key} .* saved: nothing;"):
+          self._save(**{key: value})
+        for holder in holders:
+          holder.join(10)
+        assert self.params.get(key) is value and self._version() == version + 1
 
-  def test_an_off_that_never_landed_is_not_confirmed_by_a_default(self):
-    # Blendful was never stored, so it reads as its default, off. Turning it off writes it, and a write that does not
-    # land leaves it reading as off all the same: that is not the write having been stored
+  def test_an_off_that_never_landed_is_not_confirmed_by_its_not_being_stored(self):
+    # Lane centering was never stored, which reads as off. Turning it off writes it, and a write that does not land
+    # leaves it reading as off all the same: that is not the write having been stored
     self._car("rivian")
     real_put_bool = Params.put_bool
+    key = "LaneCenteringEnabled"
 
-    def dropped(params, key, value, block=False):
-      if key not in lane_correction.KEYS:
-        real_put_bool(params, key, value, block)
+    def dropped(params, name, value, block=False):
+      if name != key:
+        real_put_bool(params, name, value, block)
 
-    self._store(False, False)
-    put_file(self.params, "Blendful", None)
+    self._store(None, None)
     version = self._version()
     with mock.patch.object(Params, "put_bool", dropped), \
-         self.assertRaisesRegex(RemoteWriteRefused, "not saved: Blendful could not be stored; saved: nothing; not saved from Blendful on"):
-      self._save(Blendful=False)
-    assert not os.path.lexists(self.params.get_param_path("Blendful")) and self._version() == version
-    self._save(Blendful=False)
-    assert lane_correction.stored_now(self.params, "Blendful") is False and self._version() == version + 1
+         self.assertRaisesRegex(RemoteWriteRefused, f"not saved: {key} could not be stored; saved: nothing; not saved from {key} on"):
+      self._save(**{key: False})
+    assert not os.path.lexists(self.params.get_param_path(key)) and self._version() == version
+    self._save(**{key: False})
+    assert lane_correction.stored_now(self.params, key) is False and self._version() == version + 1
 
   def test_a_write_the_real_store_cannot_make_is_not_reported_saved(self):
     self._car("rivian")
-    for key in lane_correction.KEYS:
-      for value in (True, False):
-        with self.subTest(key=key, value=value, way="a folder where the value's file goes"):
-          self._store(False, False)
-          put_folder(self.params, key)
-          with self.assertRaisesRegex(RemoteWriteRefused, f"{key} could not be stored"):
-            self._save(**{key: value})
-          assert os.path.isdir(self.params.get_param_path(key))
-          put_file(self.params, key, b"0")
+    key = "LaneCenteringEnabled"
+    for value in (True, False):
+      with self.subTest(value=value, way="a folder where the value's file goes"):
+        self._store(None, False)
+        put_folder(self.params, key)
+        with self.assertRaisesRegex(RemoteWriteRefused, f"{key} could not be stored"):
+          self._save(**{key: value})
+        assert os.path.isdir(self.params.get_param_path(key))
+        put_file(self.params, key, b"0")
     if os.geteuid() == 0:
       return  # whoever may write anywhere cannot be kept from writing the values
     folder = os.path.realpath(values_folder(self.params))
-    for key in lane_correction.KEYS:
-      for value in (True, False):
-        with self.subTest(key=key, value=value, way="values that may not be written"):
-          self._store(not value and key == "Blendful", not value and key == "LaneCenteringEnabled")
-          before = self._stored()
-          os.chmod(folder, 0o555)
-          try:
-            with self.assertRaisesRegex(RemoteWriteRefused, f"{key} could not be stored"):
-              self._save(**{key: value})
-          finally:
-            os.chmod(folder, 0o775)
-          assert self._stored() == before
+    for value in (True, False):
+      with self.subTest(value=value, way="values that may not be written"):
+        self._store(None, not value)
+        os.chmod(folder, 0o555)
+        try:
+          with self.assertRaisesRegex(RemoteWriteRefused, f"{key} could not be stored"):
+            self._save(**{key: value})
+        finally:
+          os.chmod(folder, 0o775)
+        assert self._stored() == (False, not value)
 
-  def test_one_is_turned_on_only_while_the_other_is_stored_as_exactly_off(self):
-    # Through the store, an empty or unreadable Blendful reads as its default, off, and a lane centering that holds
-    # anything but 1 reads as off: either let the other be turned on beside a value nobody could vouch for
-    self._car("rivian")
-    for key in lane_correction.KEYS:
-      other = lane_correction.other(key)
-      for name, spoil in (("empty", lambda other=other: put_file(self.params, other, b"")), ("a 2", lambda other=other: put_file(self.params, other, b"2")),
-                          ("a 0 and a line end", lambda other=other: put_file(self.params, other, b"0\n")),
-                          ("a folder", lambda other=other: put_folder(self.params, other))):
-        with self.subTest(key=key, other_is=name):
-          put_file(self.params, other, b"0")
-          self._store(False, False)
-          spoil()
-          with self.assertRaisesRegex(RemoteWriteRefused, "nothing was saved"):
-            self._save(**{key: True})
-          assert self.params.get(key) is False
-          # in one request with the other turned off, the off is written first and read back, and then it is saved
-          if name != "a folder":
-            self._save(**{key: True, other: False})
-            assert self.params.get(key) is True and self.params.get(other) is False
-      put_file(self.params, other, b"0")
-    # the other busy for longer than a writer waits is not known to be off either
-    self._store(False, False)
-    with store_busy(self.params), mock.patch.object(lane_correction, "WRITER_WAIT", 0.05), \
-         mock.patch("openpilot.sunnypilot.sunnylink.parked_only.WRITER_WAIT", 0.05), self.assertRaises(RemoteWriteRefused):
-      self._save(Blendful=True)
-    assert self._stored() == (False, False)
-
-  def test_a_backup_is_put_back_as_it_was_and_off_still_goes_before_on(self):
-    # A restore does not go through the one-at-a-time rule: it stores what the backup holds, both on included, with
-    # the store's ordinary write. A settings write stores the one turned off first, whatever order it names them in
+  def test_a_value_for_the_switch_that_is_neither_on_nor_off_is_not_stored(self):
     from openpilot.sunnypilot.sunnylink import parked_only
     self._car("rivian")
-    self._store(False, False)
-    written: list[str] = []
-    with mock.patch.object(parked_only, "turn_on", side_effect=AssertionError("turn_on")), \
-         mock.patch.object(parked_only, "turn_off", side_effect=AssertionError("turn_off")), \
-         mock.patch.object(lane_correction, "selection_lock", side_effect=AssertionError("locked")):
-      parked_only.write_guarded({"Blendful": True, "LaneCenteringEnabled": True}, self.params, parked_only.schema_rules(), "restore", written,
-                                device=lambda: (False, 0.0))
-      assert written == ["Blendful", "LaneCenteringEnabled"] and self._stored() == (True, True)
-      parked_only.write_guarded({"LaneCenteringEnabled": False, "Blendful": False}, self.params, parked_only.schema_rules(), "restore", written,
-                                device=lambda: (False, 0.0))
-      assert self._stored() == (False, False)
-    for stored, request in (((False, True), {"Blendful": True, "LaneCenteringEnabled": False}),
-                            ((True, False), {"LaneCenteringEnabled": True, "Blendful": False})):
-      self._store(*stored)
-      order = []
-      real_put_bool = Params.put_bool
+    for value in (None, 1, 0, "1", b"1", 1.0):
+      with self.subTest(value=value):
+        self._store(None, False)
+        written: list[str] = []
+        with self.assertRaisesRegex(RemoteWriteRefused, "LaneCenteringEnabled could not be stored; saved: IsMetric"):
+          parked_only.write_guarded({"LaneCenteringEnabled": value, "IsMetric": True}, self.params, parked_only.schema_rules(), "test", written,
+                                    device=lambda: (False, 0.0))
+        assert written == ["IsMetric"] and self._stored() == (False, False)
 
-      def put_bool(params, key, value, block=False, order=order, real=real_put_bool):
-        order.append((key, value, self._stored()))
-        real(params, key, value, block)
-
-      with mock.patch.object(Params, "put_bool", put_bool):
-        self._save(**request)
-      off, on = (key for key in request if not request[key]), (key for key in request if request[key])
-      assert [(key, value) for key, value, _ in order] == [(next(off), False), (next(on), True)]
-      assert order[1][2] == (False, False), "the off was stored, and read back, before the on was written"
-      assert self._stored() == (not stored[0], not stored[1])
-
-  def test_a_screen_and_a_remote_write_that_would_both_have_found_the_other_off(self):
-    # The screen turns lane centering on while a remote write turns Blendful on, or the other way round. Each is held
-    # at its write, after all it read, until the other is at its own write too. They are never there together: the
-    # second reads only after the first has stored, finds the other on, and stores nothing.
+  def test_a_screen_and_a_remote_write_turning_it_on_together(self):
+    # The screen's press and a remote write both turn lane centering on. Each takes its turn under the one lock,
+    # so the two are never at their writes together, and both find it stored on
     self._car("rivian")
     real_put_bool = Params.put_bool
-    for on_screen, remote in (("LaneCenteringEnabled", "Blendful"), ("Blendful", "LaneCenteringEnabled")) * 3:
-      self._store(False, False)
+    for _ in range(3):
+      self._store(None, False)
       barrier, together, results = threading.Barrier(2, timeout=0.3), [], {}
 
       def put_bool(params, key, value, block=False, barrier=barrier, together=together):
-        if value and key in lane_correction.KEYS:
+        if value and key == "LaneCenteringEnabled":
           try:
             barrier.wait()
             together.append(True)
@@ -966,29 +812,26 @@ class TestSaveParamsOneLaneCorrection(OpenpilotTestCase):
             together.append(False)
         real_put_bool(params, key, value, block)
 
-      def screen(key=on_screen, results=results):
-        results["screen"] = bool(lane_correction.turn_on(Params(), key, lambda: True))  # what a press on the switch does
+      def screen(results=results):
+        results["screen"] = bool(lane_correction.turn_on(Params(), lambda: True))  # what a press on the switch does
 
-      def remote_write(key=remote, results=results):
+      def remote_write(results=results):
         try:
-          sunnylinkd.saveParams({key: _b64("1")})
+          sunnylinkd.saveParams({"LaneCenteringEnabled": _b64("1")})
           results["remote"] = True
         except RemoteWriteRefused as e:
-          results["remote"] = False
-          results["why"] = str(e)
+          results["remote"] = str(e)
 
-      with mock.patch.object(Params, "put_bool", put_bool):
+      # a loaded host: the second to come waits out the first one's held write, however long the disk takes
+      with mock.patch.object(Params, "put_bool", put_bool), mock.patch.object(lane_correction, "LOCK_TIMEOUT", 20.0):
         threads = [threading.Thread(target=screen), threading.Thread(target=remote_write)]
         for thread in threads:
           thread.start()
         for thread in threads:
-          thread.join(10)
-      assert sorted((results["screen"], results["remote"])) == [False, True], results
-      stored = dict(zip(("Blendful", "LaneCenteringEnabled"), self._stored(), strict=True))
-      assert stored == {on_screen: results["screen"], remote: results["remote"]}
-      assert together == [False], "the two were at their writes together"
-      if not results["remote"]:
-        assert f"{on_screen} was turned on during the request" in results["why"]
+          thread.join(60)
+      assert results == {"screen": True, "remote": True}, results
+      assert together == [False, False], "the two were at their writes together"
+      assert self._stored() == (False, True)
 
 
 TUNING = {"LaneCenteringOffset": "0.29", "LaneCenteringE2EAuthority": "0.3", "LaneCenteringGain": "0.2", "LaneCenteringDeadband": "0.1",

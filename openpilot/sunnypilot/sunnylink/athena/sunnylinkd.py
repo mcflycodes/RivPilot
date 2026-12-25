@@ -37,7 +37,8 @@ from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
 from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, decode_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
-from openpilot.sunnypilot.sunnylink.parked_only import device_seen, schema_rules, write_guarded
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import RETIRED_KEY
+from openpilot.sunnypilot.sunnylink.parked_only import device_seen, retired_value, schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -282,10 +283,21 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
   params = Params()
   to_save: dict[str, str] = {}
+  retired: bool | None = None
   for key, value in params_to_update.items():
     # disallow modifications to blocked parameters
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
+      continue
+    if key == RETIRED_KEY:
+      # An earlier build's Blendful switch, from a page that still shows it. This build has no such setting and
+      # stores nothing for it. What the request says of it is kept only to refuse turning lane centering on beside it
+      cloudlog.warning(f"sunnylinkd.saveParams.retired: '{key}' is not a setting of this build, nothing is saved for it")
+      try:
+        raw = base64.b64decode(value)
+        retired = retired_value(gzip.decompress(raw) if compression else raw)
+      except Exception:
+        retired = retired_value(value)
       continue
     to_save[key] = value
 
@@ -302,8 +314,8 @@ def saveParams(params_to_update: dict[str, str], compression: bool = False) -> N
   written: list[str] = []
   unconfirmed: list[str] = []  # written, and what the store holds could not be read back: it may have changed
   try:
-    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, one_lane_correction=True, device=device_state,
-                  unconfirmed=unconfirmed)
+    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started, device=device_state,
+                  unconfirmed=unconfirmed, retired=retired)
   finally:
     # Increment version counter for frontend change detection, also after a request stopped part way, and after a
     # write that may have landed without being read back: the page then reads what the store really holds

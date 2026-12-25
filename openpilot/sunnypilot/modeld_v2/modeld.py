@@ -7,7 +7,6 @@ See the LICENSE.md file in the root directory for more details.
 """
 
 from collections.abc import Callable, Sequence
-from functools import partial
 import gc
 import os
 os.environ['GMMU'] = '0'
@@ -40,7 +39,6 @@ from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
 from openpilot.sunnypilot.modeld_v2.parse_model_outputs import Parser
-from openpilot.sunnypilot.modeld_v2.blendful import Blendful
 from openpilot.sunnypilot.modeld_v2.constants import ModelConstants, Plan
 from openpilot.sunnypilot.modeld_v2.meta_helper import load_meta_constants
 from openpilot.sunnypilot.modeld_v2.camera_offset_helper import CameraOffsetHelper
@@ -242,7 +240,7 @@ class ModelState(ModelStateBase):
 
   def get_action_from_model(self, model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                             lat_action_t: float, long_action_t: float, v_ego: float,
-                            lat_smoothing: float, blendful: Callable[[float], float] | None = None) -> log.ModelDataV2.Action:
+                            lat_smoothing: float) -> log.ModelDataV2.Action:
     if 'action' not in model_output:
       plan = model_output['plan'][0]
       desired_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], self.constants.T_IDXS,
@@ -254,8 +252,6 @@ class ModelState(ModelStateBase):
     else:
       desired_accel = model_output['action'][0, 1]
       desired_curvature = model_output['action'][0, 0] / (max(2.5, v_ego))**2
-    if blendful is not None:
-      desired_curvature += blendful(desired_curvature)
 
     stop = v_ego < 0.3 and desired_accel < 0.1
     desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, self.LONG_SMOOTH_SECONDS)
@@ -400,12 +396,8 @@ def main(demo=False):
     DH.turn_repulse = min(desire_frames) - 2
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
-  blendful = Blendful()
-  # On a Rivian only when the settings select it, never beside lane centering. Other cars: the setting alone
-  # counted on one clock: the monotonic one on the road, the camera frame's own in a replay (lane_correction.cycle_time)
-  blendful_switch = lane_correction.BlendfulSwitch(params, CP.brand, round(lane_correction.SELECTION_PATIENCE / DT_MDL),
-                                                   lane_correction.cycle_time(meta_main.timestamp_eof))
-  # Whether this process has ever run Blendful, said with every command it publishes, each named once: lib/lane_correction.py
+  # This process adds nothing to the model's own steering, and says so with every command it publishes, each named
+  # once: lib/lane_correction.py
   command_history = lane_correction.CommandHistory()
   turn_clear_pending = False
 
@@ -451,8 +443,6 @@ def main(demo=False):
       model.lat_delay = get_lat_delay(params, sm["lateralDelay"].lateralDelay)
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.load_offset(params)
-      blendful_switch.refresh(lane_correction.cycle_time(meta_main.timestamp_eof))
-    blendful_enabled = blendful_switch.frame(lane_correction.cycle_time(meta_main.timestamp_eof))
     lat_delay, lat_smoothing = lateral_timing(CP.brand, v_ego, model.lat_delay, model.LAT_SMOOTH_SECONDS,
                                                post_fof=model.generation is not None and model.generation >= 10)
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
@@ -532,10 +522,7 @@ def main(demo=False):
 
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
-      blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smoothing,
-                                           partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
-      command_history.note(blendful_enabled, blendful.curvature)
+      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smoothing)
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -554,13 +541,6 @@ def main(demo=False):
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid
       mdv2sp_send.modelDataV2SP.laneTurnDirection = DH.lane_turn_direction
-      mdv2sp_send.modelDataV2SP.blendfulCurvature = blendful.curvature
-      mdv2sp_send.modelDataV2SP.blendfulTrust = float(blendful.trust)
-      mdv2sp_send.modelDataV2SP.modelCurvature = float(blendful.model_curvature)
-      mdv2sp_send.modelDataV2SP.blendfulGoingAround = bool(blendful.going_around)
-      mdv2sp_send.modelDataV2SP.blendfulLeftProb = blendful.l_prob
-      mdv2sp_send.modelDataV2SP.blendfulRightProb = blendful.r_prob
-      mdv2sp_send.modelDataV2SP.blendfulLaneWidth = float(blendful.lane_width.x)
       drivingdata_send.drivingModelData.meta.laneChangeState = DH.lane_change_state
       drivingdata_send.drivingModelData.meta.laneChangeDirection = DH.lane_change_direction
 

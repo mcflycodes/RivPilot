@@ -162,9 +162,9 @@ class StepTimes:
   - every statement in the step that names it was logged no later than it and describes its contents exactly,
     frame id, frame timestamp and curvature, and no statement that named it was seen before the command was;
   - the statements in the step that name it all say the same of it. Two that differ leave the command unknown
-    as published, whatever else was said in between. Left naming it here, the one that says Blendful could be
-    pushed out of the few statements controlsd keeps by others of the step that have lost their names, and the
-    one that says clean would stand alone;
+    as published, whatever else was said in between. Left naming it here, one that says the command holds
+    something, as a log of a build that had Blendful can, could be pushed out of the few statements controlsd
+    keeps by others of the step that have lost their names, and the one that says clean would stand alone;
   - no statement in the step names a message published later than it. controlsd keeps what the statements
     it dropped were about as a mark, and takes a statement that names that message or an older one as unknown
     (CommandProofs.add). As published, such a statement, once dropped, would leave a second statement about the

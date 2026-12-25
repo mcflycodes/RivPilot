@@ -295,6 +295,31 @@ def migrate_rivpilot(params):
     cloudlog.error("Could not persist RivPilot migration marker")
 
 
+def settle_lane_centering(params) -> str:
+  """Run at every start, before clear_all deletes unknown keys. This build has no Blendful, and clear_all deletes
+  the file an earlier build stored that switch in. Lane centering must not come on because it went away, and a
+  switch found stored on is kept only as the whole configuration that was in effect before: see
+  lane_correction.settle_at_start, which does it. It only ever stores lane centering off. Never raises."""
+  try:
+    # lazy: keeps the controls library out of this module's import
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import TUNING_KEYS
+    from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import NOT_SETTLED, TURNED_OFF, settle_at_start
+    outcome = settle_at_start(params, TUNING_KEYS)
+    if outcome == TURNED_OFF:
+      cloudlog.warning("params_migration: lane centering was stored on beside an earlier build's Blendful switch, or without " +
+                       "its own settings. Stored off until it is turned on while parked")
+    elif outcome == NOT_SETTLED:
+      cloudlog.error("params_migration: lane centering's stored switch could not be read or settled at this start")
+    return str(outcome)
+  except Exception:
+    cloudlog.exception("params_migration: settling lane centering failed")
+  try:  # what could not be verified is not kept on
+    params.put_bool("LaneCenteringEnabled", False, block=True)
+  except Exception:
+    cloudlog.exception("params_migration: lane centering could not be stored off")
+  return "failed"
+
+
 def _validate_rivian_models(params):
   # Manager can launch modeld before the offroad catalog refresh. Check local files first.
   from openpilot.selfdrive.modeld.helpers import chestnut_present

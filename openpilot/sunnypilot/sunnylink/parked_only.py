@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import json
+import math
 import operator
 import time
 from collections.abc import Callable, Iterable
@@ -29,8 +30,8 @@ from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_centering import PARAM_KEYS as LANE_CENTERING_KEYS, TUNING_KEYS as LANE_CENTERING_TUNING_KEYS
 from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import PARKED_FRESH, parked_by_device
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import BLENDFUL_KEY, CONFIRMED, KEYS as LANE_CORRECTION_KEYS, UNCONFIRMED, \
-                                                                         WRITER_WAIT, other, read_switches, store_value, turn_off, turn_on
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CENTERING_KEY, CONFIRMED, REJECTED, RETIRED_KEY, UNCONFIRMED, \
+                                                                         store_value, turn_off, turn_on
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
 
@@ -59,17 +60,14 @@ RIVPILOT_PARKED_RULES: ParkedRules = {
   # lane_centering.py: a steering correction controlsd re-reads while driving. The schema marks these parked-only
   # too; listed here so they stay parked-only whatever the page says.
   **{key: [_PARKED] for key in LANE_CENTERING_KEYS},
-  # lane_correction.py: on a Rivian Blendful and lane centering are chosen one at a time, while parked. Other
-  # recognized cars keep changing Blendful while driving, as before.
-  BLENDFUL_KEY: [_PARKED_ON_RIVIAN],
   # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
   "LongitudinalManeuverMode": [_PARKED],
   "LateralManeuverMode": [_PARKED],
 }
 
-# These settings are read back after every write. They need fresh, valid parked device evidence wherever their
-# existing rules do not explicitly allow an onroad remote write. Every restore of one needs that evidence.
-PARKED_EVIDENCE_KEYS = frozenset((*LANE_CENTERING_TUNING_KEYS, *LANE_CORRECTION_KEYS))
+# Lane centering's switch and its seven own settings. They are read back after every write, and every write of
+# one, a remote write or a backup being put back, needs fresh, valid parked device evidence, on every car.
+PARKED_EVIDENCE_KEYS = frozenset(LANE_CENTERING_KEYS)
 
 
 class RemoteWriteRefused(Exception):
@@ -302,23 +300,9 @@ def _device_parked(device: Callable[[], tuple[bool, float] | None] | None,
     return False
 
 
-def _needs_parked_evidence(key: str, params, rules: ParkedRules | None, settings_write: bool,
-                           device: Callable[[], tuple[bool, float] | None] | None) -> bool:
-  """Whether this write needs fresh parked evidence, by the setting's existing onroad applicability. A restore always
-  does. A remote write keeps Blendful's exemption only in an established current drive: fresh valid started=True,
-  an explicit IsOffroad=False, and a recognized current-drive non-Rivian. Before the manager finishes the rising-edge
-  transition, retained CarParams can still name the previous drive's car, so every other state needs the evidence."""
-  if key not in PARKED_EVIDENCE_KEYS:
-    return False
-  if not settings_write or rules is None or key not in rules:
-    return True
-  try:
-    state = device() if device is not None else None
-    if state is None or not state[0] or not 0.0 <= state[1] <= PARKED_FRESH or params.get("IsOffroad") is not False:
-      return True
-    return not writable_onroad(rules[key], DeviceRuleInputs(params))
-  except Exception:
-    return True
+def _needs_parked_evidence(key: str) -> bool:
+  """Whether this write needs fresh parked evidence: every write of one of lane centering's settings does."""
+  return key in PARKED_EVIDENCE_KEYS
 
 
 def _stopped(key: str, saved: str, params, rules: ParkedRules | None, started: Callable[[], bool | None]) -> RemoteWriteRefused:
@@ -327,15 +311,6 @@ def _stopped(key: str, saved: str, params, rules: ParkedRules | None, started: C
     return RemoteWriteRefused(f"refused: no device state from the last {PARKED_FRESH:g} seconds says the car is still parked; " +
                               f"saved: {saved}; not saved from {key} on")
   return RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
-
-
-def _is_rivian(inputs: RuleInputs) -> bool:
-  """The car the Sunnylink page shows settings for, as the device's own screens tell it. A device that cannot
-  read which car it has is taken as on a Rivian; one that has not met a car yet is not."""
-  try:
-    return bool(inputs.capability("brand") == "rivian")
-  except Exception:
-    return True
 
 
 def _not_confirmed(source: str, key: str, saved: str, unconfirmed: list[str] | None) -> None:
@@ -348,107 +323,114 @@ def _not_confirmed(source: str, key: str, saved: str, unconfirmed: list[str] | N
                            f"saved: {saved}; nothing after {key} was written")
 
 
-def _stored_off(params, key: str) -> bool:
-  """Known to be stored off: read from its own file, and a value that cannot be read or is not a plain on or off is
-  not off."""
-  return read_switches(params, (key,), WRITER_WAIT) == (False,)
+_RETIRED_OFF = ("false", "0", "no")  # how a request or a backup spells a switch that is off, in any case
 
 
-def both_lane_corrections(items: dict[str, Any], params, inputs: RuleInputs) -> bool:
-  """Whether a request that touches Blendful or lane centering would leave both on, on a Rivian: only one of the
-  two runs there, and a remote write does not turn the other off for the driver (lane_correction.py). A value that
-  is not a plain off counts as on."""
-  if not any(key in items for key in LANE_CORRECTION_KEYS) or not _is_rivian(inputs):
-    return False
-  return not any(items[key] is False if key in items else _stored_off(params, key) for key in LANE_CORRECTION_KEYS)
+def retired_value(raw: Any) -> bool | None:
+  """What a request or a backup says of the Blendful switch of an earlier build: None when it does not name it,
+  False when it names it as off, True for anything else. `raw` is the value as sent, decoded from base64 where it
+  could be: a switch is sent as text, "False" or "0" for off. The builds that had the setting took every text but
+  a spelling of on for off. Here only a spelling of off is off, so nothing that cannot be read counts as off."""
+  if raw is None:
+    return None
+  if isinstance(raw, bool):
+    return raw
+  try:
+    text = bytes(raw).decode("utf-8") if isinstance(raw, (bytes, bytearray)) else raw
+    return not (isinstance(text, str) and text.lower() in _RETIRED_OFF)
+  except Exception:
+    return True
+
+
+def _retired_clear(retired: bool | None) -> bool:
+  """Not named at all, or named as off: nothing an earlier build's Blendful switch says stands in the way of lane
+  centering there. Named as anything else, lane centering was not what ran, or was not chosen alone."""
+  return retired is None or retired is False
+
+
+def _whole_configuration(items: dict[str, Any]) -> bool:
+  """Whether a backup holds each of lane centering's seven own settings as a value that can be used: a switch
+  as a plain on or off, a number as a finite one."""
+  for key in LANE_CENTERING_TUNING_KEYS:
+    value = items.get(key)
+    if not isinstance(value, bool) and not (isinstance(value, (int, float)) and math.isfinite(value)):
+      return False
+  return True
+
+
+def verified_restore(items: dict[str, Any], retired: bool | None, source: str) -> dict[str, Any]:
+  """What a backup being put back may store of lane centering. It is turned on from a backup only as the whole
+  configuration that was in effect where the backup was made: its switch on, each of its seven own settings in
+  the backup as a value that can be used, and the backup holding nothing of Blendful, or holding it as
+  off. A backup that holds the switch on without that puts it back off: with Blendful on beside it, neither ran,
+  or both did, and a switch without its own settings is no configuration. Everything else the backup holds is
+  put back as it is. A backup that does not name the switch leaves the stored one alone, and one that holds
+  only Blendful puts nothing of it back: the store has no such setting."""
+  if items.get(CENTERING_KEY) is not True or (_retired_clear(retired) and _whole_configuration(items)):
+    return items
+  cloudlog.warning(f"{source}.parked_only: the backup holds lane centering on without the whole configuration it ran with, " +
+                   "or beside Blendful: put back off")
+  return {**items, CENTERING_KEY: False}
 
 
 def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
-                  started: Callable[[], bool | None] = _no_started, one_lane_correction: bool = False,
-                  unconfirmed: list[str] | None = None, device: Callable[[], tuple[bool, float] | None] | None = None) -> None:
+                  started: Callable[[], bool | None] = _no_started, unconfirmed: list[str] | None = None,
+                  device: Callable[[], tuple[bool, float] | None] | None = None, retired: bool | None = None) -> None:
   """Write already decoded values. Check the whole request first, then for each key check the drive state and write
   straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
   writes. Keys written are appended to `written`. A drive that starts mid-request stops it there.
 
-  With `one_lane_correction`, on a Rivian, a request that would leave Blendful and lane centering both on is refused
-  whole, and the one being turned off is written before the one being turned on. The one being turned on is stored
-  by lane_correction.turn_on, which reads the other setting and stores this one under the lock a settings screen
-  takes for the same thing, so the two cannot each find the other off and both store theirs. Turning either off is
-  an ordinary write and is never refused for the other's sake: that is how both on is cleared. For both, whatever
-  has to be waited for comes first, and the drive state is checked last of all, straight before the write, by a
-  check that waits for nothing. Neither is counted as saved until it has been read back from the
-  store as the byte written: a write that did not land stops the request there, with what was saved before it
-  reported, so the one to be turned on is never stored beside one whose off did not land. One that was handed to
-  the store and could not be read back is neither saved nor not saved. It stops the request too, is appended to
-  `unconfirmed` and reported as such, so the caller can tell the page to look again.
-  On any other car the request is written as it came, in its own order. A settings write asks for this. A backup
-  restore does not: it puts back what the backup holds, and both on then runs neither.
+  `retired` is what the same request holds for the Blendful switch of an earlier build (retired_value), which is
+  never among `items`: this build has no such setting, and nothing is stored for it. A request that names it as
+  anything but off and turns lane centering on is refused whole. It asks for both, and both is what never ran.
 
-  PARKED_EVIDENCE_KEYS (lane centering's seven own settings and both lane correction switches) are stored the same
-  way by every caller and on every car: the drive state checked last of all and straight before the write, and the
-  setting counted as saved only once it has been read back from the store as the bytes written. On a Rivian a
-  settings write of a switch keeps the one-at-a-time path above; every other protected write uses
-  lane_correction.store_value, including a backup that intentionally restores both switches on. One that did not
+  PARKED_EVIDENCE_KEYS (lane centering's switch and its seven own settings) are stored the same way by every
+  caller and on every car: the drive state checked last of all and straight before the write, and the setting
+  counted as saved only once it has been read back from the store as the bytes written. The switch is turned on
+  by lane_correction.turn_on alone, under the lock a settings screen takes for the same thing, with what an
+  earlier build left in the store read as out of the way first, and it is written after everything else in the
+  request, so it is not on beside settings of its own that did not land. It is turned off by
+  lane_correction.turn_off, and its own settings are stored by lane_correction.store_value. One that did not
   land, or that the store could not write at all, stops the request there, with what was saved before it reported:
-  it is never passed over in silence with the request answered as saved. One that could not be read back is
-  neither saved nor not saved, as above.
-  They need the parked evidence a settings screen needs wherever their existing rules do not explicitly allow an
-  onroad remote write: `device`, the writer's own device state, valid, no older than PARKED_FRESH and saying no
-  drive has started (lane_correction.parked_by_device). Every restore of one needs it; a remote Blendful write keeps
-  its onroad exemption only in an established current drive on a recognized non-Rivian. The stored parked record still reads parked at
-  the start of a drive, and `started` says nothing of how old or how valid what it goes by is. Applicability is
-  evaluated at admission and again last of all before every write, with fresh current-car identity each time.
-  Without required evidence the request is refused whole, or stopped before that write."""
+  it is never passed over in silence with the request answered as saved. One that was handed to the store and
+  could not be read back is neither saved nor not saved. It stops the request too, is appended to `unconfirmed`
+  and reported as such, so the caller can tell the page to look again.
+  They need the parked evidence a settings screen needs: `device`, the writer's own device state, valid, no older
+  than PARKED_FRESH and saying no drive has started (lane_correction.parked_by_device). The stored parked record
+  still reads parked at the start of a drive, and `started` says nothing of how old or how valid what it goes by
+  is. Without that evidence the request is refused whole, or stopped before that write."""
   check_remote_write(items, params, rules, source, started)
-  protected = [key for key in items if _needs_parked_evidence(key, params, rules, one_lane_correction, device)]
+  protected = [key for key in items if _needs_parked_evidence(key)]
   if protected and not _device_parked(device, started):
     cloudlog.warning(f"{source}.parked_only: refused, no fresh device state says parked: {', '.join(protected)}")
     raise RemoteWriteRefused(f"refused, nothing was saved: {', '.join(protected)} can only change while parked, and no device state " +
                              f"from the last {PARKED_FRESH:g} seconds says the car is parked")
-  # asked only of a request that names one of the two: any other is written as it always was, on every car
-  inputs = DeviceRuleInputs(params)
-  rivian = one_lane_correction and any(key in items for key in LANE_CORRECTION_KEYS) and _is_rivian(inputs)
-  if rivian:
-    if both_lane_corrections(items, params, inputs):
-      cloudlog.warning(f"{source}.parked_only: refused, Blendful and lane centering would both be on")
-      raise RemoteWriteRefused("refused, nothing was saved: on a Rivian only one of Blendful and Lane Centering can be on. " +
-                               "Turn the other off first")
-    turned_on = [key for key in LANE_CORRECTION_KEYS if key in items and items[key] is not False]
-    items = {**{k: v for k, v in items.items() if k not in turned_on}, **{k: items[k] for k in turned_on}}
+  if CENTERING_KEY in items and items[CENTERING_KEY] is not False:
+    if not _retired_clear(retired):
+      cloudlog.warning(f"{source}.parked_only: refused, the request turns lane centering on and names {RETIRED_KEY} as on")
+      raise RemoteWriteRefused(f"refused, nothing was saved: the request also turns on {RETIRED_KEY}, which is no longer part of " +
+                               "RivPilot. Turn Lane Centering on by itself, while parked")
+    items = {**{k: v for k, v in items.items() if k != CENTERING_KEY}, CENTERING_KEY: items[CENTERING_KEY]}
   for key, value in items.items():
     def parked(key=key) -> bool:
       # the stored record and what the writer was told first, the writer's own device state last
-      return not _refused_now([key], params, rules, started) and \
-             (not _needs_parked_evidence(key, params, rules, one_lane_correction, device) or _device_parked(device, started))
+      return not _refused_now([key], params, rules, started) and (not _needs_parked_evidence(key) or _device_parked(device, started))
 
     if not parked():
       cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
       saved = ", ".join(written) or "nothing"
       raise _stopped(key, saved, params, rules, started)
-    if rivian and key in LANE_CORRECTION_KEYS and value is not False:
-      if value is not True:  # neither on nor off: not something to store in a switch
-        cloudlog.error(f"{source}.exception {key}: not a boolean")
-        continue
-      # under the lock: the other setting read as off, which may wait, the drive state checked after it and last
-      # of all, and this one stored before the lock is given up
-      outcome = turn_on(params, key, parked)
-      if outcome == CONFIRMED:
-        written.append(key)
-        continue
-      saved = ", ".join(written) or "nothing"
-      if outcome == UNCONFIRMED:
-        _not_confirmed(source, key, saved, unconfirmed)
-      if not parked():
-        cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
-        raise _stopped(key, saved, params, rules, started)
-      cloudlog.warning(f"{source}.parked_only: {other(key)} is on or being changed, or {key} was not stored, stopped before {key}")
-      raise RemoteWriteRefused(f"refused: {other(key)} was turned on during the request, the settings were busy, or {key} " +
-                               f"could not be stored; saved: {saved}; not saved from {key} on")
-    if (rivian and key in LANE_CORRECTION_KEYS) or key in PARKED_EVIDENCE_KEYS:
-      # A Rivian settings write turning a switch off keeps its ordinary write. Every other protected value,
-      # switches in a backup included, is written and read back as its own bytes. The store does not say when a
-      # write failed, so none is counted as saved until its actual value has been read back.
-      outcome = turn_off(params, key, parked) if rivian and key in LANE_CORRECTION_KEYS else store_value(params, key, value, parked)
+    if key in PARKED_EVIDENCE_KEYS:
+      # The store does not say when a write failed, so none is counted as saved until its actual value has been
+      # read back. The switch goes on through turn_on and off through turn_off: nothing else stores it
+      if key != CENTERING_KEY:
+        outcome = store_value(params, key, value, parked)
+      elif value is True:
+        outcome = turn_on(params, parked)
+      elif value is False:
+        outcome = turn_off(params, parked)
+      else:  # neither on nor off: not something to store in a switch
+        outcome = REJECTED
       if outcome == CONFIRMED:
         written.append(key)
         continue

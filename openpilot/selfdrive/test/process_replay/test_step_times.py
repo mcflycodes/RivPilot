@@ -17,8 +17,10 @@ import openpilot.cereal.messaging as messaging
 from openpilot.selfdrive.test.process_replay import process_replay
 from openpilot.selfdrive.test.process_replay.process_replay import ProcessContainer, StepRefused, StepTimes
 from openpilot.sunnypilot.selfdrive.controls.lib import lane_correction
-from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandHistory, CommandProofs, stamp_command
+from openpilot.sunnypilot.selfdrive.controls.lib.lane_correction import CommandProofs, LaneCorrection, stamp_command
 
+# What a statement says of its command. BLENDFUL is what the model process of a build that had Blendful said of a
+# command that held some of it: no process of this build says it, and a log of such a build, replayed, still does
 NONE, BLENDFUL, UNKNOWN = "none", "blendful", "unknown"
 
 
@@ -36,7 +38,9 @@ def statement(about, log_time=None, names=None, says=NONE, valid=True):
   sp = messaging.new_message('modelDataV2SP')
   sp.valid = valid
   sp.logMonoTime = max(about.logMonoTime - 1, 0) if log_time is None else log_time
-  stamp_command(sp.modelDataV2SP, about.modelV2, about.logMonoTime if names is None else names, says == BLENDFUL, named=says != UNKNOWN)
+  stamp_command(sp.modelDataV2SP, about.modelV2, about.logMonoTime if names is None else names, named=says != UNKNOWN)
+  if says == BLENDFUL:
+    sp.modelDataV2SP.command.laneCorrection = LaneCorrection.blendful
   return sp.as_reader()
 
 
@@ -51,7 +55,7 @@ class Controls:
 
   def ask(self):
     """One control frame. Before any command was read there is nothing to add to."""
-    self.answers.append(self.holds is not None and self.proofs.free_of_blendful(self.holds.modelV2, self.holds.logMonoTime))
+    self.answers.append(self.holds is not None and self.proofs.says_none(self.holds.modelV2, self.holds.logMonoTime))
 
   def step(self, msgs, commands_first=False, lost=()):
     """The outputs of one step, read in one of the orders controlsd can read them in. `lost` are statements it never
@@ -649,15 +653,14 @@ class TestStepTimes(unittest.TestCase):
 
   def test_every_frame_of_a_long_run_is_carried_over(self):
     # A model process as it publishes, frame after frame: every command is named by its own statement before and
-    # after, the Blendful ones are still Blendful, and nothing is said for a frame that said nothing
+    # after, the ones a build running Blendful said held it are still said to, and nothing is said for a frame that
+    # said nothing
     for blendful_from in (None, 0, 700):
-      history, step_times, controls, original = CommandHistory(), StepTimes(), Controls(), Controls()
+      step_times, controls, original = StepTimes(), Controls(), Controls()
       expected = []
       for frame in range(2000):
-        if blendful_from is not None and frame >= blendful_from:
-          history.note(True, 0.0)
         c = command(1_000_000_000 + frame * 50_000_000, frame=frame, curvature=0.0001 * (frame % 50))
-        says = UNKNOWN if frame % 97 == 96 else BLENDFUL if history.blendful else NONE
+        says = UNKNOWN if frame % 97 == 96 else BLENDFUL if blendful_from is not None and frame >= blendful_from else NONE
         step = [statement(c, says=says), c]
         original.step(step)
         controls.step(step_times.retime(step, 9_000_000_000 + frame * 50_000_000))

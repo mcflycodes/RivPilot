@@ -323,7 +323,7 @@ def main(demo=False):
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
-  # This runtime has no Blendful. Nothing ever notes any in this history, so every command is said to hold none
+  # This process adds nothing to the model's own steering, and says so with every command it publishes, each named once
   command_history = CommandHistory()
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
                   "carControl", "controlsState", "lateralDelay"])
@@ -487,7 +487,7 @@ def main(demo=False):
 
       fill_driving_model_data(drivingdata_send, modelv2_send)
       fill_pose_msg(posenet_send, model_output, meta_main.frame_id, vipc_dropped_frames, meta_main.timestamp_eof, extrinsics_calibration_seen)
-      # This runtime has no Blendful, and says so with every command: sunnypilot/selfdrive/controls/lib/lane_correction.py
+      # Said with every command, that it holds nothing but the model's own steering: sunnypilot/selfdrive/controls/lib/lane_correction.py
       publish_command(pm, modelv2_send, mdv2sp_send, command_history)
       pm.send('drivingModelData', drivingdata_send)
       pm.send('cameraOdometry', posenet_send)

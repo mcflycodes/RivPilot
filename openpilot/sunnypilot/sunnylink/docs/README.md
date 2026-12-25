@@ -188,31 +188,34 @@ restore:
   (locked on every car; only the Rivian planner reads them), the camera speed mode and offset (`SpeedLimitMode`,
   `SpeedLimitOffsetType`, `SpeedLimitValueOffset`, locked unless this drive's `CarParams` names a recognized car
   that is not a Rivian; `CarParams` is cleared at drive start, so they stay locked until the car is identified),
-  the two maneuver test modes, every lane centering setting (locked on every car, so the lock does not
-  depend on the car being identified), and `Blendful` (locked like the camera speed settings: unless this
-  drive's `CarParams` names a recognized car that is not a Rivian). The Sunnylink page is unchanged.
-- On a Rivian only one of `Blendful` and `LaneCenteringEnabled` runs, and both on runs neither (see
-  [RIVIAN_LANE_CENTERING.md](../../../../docs/RIVIAN_LANE_CENTERING.md)). `saveParams` refuses, whole and before
-  anything is written, a request that would leave both on: a value written, or stored where the request does not
-  write it, counts as on unless it is a plain off. One that was never stored is off: lane centering is on only
-  where it was stored on, and a start stores off where it finds no value. It does not turn the other one off. Turning either off is
-  always saved, whatever model is selected, and when one request turns one off and the other on, the off is
-  written first. The one turned on is stored by `lane_correction.turn_on`, under a lock file beside the params
-  store's own that the device's screens take for the same thing: the drive state and the other setting are read
-  and this one is stored with no other such writer in between, so a screen and a remote write cannot each find the
-  other off and both store theirs. A screen stores either setting nowhere else on a Rivian: the switch widget's own
-  write after a press is dropped (`selfdrive/ui/sunnypilot/lane_correction.py`), so it cannot land behind a remote
-  change. A write that cannot get its turn within a second saves nothing from that key on and says so. The car is the `brand` capability, as on the page; a brand that cannot be read is treated as a
-  Rivian, and a device that has not met a car yet is not. On any other car, and for a request that names neither
-  setting, the request is written as it came, in its own order. A backup restore is not judged this way: it puts
-  back what the backup holds, and a backup with both on leaves both on and neither running until one is turned off.
+  the two maneuver test modes, and every lane centering setting (locked on every car, so the lock does not
+  depend on the car being identified). The Sunnylink page is unchanged.
+- RivPilot has no Blendful (see [RIVIAN_LANE_CENTERING.md](../../../../docs/RIVIAN_LANE_CENTERING.md)). The
+  settings store has no `Blendful` setting, the page does not show one, and nothing is ever stored for it.
+  `saveParams` drops the key from a request that still names it, from a page that has not reloaded, and writes
+  the rest. A request that turns `LaneCenteringEnabled` on and names `Blendful` as anything but off is refused
+  whole, before anything is written: it asks for both.
+- `LaneCenteringEnabled` is stored on by `lane_correction.turn_on` alone, for `saveParams`, for a backup
+  restore and for the device's screens, on every car: under a lock file beside the params store's own, with
+  what an earlier build's Blendful switch left in the store read as not there or off, the drive state checked
+  after that and last of all, and the value read back. While such a leftover is in the store and does not say
+  off, the request is answered `not saved`: the next start settles it and stores lane centering off, and it can
+  be turned on after that. The switch is written after everything else in the request. It is turned off by
+  `lane_correction.turn_off`, which is held up by nothing but the drive state. A screen stores the setting
+  nowhere else: the switch widget's own write after a press is dropped
+  (`selfdrive/ui/sunnypilot/lane_correction.py`), so it cannot land behind a remote change. A write that cannot
+  get its turn within a second saves nothing from that key on and says so.
+- A backup restore never puts `Blendful` back. It turns `LaneCenteringEnabled` on only as a whole
+  configuration: the backup holds the switch on, each of lane centering's seven own settings as a usable value,
+  and no `Blendful`, or `Blendful` as off (`parked_only.verified_restore`). A backup that holds the
+  switch on without that puts it back off, and everything else it holds is put back as it is.
 - Lane centering's own settings (everything it reads but `LaneCenteringEnabled`) are stored by
   `lane_correction.store_value`, for `saveParams` and for a backup restore, on every car: the drive state is
   checked last of all and straight before the write, and the setting is reported saved only once it has been read
   back from the store as the bytes written. One that did not land, or whose value is not of the setting's type,
   stops the request there with `not saved: <key> could not be stored; saved: ...; not saved from <key> on`. It is
   not passed over with the request answered as saved. One that was written and could not be read back is reported
-  as `not confirmed`, as for the two switches, and `ParamsVersion` is bumped so the page looks again.
+  as `not confirmed`, as for the switch, and `ParamsVersion` is bumped so the page looks again.
   They also need the writer's own device state (`write_guarded(..., device=...)`): valid, no older than
   `lane_correction.PARKED_FRESH` and saying no drive has started, as on the device's screen. `IsOffroad` still
   reads parked at the start of a drive. `sunnylinkd` keeps the last valid `deviceState` its long-poll loop received

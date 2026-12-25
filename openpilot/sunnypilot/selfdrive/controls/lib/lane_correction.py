@@ -1,37 +1,41 @@
 """
-RivPilot: Blendful and lane centering are never in the same Rivian steering command.
+RivPilot: which stored settings select lane centering on a Rivian, and the statement every steering command carries.
 
-Two optional features nudge the steering command toward the middle of the lane. Blendful adds its correction
-inside the model process (sunnypilot/modeld_v2), to the command that process publishes. Lane centering adds its
-own in controlsd, to the command it reads. Each used to read only its own setting, on its own timer, so a
-Rivian with both on got both in the same steering frame, added together.
+Lane centering is the one optional feature that nudges the steering command toward the middle of the lane. It is
+added in controlsd, to the command it reads from the model process. Earlier builds had a second one, Blendful,
+added inside the model process, and a Rivian with both on could get both in the same steering frame. This build
+has no Blendful: no process computes it, no screen and no remote write stores it, a backup does not put it back,
+and the settings store has no setting of that name. What is left of it here is what keeps its removal from
+turning lane centering on, and what keeps a command from a build that had it out of lane centering's hands.
 
-Two things keep them apart. Neither is a record one process leaves for another to act on later.
+The switch. Lane centering runs only where its switch is stored on. Nothing but a stored value of exactly on
+selects it, and one function stores that: turn_on(), for a screen, a remote write and a backup being put back,
+each of which asks that the car is parked. A switch that is missing is not a choice, and neither is what an
+earlier build ran by default. Stored values go missing without anyone choosing that: a build that does not have
+the setting deletes it when it starts, and going back to one and forward again leaves nothing stored. What is
+found then is off, here and in the default the manager stores at the next start, until it is turned on again,
+parked.
 
-The settings. On a Rivian one of the two runs only when it is stored on and the other is stored off. Both on,
-or a value that cannot be read, selects neither, and the drive runs on the model's own steering. Each process
-reads both settings itself and nothing rewrites either one: both choices stay as the driver stored them. A
-screen or a remote write turns one on through turn_on() alone, which reads the other and stores this one under
-a lock every such writer takes, in whatever process, so two of them cannot each find the other off.
+What an earlier build left. Such a build stored its Blendful switch in a file of that name (RETIRED_KEY). This
+build never writes that file and the store deletes it at the next start, as it deletes every file it has no
+setting for. Lane centering must not come on because that file went away: with both stored on neither ran
+there, and with only Blendful on lane centering was not what was chosen. So the file is read once more before
+it is deleted (settle_at_start), and while it is in the store every reader still reads it beside the switch:
+lane centering is selected only while the file is not there or holds exactly off. Lane centering is kept on
+across a start only as the whole configuration that was in effect before: its switch stored exactly on, the
+leftover not there or stored exactly off, and each of its own settings stored as a value that can be read. A
+switch that survived without that is stored off at the start, and stays off until it is turned on, parked.
+Nothing here ever stores it on.
 
 The two are read as one pair, as the store held them at one moment (snapshot()): under the lock the store itself
-holds while it changes any value, so no write of either setting, by any writer, lands between the two reads. A
-pair put together from two moments could be one that was never stored, and select a correction nobody chose.
-Each is read from its own file and counts as on or off only when that file holds exactly that. A file that
-cannot be read, or holds anything else, is not known, which selects nothing: it is never taken for the default,
-as the store itself takes it. Only a switch that was never stored counts as something it does not hold, and that
-is off, for both of them: Blendful by its declared default, lane centering whatever is declared for it.
+holds while it changes any value, so no write, by any writer, lands between the two reads. Each is read from its
+own file and counts as on or off only when that file holds exactly that. A file that cannot be read, or holds
+anything else, is not known, which selects nothing: it is never taken for a default or for off. Only a file that
+is not there, in a folder that was opened, counts as something it does not hold, and that is off, for both.
 
-Lane centering is on only where it was turned on. Nothing but a stored value of exactly on selects it, and the
-only things that store one are the writers below, each of which asks that the car is parked: a screen, a remote
-write, a backup being put back. A switch that is missing is not a choice, and neither is what an earlier build
-ran by default. Stored values go missing without anyone choosing that: a build that does not have the setting
-deletes it when it starts, and going back to one and forward again leaves nothing stored. What is found then is
-off, here and in the default the manager stores at the next start, until it is turned on again, parked.
-
-The two steering processes never wait for that lock. While a write is in progress the pair read last stands,
-for a second at most on the clock of the process's own cycle, or the same in frames if that comes first
-(Selection). A read that fails for any other reason is not waited out: nothing is selected from that frame on.
+The steering process never waits for that lock. While a write is in progress the pair read last stands, for a
+second at most on the clock of the process's own cycle, or the same in frames if that comes first (Selection).
+A read that fails for any other reason is not waited out: nothing is selected from that frame on.
 
 A screen or a remote write checks that the car is parked last of all, after everything it had to wait for, and
 takes nothing as stored that it has not read back as the byte it wrote (turn_on(), turn_off(), read_back()): the
@@ -44,35 +48,33 @@ by a check that waits for nothing, and nothing counted as saved that was not rea
 file as the bytes written. Each of them stands alone, so there is no other setting to read first and no turn to
 take.
 
-Whether a write can land during a read at all. The pair is read for steering only by controlsd and the model
-process, which run only during a drive. Every writer this tree has checks that the car is parked right before
-each write of either setting: the screens, a remote write, a backup being put back (sunnylink/parked_only.py), and
-the manager sets a missing value to its default, off for both, before any drive. So a write reaches a running reader only when
-its check passed while parked and the write itself was held up past the start of the drive, and each such
-operation has one write in flight at most: several writes inside one read would take as many operations, all
-held up at once. Nothing here leans on that. The pair is one moment's whatever is written, by however many
-writers, in whatever order. The limit is a value put into the store's folder without the store, as a file: that
-takes no lock. The statement checked on every command does not depend on the settings and holds then as well.
+Whether a write can land during a read at all. The pair is read for steering only by controlsd, which runs only
+during a drive. Every writer this tree has checks that the car is parked right before each write: the screens, a
+remote write, a backup being put back (sunnylink/parked_only.py), and the manager settles what an earlier build
+left and sets a missing value to its default, off, before any drive. So a write reaches a running reader only
+when its check passed while parked and the write itself was held up past the start of the drive. Nothing here
+leans on that. The pair is one moment's whatever is written, by however many writers, in whatever order. The
+limit is a value put into the store's folder without the store, as a file: that takes no lock. The statement
+checked on every command does not depend on the settings and holds then as well.
 
-The command. Settings are read at different moments by two processes, so they cannot be what keeps one
-steering frame clean. The model process says, for every command it publishes, whether it has ever run Blendful.
-It says so in modelDataV2SP, sent before the modelV2 that carries the command, and names that one message: by
-the log time it was made with, and by the frame id, frame timestamp and curvature it carries. The clock that
-log time is read from only runs forward, so a message made later, by this process or by one started after it,
-has another. controlsd adds lane centering only to a command it holds exactly that statement for, saying none.
-Any other command gets no correction on that frame, and what lane centering was adding is dropped at once, not
-faded: nothing said, a statement about a different message, one that does not name a message, an older
-build's, one whose own event does not hold up, or Blendful. A model process that starts again and sends the
-same frame, timestamp and curvature sends a different message, which nothing said earlier is about. Once a
-model process has run Blendful it says so for the rest of its life. The command is smoothed against the one
-before it and held at a standstill, so a share of an old correction has no frame on which it is certainly gone.
+The command. The model process says, for every command it publishes, what that command holds beside the model's
+own steering. It says so in modelDataV2SP, sent before the modelV2 that carries the command, and names that one
+message: by the log time it was made with, and by the frame id, frame timestamp and curvature it carries. The
+clock that log time is read from only runs forward, so a message made later, by this process or by one started
+after it, has another. Both model processes of this build add nothing and say none. controlsd adds lane
+centering only to a command it holds exactly that statement for. Any other command gets no correction on that
+frame, and what lane centering was adding is dropped at once, not faded: nothing said, a statement about a
+different message, one that does not name a message, one whose own event does not hold up, or one that says
+Blendful, as a build that had it said of its commands and a recording of such a drive still does. A model process
+that starts again and sends the same frame, timestamp and curvature sends a different message, which nothing said
+earlier is about.
 
 A statement is about one message and is never read as leave to do anything later. controlsd keeps the last two
 it received only because the two messages arrive separately: the command it reads may be the one before the
 newest statement. What a statement said is not lost when it is dropped to make room: a message named by a
 dropped statement, or older than one, is never let through afterwards (CommandProofs.add).
 
-Cars other than a Rivian are as before. Lane centering never runs there and Blendful follows its own setting.
+Cars other than a Rivian: lane centering never runs there, and nothing else is added to the command.
 
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
@@ -90,13 +92,19 @@ from typing import Any
 
 from openpilot.cereal import custom
 
-BLENDFUL_KEY = "Blendful"
 CENTERING_KEY = "LaneCenteringEnabled"
-KEYS = (BLENDFUL_KEY, CENTERING_KEY)
+# The file an earlier build kept its Blendful switch in. Not a setting of this build: nothing here writes it, the
+# store has no such key and deletes the file at the next start. It is only ever read, beside the switch
+RETIRED_KEY = "Blendful"
+KEYS = (RETIRED_KEY, CENTERING_KEY)
 
 NONE = "none"
-BLENDFUL = "blendful"
 CENTERING = "centering"
+
+KEPT = "kept"            # settle_at_start: lane centering was stored on as a whole configuration, and is left so
+NOT_ON = "not on"        # it was not stored on: there is nothing a start could take for a choice
+TURNED_OFF = "turned off"  # it was stored on without that, and is stored off now, or not stored at all
+NOT_SETTLED = "not settled"  # it could not be read, or could not be stored off: the leftover is left where it is
 
 LaneCorrection = custom.ModelDataV2SP.Command.LaneCorrection
 PROOFS_KEPT = 2
@@ -105,6 +113,7 @@ LOCK_TIMEOUT = 1.0  # s, the longest a writer waits for another to finish. One h
 STORE_LOCK_NAME = ".lock"  # the store's own: Params::put, remove and clearAll hold it while they change a value
 SNAPSHOT_WAIT = 0.05  # s, the longest a reader that may wait does so for a write in progress to finish
 WRITER_WAIT = 0.25  # s, the same for a writer, which reads right before and right after its own write
+START_WAIT = 2.0  # s, the same for a start (settle_at_start), which has nothing to keep up with yet
 PARKED_FRESH = 2.0  # s, how old the device state a parked-only write is made on may be. It is sent twice a second
 VALUE_MOST = 64  # bytes, the longest value store_value() writes and reads back: a number or a switch is far shorter
 SELECTION_PATIENCE = 1.0  # s, how long the pair last read stands in for a newer one while the store is busy
@@ -127,19 +136,15 @@ _ABSENT = "absent"        # of one switch's file: not there, in a folder that wa
 _NOT_PLAIN = "not plain"  # there, and not a regular file holding exactly 1 or 0
 _UNREAD = "unread"        # could not be opened or read
 _FAILED = "failed"        # of a whole reading: the lock file or the folder of values could not be opened
+_WHOLE = "its own settings"  # settle_at_start: asked beside the pair, at the same moment
 
 
 # ***** the settings *****
 
-def other(key: str) -> str:
-  return CENTERING_KEY if key == BLENDFUL_KEY else BLENDFUL_KEY
-
-
-def selected(blendful, centering) -> str:
-  """Which correction two setting values select. Anything but one plain True and one plain False is neither."""
-  if blendful is True and centering is False:
-    return BLENDFUL
-  if centering is True and blendful is False:
+def selected(retired, centering) -> str:
+  """What the pair selects: lane centering, only with its switch a plain True and what an earlier build left a
+  plain False. Anything else is nothing: nothing in this build runs for the leftover."""
+  if centering is True and retired is False:
     return CENTERING
   return NONE
 
@@ -147,15 +152,6 @@ def selected(blendful, centering) -> str:
 def _store_root(params) -> str:
   """The folder the store keeps its own lock file in: the one above its values."""
   return os.path.dirname(os.path.normpath(params.get_param_path()))
-
-
-def _declared(params, key: str) -> bool | None:
-  """What a switch that was never stored counts as: its declared default, if it has one."""
-  try:
-    value = params.get_default_value(key)
-  except Exception:
-    return None
-  return value if isinstance(value, bool) else None
 
 
 def _file(values: int, key: str) -> bool | str:
@@ -178,23 +174,15 @@ def _file(values: int, key: str) -> bool | str:
   return True if held == b"1" else False if held == b"0" else _NOT_PLAIN
 
 
-def never_stored(params, key: str) -> bool | None:
-  """What a switch that was never stored counts as. Lane centering: off, and not by its declared default, so
-  that no default declared for it, here or by another build, can turn it on. It runs only where it is stored
-  on. Blendful: its declared default, which is off."""
-  if key == CENTERING_KEY:
-    return False
-  return _declared(params, key)
-
-
-def _switch(params, values: int, key: str) -> bool | None:
-  """One switch, from its own file in the opened folder of values. On is a regular file that holds exactly 1,
-  off one that holds exactly 0. A file that is not there, in a folder that was opened, is a switch never stored
-  (never_stored): off, for lane centering. Anything else is not known, and never taken for a default or for
-  off: a file that cannot be opened or read, a link, a folder, an empty file, any other contents."""
+def _switch(values: int, key: str) -> bool | None:
+  """One of the pair, from its own file in the opened folder of values. On is a regular file that holds exactly
+  1, off one that holds exactly 0. A file that is not there, in a folder that was opened, is off, whatever any
+  build declares or declared as a default: lane centering runs only where it is stored on, and a leftover that
+  is not there is nothing an earlier build left. Anything else is not known, and never taken for a default or
+  for off: a file that cannot be opened or read, a link, a folder, an empty file, any other contents."""
   held = _file(values, key)
   if held is _ABSENT:
-    return never_stored(params, key)
+    return False
   return held if isinstance(held, bool) else None
 
 
@@ -235,14 +223,14 @@ def read_switches(params, keys: tuple[str, ...], wait: float = 0.0) -> tuple[boo
   land between two reads, and reading again cannot tell a value that never changed from one changed and put
   back. So all are read while this holds, shared, the lock the store takes for itself whenever it changes a
   value: every put, remove and clear, of any key, by any process, holds it across the change (common/params.cc).
-  No write lands while it is held here, whoever makes it: a screen, a remote write, a backup being put back,
-  turning one off. They are read from the files themselves, not through the store, which gives a value it could
+  No write lands while it is held here, whoever makes it: a screen, a remote write, a backup being put back.
+  They are read from the files themselves, not through the store, which gives a value it could
   not read, or could not make sense of, as if it had never been stored.
 
   None, and only then, when a write was in progress: the lock was busy for all of `wait`, and with no `wait` it
   is not waited for at all. The caller may ask again. Anything else that goes wrong is no such thing and is
   answered at once: a lock file or a folder of values that cannot be opened gives every switch as not known."""
-  held = _read(params, keys, wait, lambda values, key: _switch(params, values, key))
+  held = _read(params, keys, wait, _switch)
   return (None,) * len(keys) if isinstance(held, str) else held
 
 
@@ -262,15 +250,15 @@ def read_back(params, key: str, value: bool, wait: float = WRITER_WAIT) -> Outco
 
 
 def snapshot(params, wait: float = 0.0) -> tuple[bool | None, bool | None] | None:
-  """The two settings (Blendful, lane centering) as the store held them at one moment: read_switches. None only
-  when a write was in progress."""
+  """The pair (what an earlier build left, lane centering's switch) as the store held it at one moment:
+  read_switches. None only when a write was in progress."""
   pair = read_switches(params, KEYS, wait)
   return None if pair is None else (pair[0], pair[1])
 
 
 def stored(params) -> tuple[bool | None, bool | None]:
-  """The two settings as the store held them at one moment, for a reader that may wait a little for a write in
-  progress. One that is not known is None, and so are both when no pair could be had. None selects nothing."""
+  """The pair as the store held it at one moment, for a reader that may wait a little for a write in progress.
+  One that is not known is None, and so are both when no pair could be had. None selects nothing."""
   pair = snapshot(params, SNAPSHOT_WAIT)
   return (None, None) if pair is None else pair
 
@@ -279,32 +267,25 @@ def selection(params) -> str:
   return selected(*stored(params))
 
 
-def in_conflict(params) -> bool:
-  """Both stored on: neither runs on a Rivian until one of them is turned off."""
-  blendful, centering = stored(params)
-  return blendful is True and centering is True
+def held_off(params) -> bool:
+  """Lane centering stored on beside a leftover that is not plainly off: it does not run, and a start stores it
+  off (settle_at_start)."""
+  retired, centering = stored(params)
+  return centering is True and retired is not False
 
 
 def centering_selected(params) -> bool:
-  """Lane centering is the one the settings select."""
+  """Lane centering is what the settings select."""
   return selection(params) == CENTERING
 
 
 def centering_choice(pair: tuple[bool | None, bool | None]) -> tuple[bool, bool]:
   """What controlsd takes from a pair: whether it selects lane centering, and, when it does not, whether that is
-  plainly the driver's choice of no correction at all: both read, and both off. Only then may what lane centering
-  was adding be eased out. Both on, Blendful on, or a setting that cannot be read is no such choice: nothing of
-  lane centering's may stay in the command while it is not known that nothing else goes in."""
-  blendful, centering = pair
-  return selected(blendful, centering) == CENTERING, blendful is False and centering is False
-
-
-def blendful_selected(params, brand: str) -> bool:
-  """On a Rivian Blendful runs only when the settings select it. Other cars follow the Blendful setting alone, as
-  before. The model process asks through BlendfulSwitch, which does not wait for the store."""
-  if brand != 'rivian':
-    return bool(params.get_bool(BLENDFUL_KEY))
-  return selection(params) == BLENDFUL
+  plainly the driver's choice of no correction: both read, and both off. Only then may what lane centering was
+  adding be eased out. A leftover that is on, or anything that cannot be read, is no such choice, and what lane
+  centering was adding is taken out at once."""
+  retired, centering = pair
+  return selected(retired, centering) == CENTERING, retired is False and centering is False
 
 
 def cycle_time(recorded: int) -> float:
@@ -323,8 +304,8 @@ def on_recorded_time() -> bool:
 
 
 class Selection:
-  """The pair of settings one of the two steering processes acts on: the last one it read as the store held it at
-  one moment. Those processes run a loop that must not wait, so they never wait for the store. When a new
+  """The pair the steering process acts on: the last one it read as the store held it at one moment. That
+  process runs a loop that must not wait, so it never waits for the store. When a new
   reading is asked for while a write is in progress, the pair read last goes on standing and the store is asked
   again on every frame. It stands until the earlier of two limits, both counted from the first time the store
   was busy and neither started over by its being busy again or by another refresh: `seconds` on the caller's
@@ -364,40 +345,6 @@ class Selection:
     self.owed += 1
     if self.owed > self._frames or not 0.0 <= now - self._missed_at < self._seconds:
       self.pair = (None, None)
-
-
-class BlendfulSwitch:
-  """The model process's Blendful switch. On a Rivian it is on only while the settings select Blendful, read as
-  one pair (Selection). Other cars follow the Blendful setting alone, as before. `now` is cycle_time() of the
-  camera frame."""
-  def __init__(self, params, brand: str, frames: int, now: float):
-    self._params = params
-    self._selection = Selection(params, frames, now) if brand == 'rivian' else None
-    self._alone = False
-    if self._selection is None:
-      self.refresh(now)
-
-  def refresh(self, now: float) -> None:
-    """Each time the process refreshes its settings."""
-    if self._selection is not None:
-      self._selection.ask(now)
-    else:
-      self._alone = bool(self._params.get_bool(BLENDFUL_KEY))
-
-  def frame(self, now: float) -> bool:
-    """Once every model frame: whether Blendful runs on it."""
-    if self._selection is None:
-      return self._alone
-    self._selection.frame(now)
-    return selected(*self._selection.pair) == BLENDFUL
-
-
-def may_turn_on(params, key: str, wait: float = WRITER_WAIT) -> bool:
-  """A settings screen or a remote write on a Rivian: one of the two may be turned on only while the other is
-  known to be stored off (read_switches). Not known is not off. Nothing turns the other off for the driver.
-  Turning either off is always allowed."""
-  held = read_switches(params, (other(key),), wait)
-  return held is not None and held[0] is False
 
 
 def _lock_path(params) -> str:
@@ -549,57 +496,119 @@ def _write(params, key: str, value: bool, needed: dict[str, bool], still_allowed
     return UNCONFIRMED
 
 
-def turn_on(params, key: str, still_allowed: Callable[[], bool] | None = None) -> Outcome:
-  """The one way a settings screen or a remote write turns Blendful or lane centering on, on a Rivian. Under
-  the lock, and with nothing else in between: the other setting read as stored off, the caller's own check
-  (parked, say) after that and last of all, this one stored on, and read back (_write). CONFIRMED when it was
-  read back on. REJECTED when the store does not hold it: the other is on or not known, the caller's check
-  failed, the lock could not be had, or the write did not land. UNCONFIRMED when it was written and could not be
-  read back."""
+def turn_on(params, still_allowed: Callable[[], bool] | None = None) -> Outcome:
+  """The one way lane centering is ever stored on: for a settings screen, a remote write and a backup being put
+  back. Under the lock, and with nothing else in between: what an earlier build left read as not there or stored
+  off, the caller's own check (parked, say) after that and last of all, the switch stored on, and read back
+  (_write). CONFIRMED when it was read back on. REJECTED when the store does not hold it: a leftover is on or not
+  known, which the next start settles; the caller's check failed; the lock could not be had; or the write did not
+  land. UNCONFIRMED when it was written and could not be read back."""
   try:
     with selection_lock(params):
-      return _write(params, key, True, {other(key): False}, still_allowed)
+      return _write(params, CENTERING_KEY, True, {RETIRED_KEY: False}, still_allowed)
   except Exception:
     return REJECTED
 
 
-def turn_off(params, key: str, still_allowed: Callable[[], bool] | None = None) -> Outcome:
-  """A settings screen or a remote write turning one of the two off, on a Rivian: the caller's own check, the
-  write straight after it, and the value read back (_write). It waits for no other writer and is never refused
-  for the other setting's sake: that is how both on is cleared. CONFIRMED, REJECTED or UNCONFIRMED as for
-  turn_on."""
-  return _write(params, key, False, {}, still_allowed)
+def turn_off(params, still_allowed: Callable[[], bool] | None = None) -> Outcome:
+  """A settings screen, a remote write or a backup being put back turning lane centering off: the caller's own
+  check, the write straight after it, and the value read back (_write). It waits for no other writer and is
+  refused for nothing but the caller's own check. CONFIRMED, REJECTED or UNCONFIRMED as for turn_on."""
+  return _write(params, CENTERING_KEY, False, {}, still_allowed)
+
+
+# ***** a start *****
+
+def _complete(params, values: int, tuning: tuple[str, ...]) -> bool:
+  """Whether each of lane centering's own settings is stored as a value that can be read: a regular file, not
+  empty, that the store makes a value of the setting's type from. A number among them is a finite one, and a
+  switch among them holds exactly on or off. In the opened folder of values, with the store's lock held by the
+  caller."""
+  for key in tuning:
+    held = _held(values, key)
+    if not isinstance(held, bytes) or not 0 < len(held) <= VALUE_MOST:
+      return False
+    try:
+      value = params.cpp2python(key, held)
+    except Exception:
+      return False
+    if isinstance(value, bool):
+      if held not in (b"0", b"1"):
+        return False
+    elif not isinstance(value, (int, float)) or not math.isfinite(value):
+      return False
+  return True
+
+
+def settle_at_start(params, tuning: tuple[str, ...]) -> str:
+  """Once at every start, before the store deletes the files it has no setting for, and so before anything of
+  this build has read a setting: what an earlier build left is read for the last time, and lane centering is
+  kept on only as the whole configuration that was in effect there. `tuning` names lane centering's own settings.
+
+  Lane centering is left stored on (KEPT) only when, read at one moment, its switch holds exactly on, the leftover
+  is not there or holds exactly off, and each of its own settings is stored as a value that can be read
+  (_complete). That is the one case an earlier build ran lane centering in, with the settings it ran it with. A
+  switch stored on without that is no such thing. Beside a leftover that is on, neither ran, or on a build that
+  looked at neither both did. Beside one that cannot be read, nothing was selected. With a setting of its own
+  missing or unreadable, it is a switch that survived on its own. It is stored off, and read back as not on
+  (TURNED_OFF): where off cannot be stored, its file is removed, and a switch that is not stored is off. The
+  values of its own settings are left as they are. A switch that could not be read at all is treated the same
+  wherever that configuration is not whole: it may hold on. So is a store that could not be read at all, busy for
+  all of START_WAIT or with nothing to open: what cannot be verified is not kept.
+
+  Nothing here stores lane centering on. A switch that is not on is left as it is (NOT_ON): missing, off, or
+  anything else that is no plain on, it selects nothing, whatever the leftover holds. The leftover itself is not
+  removed here. The store removes it straight after, with every other file it has no setting for, and by then the
+  switch no longer says on beside it. Where the switch could not be made to read as not on (NOT_SETTLED), the
+  readers go on holding lane centering off for as long as the leftover is there."""
+  def at_once(values: int, key: str) -> Any:
+    return _complete(params, values, tuning) if key is _WHOLE else _file(values, key)
+
+  try:
+    held = _read(params, (RETIRED_KEY, CENTERING_KEY, _WHOLE), START_WAIT, at_once)
+    if isinstance(held, tuple):
+      retired, centering, complete = held
+      whole = (retired is False or retired is _ABSENT) and complete is True
+      if centering is True and whole:
+        return KEPT
+      if centering is False or centering is _ABSENT or centering is _NOT_PLAIN or (centering is _UNREAD and whole):
+        return NOT_ON
+  except Exception:
+    pass
+  for store in (lambda: params.put_bool(CENTERING_KEY, False, block=True), lambda: params.remove(CENTERING_KEY)):
+    try:
+      store()
+    except Exception:
+      pass
+    try:
+      now = _read(params, (CENTERING_KEY,), START_WAIT, _file)
+    except Exception:
+      now = None
+    if isinstance(now, tuple) and (now[0] is False or now[0] is _ABSENT):
+      return TURNED_OFF
+  return NOT_SETTLED
 
 
 # ***** the model process *****
 
 class CommandHistory:
-  """What this model process has done: whether it has ever run Blendful, and the log time of the newest command
-  it has published. Neither is ever cleared: only a new process starts clean."""
+  """What a model process keeps between commands: the log time of the newest one it has published. Never
+  cleared: only a new process starts clean."""
   def __init__(self):
-    self.blendful = False
     self.published = 0
 
-  def note(self, enabled: bool, correction: float) -> None:
-    """Once per model frame, after the command is computed: the Blendful switch that frame ran with, and what
-    Blendful added. A correction that is not exactly zero counts whatever the switch says, a NaN included."""
-    if enabled or correction != 0.0:
-      self.blendful = True
 
-
-def stamp_command(sp, model_v2, log_mono_time: int, blendful_history: bool, named: bool = True) -> None:
+def stamp_command(sp, model_v2, log_mono_time: int, named: bool = True) -> None:
   """Say in modelDataV2SP what the command in one modelV2 message holds, naming the message: `log_mono_time`
   is the log time of the event that carries this modelV2. Nothing that identifies the message may change after
-  this. `named=False` says nothing about it: unknown."""
+  this. A model process of this build adds nothing to the model's own steering, and says none. `named=False`
+  says nothing about it: unknown."""
   command = sp.command
   command.logMonoTime = log_mono_time
   command.frameId = model_v2.frameId
   command.timestampEof = model_v2.timestampEof
   command.desiredCurvature = model_v2.action.desiredCurvature
-  if not named:
-    command.laneCorrection = LaneCorrection.unknown
-  else:
-    command.laneCorrection = LaneCorrection.blendful if blendful_history else LaneCorrection.none
+  command.laneCorrection = LaneCorrection.none if named else LaneCorrection.unknown
 
 
 def publish_command(pm, model_v2_send, sp_send, history: CommandHistory) -> None:
@@ -610,7 +619,7 @@ def publish_command(pm, model_v2_send, sp_send, history: CommandHistory) -> None
   log_mono_time = int(model_v2_send.logMonoTime)
   named = log_mono_time > history.published
   history.published = max(history.published, log_mono_time)
-  stamp_command(sp_send.modelDataV2SP, model_v2_send.modelV2, log_mono_time, history.blendful, named)
+  stamp_command(sp_send.modelDataV2SP, model_v2_send.modelV2, log_mono_time, named)
   if sp_send.logMonoTime >= log_mono_time:
     sp_send.logMonoTime = max(log_mono_time - 1, 0)
   pm.send('modelDataV2SP', sp_send)
@@ -638,7 +647,7 @@ class CommandProofs:
     (process_replay.StepTimes).
 
     Only the last few are kept, and what one said must not be lost with it: a statement that a command holds
-    Blendful, dropped to make room, would leave a later one calling the same command clean with nothing to
+    something, dropped to make room, would leave a later one calling the same command clean with nothing to
     contradict it. So the log time of every named statement that is dropped is remembered as a mark, and a
     statement naming that log time or an older one is kept as saying unknown. Whatever was said about a message
     is then either all still here or that message can no longer be let through. The model process names its
@@ -661,9 +670,10 @@ class CommandProofs:
       self._forgotten = max(self._forgotten, self._proofs[0][0])
     self._proofs.append(proof)
 
-  def free_of_blendful(self, model_v2, log_mono_time: int) -> bool:
-    """True only for the command in a message a received statement names exactly and says holds nothing of
-    Blendful. `log_mono_time` is the log time of the event this modelV2 was read from. A command older than one
+  def says_none(self, model_v2, log_mono_time: int) -> bool:
+    """True only for the command in a message a received statement names exactly and says holds nothing beside
+    the model's own steering. One that says Blendful, as a build that had it could, is not that. `log_mono_time`
+    is the log time of the event this modelV2 was read from. A command older than one
     already asked about is not let through: commands are read in the order they were published."""
     try:
       asked = (int(log_mono_time), int(model_v2.frameId), int(model_v2.timestampEof), _bits(model_v2.action.desiredCurvature))

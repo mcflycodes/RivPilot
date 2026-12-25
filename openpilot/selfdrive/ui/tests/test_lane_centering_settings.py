@@ -427,7 +427,7 @@ class TestCustomizeLaneCentering(TuningScreens):
             panel.frame()
             assert panel.shown(key) == was and self.params.get(key) == was, "shown as stored: not changed yet"
             assert not any(panel.enabled(other) for other in TUNING_KEYS), "no second touch while one is being stored"
-            assert not lane_correction.changeable("LaneCenteringEnabled"), "nor a press on either switch"
+            assert not lane_correction.changeable(), "nor a press on the switch"
           took = time.monotonic() - start
           assert lane_correction.presses.busy() and took < 10.0, took  # far less: the bound is only against a hang
         screens.landed()
@@ -478,7 +478,7 @@ class TestCustomizeLaneCentering(TuningScreens):
 
 class TestCustomizeLaneCenteringOnTheScreensOwnLoop(TuningScreens):
   """With the screen's own state as its loop makes it from what the device sends, and not stood in for. Parked, for
-  the seven as for the two switches, is a device state that is valid and just arrived and says no drive has
+  the seven as for the switch, is a device state that is valid and just arrived and says no drive has
   started, the screen's own drive state, and IsOffroad stored as exactly on: asked right before the write, by the
   thread that makes it."""
 

@@ -20,7 +20,7 @@ from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_migration
+from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_migration, settle_lane_centering
 
 
 def manager_init() -> None:
@@ -36,6 +36,8 @@ def manager_init() -> None:
     migrate_rivpilot(params)
   except Exception:
     cloudlog.exception("RivPilot settings migration failed, will retry on next boot")
+  # Before clear_all: it deletes the file an earlier build kept its Blendful switch in, which this is the last to read
+  settle_lane_centering(params)
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)

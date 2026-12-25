@@ -154,7 +154,6 @@ class ModelRenderer(BaseModelRenderer, ModelRendererSP):
     if self._visible > 1e-2:
       self._draw_lane_lines()
       self._draw_path()
-      self.blendful.draw(self._rect)
 
     if render_lead_indicator:
       self._update_lead_bars(sm)

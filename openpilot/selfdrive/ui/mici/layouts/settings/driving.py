@@ -67,19 +67,18 @@ class DrivingLayoutMici(NavScroller):
     def lane_centering_pressed(checked):
       # The press is stored from here, off this loop, and the switch's own write is dropped. The switch goes on
       # showing what is stored: it moves when the press has landed
-      shown = lane_correction.press("LaneCenteringEnabled", checked)
+      shown = lane_correction.press(checked)
       if shown != checked:
         lane_centering_toggle.set_checked(shown)
 
     lane_centering_toggle = BigParamControl("lane centering", "LaneCenteringEnabled", toggle_callback=lane_centering_pressed,
                                             description="Keep the car in the middle of the painted lane.\n" +
                                                         "Steps aside for lane changes, turn signals and your steering.\n" +
-                                                        "Can only be changed while parked.\n" +
-                                                        "Only one of lane centering and Blendful can be on.")
+                                                        "Can only be changed while parked.")
     lane_correction.only_through_press(lane_centering_toggle)
     lane_centering_toggle.set_visible(rivian_camera.is_rivian)
-    # One of lane centering and Blendful at a time: off to on only while Blendful is off
-    lane_centering_toggle.set_enabled(lambda: lane_correction.changeable("LaneCenteringEnabled"))
+    # Changed only while parked, and off to on only with nothing an earlier build left in the way
+    lane_centering_toggle.set_enabled(lane_correction.changeable)
     self._lane_centering_toggle = lane_centering_toggle
 
     self._camera_buttons = [CameraButton(False), CameraButton(True)]
@@ -116,8 +115,8 @@ class DrivingLayoutMici(NavScroller):
     super()._update_state()
 
     if rivian_camera.is_rivian():
-      self._lane_centering_toggle.set_checked(lane_correction.stored_on("LaneCenteringEnabled"))  # as stored, press or no press
-      notice = lane_correction.short_notice("LaneCenteringEnabled")
+      self._lane_centering_toggle.set_checked(lane_correction.stored_on())  # as stored, press or no press
+      notice = lane_correction.short_notice()
       if self._lane_centering_toggle.value != notice:
         self._lane_centering_toggle.set_value(notice)
 

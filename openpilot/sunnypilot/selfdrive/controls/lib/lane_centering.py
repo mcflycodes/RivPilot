@@ -91,8 +91,8 @@ SINGLE_LINE_MIN_WIDTH = 2.6         # m, stricter than MIN_LANE_WIDTH because th
 FAR_EDGE_MIN_DISTANCE = 1.8         # m, car center to the far road edge after the push, about 0.8 m from the tire
 
 # Every setting of its own this controller reads. All of them can only change while parked: on the device's screens
-# and, through sunnylink/parked_only.py, remotely. It also reads Blendful, to tell whether the settings select lane
-# centering at all (lane_correction.py). Blendful is parked-only on a Rivian, by a rule of its own.
+# and, through sunnylink/parked_only.py, remotely. Beside its switch it reads what an earlier build's Blendful switch
+# left in the store, if anything: lane centering is not selected while that says on (lane_correction.py).
 PARAM_KEYS = ("LaneCenteringEnabled", "LaneCenteringOffset", "LaneCenteringE2EAuthority", "LaneCenteringGain",
               "LaneCenteringDeadband", "LaneCenteringSingleLine", "LaneCenteringSingleLineEdgeDist",
               "LaneCenteringSingleLineLaneDist")
@@ -132,10 +132,10 @@ class LaneCenteringController:
     self.params = params
     # Where it is not available (a car it has not been validated on) the setting is never read as on
     self.available = available
-    # On only when the settings select it: stored on, and Blendful stored off. See lane_correction.py.
-    # no_fade: not selected, and not plainly turned off either. Both settings read as off is the driver's plain
-    # choice of no correction, and what was being added is eased out. Any other way of not being selected (both
-    # on, Blendful on, a setting that cannot be read) takes it away at once
+    # On only when the settings select it: stored on, with nothing an earlier build's Blendful switch left saying on.
+    # See lane_correction.py. no_fade: not selected, and not plainly turned off either. Read as off, with no such
+    # leftover, is the driver's plain choice of no correction, and what was being added is eased out. Any other way
+    # of not being selected (a leftover that says on, a setting that cannot be read) takes it away at once
     # The pair itself is read as the store held it at one moment, without ever waiting for the store: Selection.
     # cycle_time: the time of the control cycle in seconds, which the caller sets on every cycle from the one clock
     # it runs on (lane_correction.cycle_time: recorded time in a replay). Left None, the monotonic clock is read
@@ -306,8 +306,8 @@ class LaneCenteringController:
       self._drop()
       return desired_curvature
 
-    # Not selected, and not plainly turned off: the settings say both on, or Blendful, or cannot be read. Nothing
-    # of ours stays in the command on such a frame. It is not eased out, as it is for the reasons below. The wait
+    # Not selected, and not plainly turned off: an earlier build's leftover says on, or a setting cannot be read.
+    # Nothing of ours stays in the command on such a frame. It is not eased out, as it is for the reasons below. The wait
     # after the driver steers was counted above and runs on
     if not self.enabled and self.no_fade:
       self._drop()
