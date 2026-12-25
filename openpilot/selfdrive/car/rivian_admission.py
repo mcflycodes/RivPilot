@@ -7,6 +7,7 @@ from opendbc.car.rivian.harness_carstate import SPEED_MISMATCH
 from opendbc.car.rivian.harness_controller import ACM_ENGAGE_TIMEOUT_FRAMES
 from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
+from openpilot.selfdrive.car.rivian_steering import SteeringContinuity
 
 Button = structs.CarState.ButtonEvent
 DRIVE = structs.CarState.GearShifter.drive
@@ -19,6 +20,10 @@ def moving_in_drive(CS, CP) -> bool:
   minimum = max(STALK_MIN_REQUEST_SPEED, CP.minEnableSpeed)
   return (CS.canValid and not CS.canTimeout and CS.gearShifter == DRIVE and not CS.standstill and
           all(math.isfinite(speed) and speed >= minimum for speed in (CS.vEgoRaw, CS.vEgo)))
+
+
+def eligible_for_entry(CS, CP) -> bool:
+  return moving_in_drive(CS, CP) and min(CS.vEgoRaw, CS.vEgo) > STALK_MIN_REQUEST_SPEED
 
 
 def fresh_messages(sm, services, now: int, max_age: int = CONTROL_AGE_NS) -> bool:
@@ -53,6 +58,7 @@ class RivianAdmission:
     self.CI = CI
     self.long = AxisRequest()
     self.lat = AxisRequest()
+    self.continuity = SteeringContinuity(CI.CP)
     self.last_packet = 0
     self.last_status = 0
     self.last_stalk = 0
@@ -79,7 +85,7 @@ class RivianAdmission:
     self.pause_time = self.release_time = 0
     self.pause_seen = self.pause_stopped = False
 
-  def update(self, CS, now: int, ready: bool, can_packets, can_now: int):
+  def update(self, CS, now: int, ready: bool, can_packets, can_now: int, sm=None):
     # One timestamp per pandad event, shared by every frame inside it. Reject a
     # drain that disagrees with packet time, including across card reads.
     ordered = bool(can_packets)
@@ -126,17 +132,28 @@ class RivianAdmission:
              pt.vl["ESP_Status"]["ESP_Vehicle_Speed_Q"] == 1 and pt.vl["iBESP2"]["iBESP2_BrakePedalApplied_Q"] == 1 and
              len(pt.vl_all["ESP_Status"]["ESP_Vehicle_Speed"]) <= 1 and len(pt.vl_all["VDM_PropStatus"]["VDM_VehicleSpeed"]) <= 1 and
              len(statuses) <= 1)
-    self.moving = valid and not brake and moving_in_drive(CS, self.CI.CP) and speed >= STALK_MIN_REQUEST_SPEED
+    # Inspect the last applied request before starting a pause. Once paused,
+    # inactive steering is intentional and the brake release rules own restart.
+    moving = eligible_for_entry(CS, self.CI.CP)
+    self.continuity.update(CS, self.CI.CC, self.lat.active and not self.pause_time, moving, now, sm)
+    self.moving = valid and not brake and moving and speed > STALK_MIN_REQUEST_SPEED and not self.continuity.releasing
     counter = int(pt.vl["VDM_AdasSts"]["VDM_AdasStatus_Counter"])
     contiguous = (len(stalk) == 1 and 0 < stamp - self.last_stalk <= CAN_AGE_NS and counter == (self.counter + 1) % 15)
     if stalk:
       self.last_stalk, self.counter = stamp, counter
 
-    cancel |= self.denied or (up and bool(self.cruise or cruise or self.lat.active or self.long.pending or self.lat.pending))
+    # A steering-only release is possible only with independent assistance.
+    # A simultaneous cruise refusal or a driver cancellation ends both axes.
+    independent = mode & Experience.ENABLE_MADS and (sm is None or sm["carControlSP"].mads.available)
+    releasing = self.continuity.releasing
+    cancel |= self.denied or (releasing and (not independent or self.cruise_denied))
+    cancel |= up and bool(self.cruise or cruise or self.lat.active or self.long.pending or self.lat.pending or releasing)
     if not drive or lost or not CS.canValid or CS.canTimeout or cancel:
-      if self.lat.active:
+      if self.lat.active or self.long.active or releasing:
         self.revoke()
       self.long.clear()
+      self.lat.clear()
+    elif releasing:
       self.lat.clear()
 
     if brake or not cruise or any(s != 1 for s in statuses):
@@ -167,7 +184,7 @@ class RivianAdmission:
       self.cancel_time = self.cancel_time or now
       cancel = True
     if cancel and not any(b.type == Button.Type.cancel for b in CS.buttonEvents):
-      CS.buttonEvents = [*CS.buttonEvents, Button(type="cancel", pressed=True)]
+      CS.buttonEvents = [*(b.to_dict() for b in CS.buttonEvents), Button(type="cancel", pressed=True)]
 
     # Report a rejected cruise command until controls withdraw it. A cancel
     # button would also revoke the independently authorized steering session.
@@ -177,6 +194,8 @@ class RivianAdmission:
     radar_blocked = harness is not None and harness.angle and self.CI.CP.openpilotLongitudinalControl and not harness.radar_ready
     can_request = self.moving and not self.pause_time and not cancel and not radar_blocked and not CS.blockPcmEnable
     self.update_stalk(CS, now, stalk, stamp, contiguous, cancel, can_request, status_time if rising else 0, can_now)
+    if not cancel:
+      self.continuity.publish(CS)
 
   def update_stalk(self, CS, now, stalk, stamp, contiguous, cancel, can_request, acc_edge, can_now):
     cruise = CS.cruiseState.enabled
@@ -209,7 +228,7 @@ class RivianAdmission:
       if tap:
         self.lat.pending = now
       else:
-        CS.buttonEvents = [e for e in CS.buttonEvents if e.type != Button.Type.lkas or not e.pressed]
+        CS.buttonEvents = [e.to_dict() for e in CS.buttonEvents if e.type != Button.Type.lkas or not e.pressed]
     if admit and not self.lat.active:
       self.lat.pending = now
 
@@ -227,7 +246,7 @@ class RivianAdmission:
     command_time = min(sm.logMonoTime["carControl"], sm.logMonoTime["carControlSP"])
     if not fresh:
       # Both commands may have been fresh at state_update, before carState publication.
-      if self.lat.active:
+      if self.lat.active or self.long.active or self.continuity.releasing:
         self.revoke()
       self.long.clear()
       self.lat.clear()
@@ -258,19 +277,23 @@ class RivianAdmission:
     lateral = not self.pause_time and self.lat.update(now, sm.logMonoTime["carControlSP"] if mads.available else sm.logMonoTime["carControl"],
                                                      mads.active if mads.available else enabled, self.moving)
     CS = self.CI.CS.out
+    self.continuity.observe_command(CS, lateral, CC, CC_SP, sm.logMonoTime, now)
+    steer = lateral and not self.continuity.cutoff and not self.continuity.releasing
     refused = (not CS.brakePressed and not CS.regenBraking and CC.enabled and self.cruise and not enabled and
                not self.long.pending and not self.pause_time)
-    self.cruise_denied = refused and lateral
-    self.denied = ((refused and not lateral) or
-                   (CC.latActive and not lateral and not self.lat.pending and not self.pause_time and (mads.active or self.cruise)))
-    if ((CC.latActive and not lateral) or
+    # Only promise "Steering Stays On" when steering is still authorized.
+    self.cruise_denied = refused and steer
+    self.denied = ((refused and not steer) or
+                   (CC.latActive and not lateral and not self.lat.pending and not self.pause_time and
+                    not self.continuity.releasing and (mads.active or self.cruise)))
+    if ((CC.latActive and not steer) or
         (not enabled and (CC.enabled or CC.longActive or CC.actuators.accel or CC.cruiseControl.resume))):
       cc = CC.as_builder()
       if not enabled:
         cc.enabled = cc.longActive = cc.cruiseControl.resume = False
         cc.actuators.accel = 0.
         cc.cruiseControl.cancel = cc.cruiseControl.cancel or self.cruise
-      if not lateral:
+      if not steer:
         cc.latActive = False
       return cc.as_reader()
     return CC
@@ -291,7 +314,7 @@ class RivianControlSession:
     mads = sm["selfdriveStateSP"].mads
     fresh = fresh_messages(sm, ("carState", "selfdriveState", "selfdriveStateSP"), now)
     braking = CS.brakePressed or CS.regenBraking
-    moving = moving_in_drive(CS, CP) and not braking
+    moving = eligible_for_entry(CS, CP) and not braking
     pause = braking and CP.alternativeExperience & (
       Experience.MADS_PAUSE_LATERAL_ON_BRAKE | Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE)
     cruise_allowed = self.cruise or (self.cruise_ready and moving)

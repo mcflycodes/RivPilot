@@ -13,8 +13,9 @@ from openpilot.common.realtime import DT_CTRL
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
 from openpilot.common.params import Params
-from openpilot.selfdrive.car.rivian_admission import moving_in_drive
+from openpilot.selfdrive.car.rivian_admission import eligible_for_entry
 from openpilot.selfdrive.selfdrived.events import ET, Priority
+from openpilot.selfdrive.car.rivian_steering import STEERING_OFF
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON, rivian_angle
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -126,7 +127,7 @@ class ModularAssistiveDrivingSystem:
     if self.selfdrive.enabled or not self.active:
       clear_types.add("rivianCruiseOff")
     for i, alert in enumerate(alerts):
-      if alert.alert_type == "manualSteeringRequired/userDisable":
+      if alert.alert_type == "manualSteeringRequired/userDisable" and not self.selfdrive.enabled:
         notice = copy(alert)
         # Match the silent pause alert so the newer off notice wins even on a short pause.
         if self.steering_mode_on_brake == MadsSteeringModeOnBrake.PAUSE:
@@ -135,7 +136,7 @@ class ModularAssistiveDrivingSystem:
         notice.alert_text_1 = "RivPilot Off"
         notice.alert_text_2 = "Cruise and Steering Off"
         alerts[i] = notice
-      if alert.alert_type == "manualLongitudinalRequired/warning":
+      if self.rivian_angle and alert.alert_type == "manualLongitudinalRequired/warning":
         notice = copy(alert)
         notice.event_type = "rivianCruiseOff"
         notice.alert_text_1 = "Cruise Off, Steering Stays On"
@@ -151,7 +152,7 @@ class ModularAssistiveDrivingSystem:
     cancel = any(be.type == ButtonType.cancel for be in CS.buttonEvents)
     left_drive = CS.gearShifter != GearShifter.drive or self.events.has(EventName.wrongGear) or self.events.has(EventName.reverseGear)
     self.rivian_entry = (self.car_state_fresh and CS is not self.selfdrive.CS_prev and self.selfdrive.CS_prev.canValid and
-                         moving_in_drive(CS, self.CP) and not left_drive and not cancel and not CS.brakePressed and not CS.regenBraking)
+                         eligible_for_entry(CS, self.CP) and not left_drive and not cancel and not CS.brakePressed and not CS.regenBraking)
     # Only card's one-cycle admission on an actual ACM edge may start cruise. A speed button
     # or a stock ACC level at startup must never bypass that decision.
     self.events.remove(EventName.buttonEnable)
@@ -166,6 +167,8 @@ class ModularAssistiveDrivingSystem:
         self.events.add(EventName.buttonCancel)
       if self.enabled or self.selfdrive.enabled:
         self.events_sp.add(EventNameSP.manualSteeringRequired)
+    elif self.enabled and any(be.type == STEERING_OFF and not be.pressed for be in CS.buttonEvents):
+      self.events_sp.add(EventNameSP.manualSteeringRequired)
 
     if not self.rivian_angle:
       return

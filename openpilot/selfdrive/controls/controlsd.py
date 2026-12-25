@@ -14,6 +14,7 @@ from openpilot.common.swaglog import cloudlog
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
 from openpilot.selfdrive.car.rivian_admission import RivianControlSession
+from openpilot.selfdrive.car.rivian_steering import native_cutoff
 from openpilot.selfdrive.controls.lib.drive_helpers import lateral_timing
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
@@ -257,6 +258,13 @@ class Controls(ControlsExt):
     # Report a rejected session even when both commands are already zero.
     cc_send.valid = CS.canValid and not (self.rivian_session is not None and self.rivian_session.refused)
     cc_send.carControl = CC
+    self.rivian_command_time = 0
+    # A torque cutoff can preserve only an existing, uninterrupted cruise session.
+    if (self.rivian_session is not None and not self.CP.steerAtStandstill and cc_send.valid and CC.enabled and
+        self.lat_active and not (CS.brakePressed or CS.regenBraking or CS.steerFaultTemporary or CS.steerFaultPermanent) and
+        (CC.latActive or native_cutoff(self.CP, CS))):
+      self.rivian_command_time = cc_send.logMonoTime
+      self.rivian_cutoff = not CC.latActive
     self.pm.send('carControl', cc_send)
 
   def run(self):
