@@ -4,8 +4,13 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+import re
+from pathlib import Path
+from unittest.mock import patch
+
 import numpy as np
 
+from openpilot.common.params import Params, ParamKeyFlag, ParamKeyType
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.test import OpenpilotTestCase
 from openpilot.sunnypilot.modeld_v2.blendful import Blendful
@@ -13,6 +18,7 @@ from openpilot.sunnypilot.modeld_v2.constants import ModelConstants
 
 X = np.array(ModelConstants.X_IDXS)
 BUILD, RELEASE = 0.5, 2.0
+PARAMS_KEYS = Path(__file__).resolve().parents[3] / "common" / "params_keys.h"
 
 
 def frame(center=0.0, plan=0.0, k=0.0, probs=(0.9, 0.9), stds=(0.1, 0.1), width=3.5):
@@ -110,3 +116,36 @@ class TestBlendful(OpenpilotTestCase):
     assert self.bf.trust == 0.0
     assert abs(out[0]) < abs(start)
     assert abs(out[-1]) < 1e-6
+
+
+class TestBlendfulDefault(OpenpilotTestCase):
+  def setup_method(self):
+    self.params = Params()
+
+  def boot(self):
+    from openpilot.system.manager import manager
+    with patch.object(manager, "save_bootlog"), patch.object(manager, "register", return_value="test"):
+      manager.manager_init()
+
+  def test_key_is_on_by_default(self):
+    entries = re.findall(r'^\s*\{"Blendful",\s*\{(.*)\}\},\s*$', PARAMS_KEYS.read_text(), re.MULTILINE)
+    assert entries == ['PERSISTENT | BACKUP, BOOL, "1"']
+
+  def test_compiled_key_matches_the_header(self):
+    assert self.params.get_type("Blendful") == ParamKeyType.BOOL
+    assert self.params.get_default_value("Blendful") is True
+    flags = {flag for flag in ParamKeyFlag if flag != ParamKeyFlag.ALL and b"Blendful" in self.params.all_keys(flag)}
+    assert flags == {ParamKeyFlag.PERSISTENT, ParamKeyFlag.BACKUP}
+
+  def test_unset_turns_on_at_manager_start(self):
+    self.params.remove("Blendful")
+    assert self.params.get("Blendful") is None
+    self.boot()
+    assert self.params.get_bool("Blendful")
+
+  def test_saved_choice_survives_manager_start(self):
+    for saved in (False, True):
+      with self.subTest(saved=saved):
+        self.params.put_bool("Blendful", saved, block=True)
+        self.boot()
+        assert self.params.get_bool("Blendful") is saved
