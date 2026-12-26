@@ -46,6 +46,33 @@ RIVIAN_TESTS = ACTIVATE + r"""python tools/test_runner.py -v \
   openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py \
   openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py"""
 
+# The producer replay verifies its public input before entering a private, offline namespace.
+# Pin the full sequence, including setup and timeouts. An extra step could alter the replay environment.
+PRODUCER_STEPS: list[dict] = [
+  {"run": "./tools/op.sh setup", "timeout-minutes": 12},
+  {"name": "Audit workflows and check the model gitlink",
+   "run": r"""python tools/rivpilot/check_workflows.py
+test "$(git -C openpilot/sunnypilot/neural_network_data rev-parse HEAD)" = 03cac2d30e111e0689c0429cb8c1fe6cb5a905af
+"""},
+  {"name": "Build replay dependencies", "timeout-minutes": 8,
+   "run": r"""suffix=$(python -c 'import sysconfig; print(sysconfig.get_config_var("EXT_SUFFIX"))')
+scons -j4 openpilot/common/libparams_c.so "msgq_repo/msgq/_ipc$suffix" "msgq_repo/msgq/visionipc/_visionipc$suffix"
+"""},
+  {"name": "Verify public input and run offline with private shared memory", "timeout-minutes": 12,
+   "run": r"""root=$(mktemp -d "$RUNNER_TEMP/replay.XXXXXXXX")
+export COMMA_CACHE="$root/cache"
+timeout -k 10s 2m python -c 'from openpilot.selfdrive.test.process_replay.rivian_producers import fixture; fixture()'
+# Use privilege only to create namespaces and mount shm. Drop it before running checkout code.
+sudo unshare --mount --ipc --net --pid --fork --kill-child --mount-proc /bin/sh -ec '
+  mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /dev/shm
+  exec setpriv --reuid="$SUDO_UID" --regid="$SUDO_GID" --clear-groups --no-new-privs \
+    env -i HOME="$1" COMMA_CACHE="$1/cache" CI=1 PYTHONPATH="$PWD" OPENBLAS_NUM_THREADS=1 \
+    PATH="$PWD/.venv/bin:/usr/bin:/bin" timeout -k 10s 9m \
+    python -u -m openpilot.selfdrive.test.process_replay.rivian_producers
+' replay "$root"
+"""},
+]
+
 # Each job ID maps to its status name followed by the required scripts in execution order.
 REQUIRED_JOBS = {
   "tests.yaml": {
@@ -55,6 +82,7 @@ REQUIRED_JOBS = {
     "static_analysis": ("static analysis", "scripts/lint/lint.sh"),
     "unit_tests": ("unit tests", "tools/op.sh build", "tools/op.sh test"),
     "process_replay": ("process replay", "scons", "openpilot/selfdrive/test/process_replay/test_processes.py -j$(nproc)"),
+    "rivian_producers": ("Rivian producer replay", *(step["run"].rstrip("\n") for step in PRODUCER_STEPS)),
     "create_ui_report": ("Create UI Report", "scons",
                          "python3 openpilot/selfdrive/ui/tests/diff/replay.py\npython3 openpilot/selfdrive/ui/tests/diff/replay.py --big"),
   },
@@ -307,7 +335,12 @@ def check_steps(name: str, job: str, steps: list[dict], commands: list[str]) -> 
   checkout: dict = {"uses": "actions/checkout@v7"}
   if job in {"build_release", "opendbc", "safety", "mutation"}:
     checkout["with"] = {"submodules": True}
-  if not steps or steps[0] != checkout:
+  elif job == "rivian_producers":
+    checkout["with"] = {"persist-credentials": False, "submodules": True}
+    if steps[1:] != PRODUCER_STEPS:
+      problems.append(f"{prefix} must run only the required steps and propagate failures")
+  # Keep booleans distinct from integers (False == 0 and True == 1 in Python).
+  if not steps or yaml.safe_dump(steps[0]) != yaml.safe_dump(checkout):
     problems.append(f"{prefix} must check out the event revision")
   later = [step for step in steps[1:] if str(step.get("uses", "")).strip().lower().startswith("actions/checkout")]
   expected = [UPSTREAM_CHECKOUTS[job]] if job in UPSTREAM_CHECKOUTS else []
@@ -380,6 +413,11 @@ def check_coverage(name: str, workflow: dict) -> list[str]:
   required = REQUIRED_JOBS[name]
   expected = set(required)
   if name == "tests.yaml":
+    if workflow.get("env") != {
+      "CI": 1, "PYTHONPATH": "${{ github.workspace }}", "GIT_CONFIG_COUNT": 1, "GIT_CONFIG_KEY_0": "lfs.fetchexclude",
+      "GIT_CONFIG_VALUE_0": "openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl",
+    }:
+      problems.append(f"{name}: preserve the replay environment")
     expected.add("simulator_driving")
     if jobs.get("simulator_driving", {}).get("if") is not False:
       problems.append(f"{name}: simulator driving must stay disabled")
@@ -391,7 +429,16 @@ def check_coverage(name: str, workflow: dict) -> list[str]:
     spec = jobs[job]
     if spec.get("name") != context:
       problems.append(f"{name}: {job} must report {context!r}")
-    for key in ("if", "needs", "strategy", "continue-on-error", "permissions", "uses", "defaults", "concurrency"):
+    if job == "rivian_producers":
+      if spec.get("permissions") != {"contents": "read"}:
+        problems.append(f"{name}: {job} must set exactly read-only contents permission")
+      if spec.get("runs-on") != "ubuntu-24.04" or spec.get("timeout-minutes") != 35:
+        problems.append(f"{name}: {job} must preserve the hosted runner and timeout")
+      if set(spec) - {"name", "permissions", "runs-on", "timeout-minutes", "steps"}:
+        problems.append(f"{name}: {job} must remain independent with no execution overrides")
+    elif "permissions" in spec:
+      problems.append(f"{name}: {job} must not set permissions")
+    for key in ("if", "needs", "strategy", "continue-on-error", "uses", "defaults", "concurrency"):
       if key in spec:
         problems.append(f"{name}: {job} must not set {key}")
     problems += check_steps(name, job, spec.get("steps") or [], commands)

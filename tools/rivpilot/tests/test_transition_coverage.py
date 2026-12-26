@@ -22,7 +22,7 @@ class TestTransitionCoverage(unittest.TestCase):
     problems = cw.check_coverage(name, workflow)
     self.assertTrue(any(reason in p for p in problems), (name, reason, problems))
 
-  def test_all_twelve_checks(self):
+  def test_all_thirteen_checks(self):
     self.assertEqual(set(cw.REQUIRED_JOBS), set(self.workflows))
     contexts = []
     for name, workflow in self.workflows.items():
@@ -31,7 +31,7 @@ class TestTransitionCoverage(unittest.TestCase):
       for job in cw.REQUIRED_JOBS[name]:
         contexts.append(workflow["jobs"][job]["name"])
     self.assertCountEqual(contexts, [
-      "build release", "build macOS", "static analysis", "unit tests", "process replay", "Create UI Report", "build docs",
+      "build release", "build macOS", "static analysis", "unit tests", "process replay", "Rivian producer replay", "Create UI Report", "build docs",
       "workflows and lint", "opendbc ./test.sh", "opendbc safety", "opendbc safety mutation", "rivian",
     ])
 
@@ -80,12 +80,76 @@ class TestTransitionCoverage(unittest.TestCase):
             ("uses", "./.github/workflows/docs.yaml", "must not set uses"),
             ("concurrency", "shared", "must not set concurrency"),
             ("continue-on-error", True, "must not set continue-on-error"),
-            ("permissions", "write-all", "must not set permissions"),
+            ("permissions", "write-all", "read-only contents" if job == "rivian_producers" else "must not set permissions"),
             ("steps", [{"run": "true"}], "must run"),
           ):
             changed = deepcopy(workflow)
             changed["jobs"][job][key] = value
             self.assertRejected(name, changed, reason)
+
+  def test_producer_job_contract(self):
+    workflow = self.workflows["tests.yaml"]
+    for key, value, reason in (
+      ("permissions", None, "read-only contents"),
+      ("permissions", {"contents": "write"}, "read-only contents"),
+      ("permissions", {"contents": "read", "actions": "read"}, "read-only contents"),
+      ("runs-on", "ubuntu-latest", "hosted runner"),
+      ("timeout-minutes", 0, "timeout"),
+      ("env", {"BASH_ENV": "override"}, "independent"),
+      ("container", "other", "independent"),
+    ):
+      with self.subTest(key=key, value=value):
+        changed = deepcopy(workflow)
+        job = changed["jobs"]["rivian_producers"]
+        if value is None:
+          del job[key]
+        else:
+          job[key] = value
+        self.assertRejected("tests.yaml", changed, reason)
+    workflow["env"]["BASH_ENV"] = "override"
+    self.assertRejected("tests.yaml", workflow, "replay environment")
+
+  def test_producer_checkout(self):
+    for key, values in (("persist-credentials", (None, True, 0, "false")), ("submodules", (None, False, 1, "recursive")),
+                        ("ref", ("main",)), ("token", ("alternate",))):
+      for value in values:
+        with self.subTest(key=key, value=value):
+          changed = deepcopy(self.workflows["tests.yaml"])
+          inputs = changed["jobs"]["rivian_producers"]["steps"][0]["with"]
+          if value is None:
+            del inputs[key]
+          else:
+            inputs[key] = value
+          self.assertRejected("tests.yaml", changed, "check out the event revision")
+
+  def test_producer_steps_are_mandatory_and_blocking(self):
+    workflow = self.workflows["tests.yaml"]
+    for i, step in enumerate(workflow["jobs"]["rivian_producers"]["steps"]):
+      for fields in ({"if": False}, {"continue-on-error": True}, {"env": {"PATH": "."}}, {"working-directory": "other"}):
+        with self.subTest(step=i, fields=fields):
+          changed = deepcopy(workflow)
+          changed["jobs"]["rivian_producers"]["steps"][i].update(fields)
+          self.assertRejected("tests.yaml", changed, "check out the event revision" if i == 0 else "propagate failures")
+      if "run" in step:
+        changed = deepcopy(workflow)
+        del changed["jobs"]["rivian_producers"]["steps"][i]
+        self.assertRejected("tests.yaml", changed, "exactly once in order")
+    workflow["jobs"]["rivian_producers"]["steps"].insert(1, {"run": "true"})
+    self.assertRejected("tests.yaml", workflow, "only the required steps")
+
+  def test_producer_offline_replay(self):
+    for fragment in ("fixture()", "--net", "--ipc", "mount -t tmpfs", "exec setpriv", "--no-new-privs", "env -i",
+                     "python -u -m openpilot.selfdrive.test.process_replay.rivian_producers"):
+      with self.subTest(fragment=fragment):
+        changed = deepcopy(self.workflows["tests.yaml"])
+        step = changed["jobs"]["rivian_producers"]["steps"][-1]
+        self.assertIn(fragment, step["run"])
+        step["run"] = step["run"].replace(fragment, "")
+        self.assertRejected("tests.yaml", changed, "exactly once in order")
+    workflow = self.workflows["tests.yaml"]
+    replay = workflow["jobs"]["rivian_producers"]["steps"][-1]
+    replay["run"] = replay["run"].rstrip() + " || true\n"
+    self.assertRejected("tests.yaml", workflow, "exactly once in order")
 
   def test_checkout_inputs_and_later_checkouts(self):
     for name, workflow in self.workflows.items():

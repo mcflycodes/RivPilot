@@ -15,9 +15,9 @@ CODEGEN = TESTS + "test_locationd_codegen.py"
 PARITY = TESTS + "test_locationd_parity.py"
 MINIMUMS = {
   TESTS + "test_check_models_offroad.py": 5,
-  TESTS + "test_check_workflows.py": 11,
+  TESTS + "test_check_workflows.py": 12,
   TESTS + "test_qcom_pickle_compare.py": 6,
-  TESTS + "test_transition_coverage.py": 13,
+  TESTS + "test_transition_coverage.py": 17,
   TESTS + "test_trial_manifest.py": 13,
   TESTS + "test_tool_checks.py": 10,
   "openpilot/system/ui/lib/tests/test_rivpilot_brand.py": 34,

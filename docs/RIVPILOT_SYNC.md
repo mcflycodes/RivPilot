@@ -44,8 +44,13 @@ history or an unpinned branch tip.
 
 ## Additional 1.0 checks
 
-Every ordinary PR, including a stacked PR, runs these three checks alongside the twelve
-transition checks. Pushes to `sp-1.0` and `main` run the first two.
+Every ordinary PR, including a stacked PR, runs these three checks alongside the thirteen
+transition checks. Pushes to `sp-1.0` and `main` run the first two additional checks.
+
+The transition checks include **Rivian producer replay**, independent of **process replay**.
+It requires read-only contents access and checks out the event revision with submodules
+without persisting credentials. It verifies the public input before running offline with
+private shared memory. Every step must succeed.
 
 - **Tool suites** audits the parent and pinned opendbc workflows, verifies the gitlinks,
   and runs the RivPilot tool and branding tests. These cover trial manifests and extraction,
