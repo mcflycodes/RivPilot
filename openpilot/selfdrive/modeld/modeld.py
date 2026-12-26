@@ -32,6 +32,7 @@ from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
+from openpilot import jetlink_adapter
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected, usb_host_connected
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -51,13 +52,15 @@ from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeC
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
 
+LAT_SMOOTH_SECONDS = 0.0  # stock baseline for Jetlink Stock.model_face(), before lateral_timing
 LONG_SMOOTH_SECONDS = 0.3
 MIN_LAT_CONTROL_SPEED = 0.3
 BIG_MODEL_TIMEOUT = 60
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smoothing: float) -> log.ModelDataV2.Action:
+                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smoothing: float,
+                          *, blendful: Callable[[float], float] | None = None) -> log.ModelDataV2.Action:
   if 'action' not in model_output:
     plan = model_output['plan'][0]
     desired_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
@@ -72,6 +75,9 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
   else:
     desired_accel = model_output['action'][0,1]
     desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
+  # Jetlink's modeld_v2 caller updates Blendful on the raw value, even below the steering hold threshold.
+  if blendful is not None:
+    desired_curvature += blendful(desired_curvature)
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > MIN_LAT_CONTROL_SPEED:
@@ -152,6 +158,7 @@ def compile_copy(tensor: Tensor) -> Callable[[], Tensor]:
 
 
 class ModelState(ModelStateBase):
+  frame_drop_ratio: float
   prev_desire: np.ndarray  # for tracking the rising edge of the pulse
 
   def __init__(self, cam_w: int, cam_h: int, chestnut: bool):
@@ -248,8 +255,9 @@ class ModelState(ModelStateBase):
 def main(demo=False):
   cloudlog.warning("modeld init")
 
-  # a cable is a chestnut on its way, unless a USB host is on it
-  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected()))
+  HOOKS = jetlink_adapter.hooks()
+  # A cable alone may be a USB host or Jetlink host.
+  CHESTNUT = chestnut_compiled() and (chestnut_present() or (cable_connected() and not usb_host_connected() and not jetlink_adapter.link_on()))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -317,6 +325,9 @@ def main(demo=False):
   params.put_bool("ChestnutLoading", False)
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
+  # Start Jetlink's GPU thread before it could inherit SCHED_FIFO on core 7.
+  if HOOKS.prepare(CHESTNUT):
+    model = HOOKS.attach(model, small_model, cam_w, cam_h)
   config_realtime_process(7, 54)
 
   # messaging
@@ -422,6 +433,7 @@ def main(demo=False):
     run_count = run_count + 1
 
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+    model.frame_drop_ratio = frame_drop_ratio  # Jetlink hands back when the host lags.
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
@@ -455,6 +467,8 @@ def main(demo=False):
       model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
+    if HOOKS.handed_over(model):
+      run_count = 0  # Restart the drop filter's warmup on a swap or hand-back.
 
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')

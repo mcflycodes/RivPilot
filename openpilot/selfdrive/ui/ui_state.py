@@ -14,6 +14,7 @@ from openpilot.selfdrive.ui.lib.notifications import Notifications
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
 from openpilot.common.hardware.usb import cable_connected, get_usb_state, is_chestnut_usb_id, usb_host_connected
+from openpilot import jetlink_adapter
 from openpilot.selfdrive.modeld.helpers import chestnut_compiled
 from openpilot.selfdrive.selfdrived.alertmanager import OFFROAD_ALERTS
 
@@ -225,7 +226,9 @@ class UIState(UIStateSP):
       if self.started:
         self._started_frame = self.sm.frame
         self.started_time = time.monotonic()
-        self.chestnut_present = self.sm["deviceState"].chestnutPresent or (self.chestnut_compiled and self.usb_connected and not usb_host_connected())
+        # a USB host or a Jetlink host on the USB-C port is a cable too: count it as a chestnut only with neither, like modeld
+        self.chestnut_present = self.sm["deviceState"].chestnutPresent or \
+          (self.chestnut_compiled and self.usb_connected and not usb_host_connected() and not jetlink_adapter.link_on())
 
       for callback in self._offroad_transition_callbacks:
         callback()

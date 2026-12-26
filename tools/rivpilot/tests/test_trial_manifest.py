@@ -11,6 +11,12 @@ from tools.rivpilot import trial_manifest
 
 
 class TestTrialManifest(unittest.TestCase):
+  def test_release_submodules(self):
+    self.assertCountEqual(trial_manifest.SUBMODULES, (
+      'msgq_repo', 'opendbc_repo', 'panda', 'rednose_repo', 'teleoprtc_repo', 'tinygrad_repo',
+      'openpilot/sunnypilot/neural_network_data', 'jetlink_repo',
+    ))
+
   def test_entries_record_modes_and_reject_lfs_pointers(self):
     with tempfile.TemporaryDirectory() as directory:
       root = Path(directory)

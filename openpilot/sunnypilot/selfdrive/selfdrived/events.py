@@ -260,6 +260,15 @@ EVENTS_SP: dict[int, dict[str, Alert | AlertCallbackType]] = {
       Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.1),
   },
 
+  # Jetlink: the big model on the computer over USB fell off while in control, the small model drives on
+  EventNameSP.jetlinkLost: {
+    ET.WARNING: Alert(
+      "TAKE CONTROL",
+      "Big model link lost, small model driving",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.MID, VisualAlert.steerRequired, AudibleAlert.prompt, 3.),
+  },
+
   EventNameSP.bigModelReady: {
     ET.PERMANENT: Alert(
       "Big Model Ready",

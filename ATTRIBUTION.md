@@ -34,6 +34,7 @@ they are fetched from.
 | `teleoprtc_repo` | [commaai/teleoprtc](https://github.com/commaai/teleoprtc) | `f19ceb4553d1d9ccd46cc86f47483564814423ec` | MIT |
 | `tinygrad_repo` | [sunnypilot/tinygrad](https://github.com/sunnypilot/tinygrad) | `8ece463716190a5ccc93d6a0f3894b97f726eae2` | MIT |
 | `openpilot/sunnypilot/neural_network_data` | [sunnypilot/neural-network-data](https://github.com/sunnypilot/neural-network-data) | `03cac2d30e111e0689c0429cb8c1fe6cb5a905af` | MIT |
+| `jetlink_repo` | [zoompilot/jetlink v0.11.2](https://github.com/zoompilot/jetlink/tree/v0.11.2) | `c4261f1b319141aee654194625a6d95c15c33667` | MIT ([LICENSE](https://github.com/zoompilot/jetlink/blob/c4261f1b319141aee654194625a6d95c15c33667/LICENSE)) |
 
 ## AdventurePilot
 
@@ -68,6 +69,7 @@ adapted.
 | Rivian standstill only at zero speed | [commaai/opendbc 56da2f1807](https://github.com/commaai/opendbc/commit/56da2f180790ceed1ed167da023186d51bb121ec) (#4111) | Adeeb Shihadeh | `opendbc/car/rivian/carstate.py`, `opendbc/car/rivian/tests/test_rivian.py` | Cherry-picked unchanged; standstill consumers checked; tests added. |
 | Rivian EPS firmware R1TS_v4.5.1(69) | [commaai/opendbc 39505ed511](https://github.com/commaai/opendbc/commit/39505ed5118fb8626182f29b9cc2c714bb24ecbf) (#4144) | ferb-comma | `opendbc/car/rivian/fingerprints.py`, `opendbc/car/rivian/tests/test_rivian.py` | Rivian fingerprint only; the other brands' additions in that commit are not taken; test added. |
 | Sunnylink parked-only settings enforced on the device | AdventurePilot [#27](https://github.com/AdventurePilotDev/AdventurePilot/pull/27) ([`bf452fc611`](https://github.com/AdventurePilotDev/AdventurePilot/commit/bf452fc611773edf4be01c62da0ea3ffbcc8ed48)) and RivPilot `main` [#103](https://github.com/mcflycodes/RivPilot/pull/103) ([`cc4d39422f`](https://github.com/mcflycodes/RivPilot/commit/cc4d39422f2fa99c452dcc2e6e1f12853d1dd119)) | Geomglot and mcflycodes | `openpilot/sunnypilot/sunnylink/{parked_only.py,athena/sunnylinkd.py,backups/manager.py,docs/README.md}`, `openpilot/sunnypilot/sunnylink/{tests/test_parked_only.py,athena/tests/test_sunnylinkd.py}` | Rewritten: rules evaluated on the device against params and capabilities instead of a static list, refusal of the whole request with an error, fail closed on an unknown drive state or unreadable schema, `IsOffroad` and capability inputs blocked remotely, per-write re-check for drive transitions, RivPilot screen locks and maneuver modes added, backup restore covered |
+| JetLink adapter, model handover and device settings | [EVPilot 53ebeaee](https://github.com/evpilotgo/openpilot/commit/53ebeaeea5872346519ff18b9c134e8f5e321216) | EVPilot contributors | `launch_chffrplus.sh`, `openpilot/jetlink_adapter.py`, both modeld runners, manager, hardwared, selfdrived, cereal, params, UI, Sunnylink and adapter tests | Updated to JetLink v0.11.2, kept RivPilot lateral timing and turn queues, used the package path for owner workers and adapted tests to unittest. |
 
 ## Not covered
 
