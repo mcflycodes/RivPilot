@@ -399,7 +399,6 @@ def main(demo=False):
   cloudlog.info("modeld got CarParams: %s", CP.brand)
 
   # TODO Move smooth seconds to action function
-  long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
@@ -494,6 +493,7 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
+    long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
     long_action_t = long_delay + frame_delay + action_delay
 
     inputs:dict[str, np.ndarray] = {

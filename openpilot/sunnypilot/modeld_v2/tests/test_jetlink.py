@@ -133,6 +133,16 @@ class TestJetlink(unittest.TestCase):
       self.assertEqual(len(inputs), 1)
       assert 'action_t' in [k.value for k in inputs[0].keys if isinstance(k, ast.Constant)], path
 
+  def test_long_delay_follows_active_model_each_frame(self):
+    tree = ast.parse(MODELDS[1].read_text())
+    main = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'main')
+    frame_loop = next(n for n in reversed(main.body) if isinstance(n, ast.While))
+    assignments = {ast.unparse(n.targets[0]): n for n in frame_loop.body if isinstance(n, ast.Assign)}
+    assert 'long_delay' in assignments
+    delay = assignments['long_delay']
+    assert ast.unparse(delay.value) == 'CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS'
+    assert delay.lineno < assignments['long_action_t'].lineno
+
   def test_cable_is_not_a_chestnut(self):
     for path in MODELDS:
       guard = path.read_text().split('CHESTNUT = ', 1)[1].split('if CHESTNUT:', 1)[0]
