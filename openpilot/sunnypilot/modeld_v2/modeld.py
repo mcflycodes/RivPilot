@@ -28,6 +28,7 @@ from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
+from openpilot import jetlink_adapter
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -87,6 +88,7 @@ class FrameMeta:
 
 
 class ModelState(ModelStateBase):
+  frame_drop_ratio: float
   inputs: dict[str, np.ndarray]
   prev_desire: np.ndarray
 
@@ -286,7 +288,10 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and (chestnut_present() or cable_connected())
+  HOOKS = jetlink_adapter.hooks()
+  # The USB cable alone may be a Jetlink host. A detected Chestnut still takes precedence.
+  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and \
+    (chestnut_present() or (cable_connected() and not jetlink_adapter.link_on()))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -356,6 +361,10 @@ def main(demo=False):
   assert model is not None
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
+  local_model = model  # Only the local runners own turn-desire queues.
+  # Start Jetlink's GPU thread before it could inherit SCHED_FIFO on core 7.
+  if HOOKS.prepare(CHESTNUT):
+    model = HOOKS.attach(model, small_model, cam_w, cam_h)
   config_realtime_process(7, 54)
 
   # messaging
@@ -394,7 +403,7 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
-  desire_frames = [q.shape[0] for m in (model, small_model) if m is not None for name, q in m.adapter.input_queues.items() if 'desire' in name]
+  desire_frames = [q.shape[0] for m in (local_model, small_model) if m is not None for name, q in m.adapter.input_queues.items() if 'desire' in name]
   if desire_frames:
     DH.turn_repulse = min(desire_frames) - 2
   meta_constants = load_meta_constants()
@@ -446,8 +455,10 @@ def main(demo=False):
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.load_offset(params)
       blendful_enabled = params.get_bool("Blendful")
-    lat_delay, lat_smoothing = lateral_timing(CP.brand, v_ego, model.lat_delay, model.LAT_SMOOTH_SECONDS,
-                                               post_fof=model.generation is not None and model.generation >= 10)
+    # The joined model uses stock timing and has no sunnypilot bundle generation.
+    jetlink_big = model.chestnut and not CHESTNUT
+    post_fof = jetlink_big or (model.generation is not None and model.generation >= 10)
+    lat_delay, lat_smoothing = lateral_timing(CP.brand, v_ego, model.lat_delay, model.LAT_SMOOTH_SECONDS, post_fof=post_fof)
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
@@ -474,6 +485,7 @@ def main(demo=False):
     run_count = run_count + 1
 
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
+    model.frame_drop_ratio = frame_drop_ratio  # Jetlink hands back when the host lags.
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
@@ -485,15 +497,14 @@ def main(demo=False):
     long_action_t = long_delay + frame_delay + action_delay
 
     inputs:dict[str, np.ndarray] = {
+      # The big model always needs action_t, even when the local model ignores it.
+      'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
       model.desire_key: vec_desire,
       'traffic_convention': traffic_convention,
     }
 
     if 'lateral_control_params' in model.numpy_inputs:
       inputs['lateral_control_params'] = np.array([v_ego, lat_delay], dtype=np.float32)
-
-    if 'action_t' in model.numpy_inputs:
-      inputs['action_t'] = np.array([lat_action_t, long_action_t], dtype=np.float32)
 
     if 'speed_limit' in model.numpy_inputs:
       inputs['speed_limit'] = np.zeros(1, dtype=np.float32)
@@ -509,13 +520,15 @@ def main(demo=False):
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
-      model = small_model
+      local_model = model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
       run_count = 0
       model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
+    if HOOKS.handed_over(model):
+      run_count = 0  # Restart the drop filter's warmup on a swap or hand-back.
 
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')
@@ -541,7 +554,7 @@ def main(demo=False):
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
       turn_clear_pending = turn_clear_pending or DH.turn_frames > 0
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
-      turn_clear_pending = clear_finished_turn(turn_clear_pending, DH.turn_frames, desire_state, model, small_model)
+      turn_clear_pending = clear_finished_turn(turn_clear_pending, DH.turn_frames, desire_state, local_model, small_model)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

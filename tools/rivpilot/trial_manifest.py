@@ -37,7 +37,7 @@ BOOTSTUB = 'panda/board/obj/bootstub.panda_h7.bin'
 QCOM_REPORT = 'qcom-model-verification.json'
 MODELS = 'openpilot/selfdrive/modeld/models'
 SUBMODULES = ('msgq_repo', 'opendbc_repo', 'panda', 'rednose_repo', 'teleoprtc_repo', 'tinygrad_repo',
-              'openpilot/sunnypilot/neural_network_data')
+              'openpilot/sunnypilot/neural_network_data', 'jetlink_repo')
 LFS_POINTER = re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize (\d+)\n')
 STAMP = re.compile(r'1\.0-trial-[1-9][0-9]*-[1-9][0-9]*')
 # the device's short label, 'RivPilot <COMMA_VERSION> · Build <N>'; N restarts with each openpilot release, so it is

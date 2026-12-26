@@ -67,7 +67,7 @@ function launch {
 
   # handle pythonpath
   ln -sfn "$(pwd)" /data/pythonpath
-  export PYTHONPATH="$PWD"
+  export PYTHONPATH="$PWD:$PWD/jetlink_repo"
 
   # submodule package symlinks for PYTHONPATH imports on device.
   # on PC these come from editable installs via pyproject.toml / uv.
@@ -79,6 +79,8 @@ function launch {
 
   # hardware specific init
   if [ -f /AGNOS ]; then
+    # Suspend USB-C input current for a configured Jetlink cable without delaying boot.
+    sudo -n bash jetlink_repo/jetlink/comma/jetlink-root.sh boot /data/params/d/JetlinkLink &
     agnos_init
   fi
 
