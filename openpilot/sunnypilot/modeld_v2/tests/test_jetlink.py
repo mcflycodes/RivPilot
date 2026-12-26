@@ -44,7 +44,7 @@ class TestJetlink(unittest.TestCase):
     config = jetlink_adapter.owner_config()
     self.assertEqual(config.adapter, jetlink_adapter.__name__)
     self.assertEqual(config.params_dir, self.setting.parent)
-    self.assertIn(str(ROOT / 'jetlink_repo'), config.env['PYTHONPATH'].split(os.pathsep))
+    assert str(ROOT / 'jetlink_repo') in config.env['PYTHONPATH'].split(os.pathsep)
     subprocess.run([sys.executable, '-m', config.adapter], cwd=config.cwd, env={**os.environ, **config.env}, check=True, timeout=10)
 
   def test_params(self):
@@ -52,8 +52,8 @@ class TestJetlink(unittest.TestCase):
              'JetlinkChargePhone': 'BOOL', 'JetlinkFetch': 'JSON'}
     self.assertEqual({key for key in asdict(self.stock.KEYS).values() if key}, set(types))
     header = (ROOT / 'openpilot/common/params_keys.h').read_text()
-    self.assertIn('{"JetlinkLink", {PERSISTENT | BACKUP, INT, "0"}}', header)
-    self.assertIn('{"JetlinkFetch", {CLEAR_ON_MANAGER_START, JSON}}', header)
+    assert '{"JetlinkLink", {PERSISTENT | BACKUP, INT, "0"}}' in header
+    assert '{"JetlinkFetch", {CLEAR_ON_MANAGER_START, JSON}}' in header
     self.assertEqual(self.params.get_default_value('JetlinkLink'), 0)
     for key, kind in (types | {'Offroad_JetlinkUnavailable': 'JSON'}).items():
       self.assertEqual(self.params.get_type(key), ParamKeyType[kind], key)
@@ -82,7 +82,7 @@ class TestJetlink(unittest.TestCase):
     from openpilot.sunnypilot.sunnylink.parked_only import schema_rules
     rules = schema_rules()
     assert rules is not None
-    self.assertIn('JetlinkLink', rules)
+    assert 'JetlinkLink' in rules
 
   def test_missing_package(self):
     with patch.dict(sys.modules, {'jetlink.openpilot.hooks': None}):
@@ -90,7 +90,7 @@ class TestJetlink(unittest.TestCase):
     self.assertIsInstance(fallback, jetlink_adapter._NoJetlink)
     self.assertEqual(self.testing.check_fallback(fallback, HOOKS, link_on=jetlink_adapter.link_on), [])
     self.setting.write_text('1')
-    self.assertIn('missing', fallback.reason())
+    assert 'missing' in fallback.reason()
     self.assertFalse(jetlink_adapter.should_run(True, None, None))
 
   def test_incompatible_api(self):
@@ -109,7 +109,7 @@ class TestJetlink(unittest.TestCase):
       self.assertFalse(tracker.settling)
       with patch('jetlink.openpilot.hooks.SwapEvents', side_effect=RuntimeError('tracker failed')):
         self.assertEqual(self.testing.check_fallback(hooks, HOOKS, link_on=jetlink_adapter.link_on), [])
-      self.assertIn('bind failed', hooks.reason())
+      assert 'bind failed' in hooks.reason()
 
   def test_attach_failure_keeps_local_model(self):
     self.setting.write_text('1')
@@ -131,23 +131,23 @@ class TestJetlink(unittest.TestCase):
       inputs = [n.value for n in ast.walk(main) if isinstance(n, ast.AnnAssign | ast.Assign) and isinstance(n.value, ast.Dict)
                 and any(isinstance(t, ast.Name) and t.id == 'inputs' for t in ([n.target] if isinstance(n, ast.AnnAssign) else n.targets))]
       self.assertEqual(len(inputs), 1)
-      self.assertIn('action_t', [k.value for k in inputs[0].keys if isinstance(k, ast.Constant)], path)
+      assert 'action_t' in [k.value for k in inputs[0].keys if isinstance(k, ast.Constant)], path
 
   def test_cable_is_not_a_chestnut(self):
     for path in MODELDS:
       guard = path.read_text().split('CHESTNUT = ', 1)[1].split('if CHESTNUT:', 1)[0]
-      self.assertIn('chestnut_present() or (cable_connected()', guard)
-      self.assertIn('and not jetlink_adapter.link_on()', guard)
+      assert 'chestnut_present() or (cable_connected()' in guard
+      assert 'and not jetlink_adapter.link_on()' in guard
     src = (ROOT / 'openpilot/selfdrive/ui/ui_state.py').read_text()
     guard = src.split('self.chestnut_present = self.sm["deviceState"].chestnutPresent', 1)[1].split('\n\n', 1)[0]
-    self.assertIn('and not jetlink_adapter.link_on()', guard)
+    assert 'and not jetlink_adapter.link_on()' in guard
 
   def test_mads_counts_as_in_control(self):
     adapter = jetlink_adapter.adapter()
     sm = {'carControl': SimpleNamespace(enabled=False, latActive=False, longActive=False),
           'selfdriveState': SimpleNamespace(enabled=False, active=False),
           'selfdriveStateSP': SimpleNamespace(mads=SimpleNamespace(enabled=False))}
-    self.assertIn('selfdriveStateSP', adapter.IN_CONTROL_SERVICES)
+    assert 'selfdriveStateSP' in adapter.IN_CONTROL_SERVICES
     self.assertFalse(adapter.engaged(sm))
     sm['selfdriveStateSP'].mads.enabled = True
     self.assertTrue(adapter.engaged(sm))
