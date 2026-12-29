@@ -81,6 +81,7 @@ class Truck:
     self.toi_fault = False
     self.toi_active = True
     self.acc = False  # the stock ACM is in ACC
+    self.acc_hold = False
     self.acm_supervisor = 0  # ACM_FaultSupervisorState
     self.vdm_fault = 0
     self.stalk = 0  # VDM_UserAdasRequest
@@ -122,7 +123,8 @@ class Truck:
                                              "EPAS_EacStatus": self.eac_status, "EPAS_EacErrorCode": self.eac_error_code}),
       self._msg("pt", "EPAS_SystemStatus", 0, {"EPAS_TorsionBarTorque": self.driver_torque, "EPAS_HandsOnLevel": self.hands_on_level,
                                                "H_CAN_EPSS_ToiFlt": int(self.toi_fault), "H_CAN_EPSS_ToiActive": int(self.toi_active)}),
-      self._msg("pt", "VDM_AdasSts", 0, {"VDM_UserAdasRequest": self.stalk, "VDM_AdasFaultStatus": self.vdm_fault}),
+      self._msg("pt", "VDM_AdasSts", 0, {"VDM_UserAdasRequest": self.stalk, "VDM_AdasFaultStatus": self.vdm_fault,
+                                         "VDM_AdasVehicleHoldStatus": int(self.acc_hold)}),
       self._msg("pt", "RCM_Status", 0, {}),
       self._msg("pt", "SCCM_WheelTouch", 0, {"SCCM_WheelTouch_Calibration": 100}),
       self._msg("pt", "Cluster", 1, {"Cluster_Unit": 0 if self.metric else 1, "Cluster_VehicleSpeed": cluster}),

@@ -360,6 +360,14 @@ typedef struct {
   ButtonState mads_button_press;
   MADSState m_mads_state;
   bool rivian_stalk_up_prev;
+  bool rivian_stalk_down_armed;
+  bool rivian_stalk_neutral;
+  bool rivian_stalk_wait_up;
+  bool rivian_stalk_up_pending;
+  uint8_t rivian_stalk_counter;
+  uint32_t rivian_stalk_last_ts;
+  uint32_t rivian_stalk_neutral_ts;
+  uint32_t rivian_stalk_up_press_ts;
   bool rivian_stalk_suppressed;
   bool rivian_in_drive;
   bool rivian_stalk_request_seen[8];

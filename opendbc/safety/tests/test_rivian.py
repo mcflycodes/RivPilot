@@ -6,9 +6,12 @@ import numpy as np
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.harness import HarnessControllerParams
+from opendbc.car.rivian.tests.harness_sim import Truck
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
 import opendbc.safety.tests.common as common
+from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
+from opendbc.safety.tests.libsafety import libsafety_py
 from opendbc.car.rivian.values import RivianSafetyFlags
 
 
@@ -1357,6 +1360,161 @@ class TestRivianMadsNeedsTheAngleHarness(TestRivianStockSafety):
     self.assertFalse(self.safety.get_controls_allowed_lateral())
     self._rx(self._pcm_status_msg(False))
     self.assertFalse(self._tx(self._torque_cmd_msg(self.MAX_RATE_UP)))
+
+
+class TestRivianStagedStalkSafety(unittest.TestCase):
+  def setUp(self):
+    self.truck = Truck(long_kit=True, alpha_long=True)
+    self.safety = self.truck.safety
+    self.safety.set_alternative_experience(AE.ENABLE_MADS | AE.RIVIAN_STAGED_STALK | AE.MADS_DISENGAGE_LATERAL_ON_BRAKE)
+    self.safety.safety_mads_alternative_experience()
+    self.truck.run(10)
+
+  def _stalk(self, request):
+    self.truck.stalk = request
+    self.truck.step()
+    return self.safety.get_controls_allowed_lateral()
+
+  def _tx(self, name, **values):
+    if name == "ACM_SteeringControl":
+      values.setdefault("ACM_SteeringAngleRequest", 0)
+    if name == "ACM_lkaHbaCmd":
+      values.setdefault("ACM_lkaStrToqReq", 0)
+    addr, dat, bus = self.truck._msg("pt", name, 0, values)
+    return self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat))
+
+  def test_staged_permissions_and_heartbeat(self):
+    self.assertFalse(self._stalk(3))
+    self.truck.acc = True
+    self.assertFalse(self._stalk(3))
+    self.safety.safety_heartbeat(True)
+    for cycle in range(1000):
+      self.assertFalse(self._stalk(3))
+      if cycle % 10 == 0:
+        self.safety.safety_heartbeat_check()
+      self.assertTrue(self.safety.get_controls_allowed())
+      self.assertTrue(self._tx("ACM_longitudinalRequest", ACM_AccelerationRequest=.25))
+    self.assertTrue(self._tx("ACM_SteeringControl", ACM_EacEnabled=0))
+    self.assertFalse(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
+    self.assertFalse(self._tx("ACM_Status", ACM_FeatureStatus=2))
+    self.assertFalse(self._tx("ACM_lkaHbaCmd", ACM_lkaStrToqReq=1))
+    self.assertFalse(self._tx("ACM_lkaHbaCmd", ACM_lkaActToi=1))
+
+    self.assertTrue(self._stalk(4))
+    self.assertEqual(self.safety.get_mads_button_press(), 1)
+    self.assertTrue(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
+    self.assertTrue(self._tx("ACM_Status", ACM_FeatureStatus=2))
+    self.assertTrue(self._tx("ACM_lkaHbaCmd", ACM_lkaActToi=1, ACM_lkaStrToqReq=1))
+    self.assertFalse(self._tx("ACM_SteeringControl", ACM_EacEnabled=1, ACM_SteeringAngleRequest=3))
+    self.assertTrue(self._stalk(4))
+    self.assertEqual(self.safety.get_mads_button_press(), 0)
+    for _ in range(3):
+      self.safety.safety_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._stalk(3))
+    self.assertFalse(self._stalk(4))
+    self.assertFalse(self._stalk(0))
+    self.assertTrue(self._stalk(4))
+    self.safety.safety_heartbeat_mads(True)
+    self.assertFalse(self._stalk(2))
+    self.truck.acc = False
+    self.assertFalse(self._stalk(0))
+    self.assertFalse(self.safety.get_controls_allowed())
+
+  def test_up_one_grants_including_with_acc(self):
+    for cruise in (False, True):
+      self.truck.acc = cruise
+      self.assertFalse(self._stalk(0))
+      self.assertTrue(self._stalk(1))
+      self.assertEqual(self.safety.get_mads_button_press(), 1)
+      self.assertTrue(self._stalk(1))
+      self.assertEqual(self.safety.get_mads_button_press(), 0)
+      self.assertTrue(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
+      self.assertEqual(self.safety.get_controls_allowed(), cruise)
+      self.assertFalse(self._stalk(2))
+      for _ in range(75):
+        self.assertFalse(self._stalk(0))
+
+  def test_up_one_requires_three_quarters_of_a_second_after_cancel(self):
+    for neutral_frames in (74, 75):
+      self.assertFalse(self._stalk(2))
+      self.assertFalse(self._stalk(1))
+      for _ in range(neutral_frames):
+        self.assertFalse(self._stalk(0))
+      self.assertEqual(self._stalk(1), neutral_frames == 75)
+
+  def test_unrelated_experience_bit_does_not_change_staged_mode(self):
+    for staged in (False, True):
+      self.truck.acc = False
+      self._stalk(0)
+      mode = AE.ENABLE_MADS | 1 | (AE.RIVIAN_STAGED_STALK if staged else 0)
+      self.safety.set_alternative_experience(mode)
+      self.safety.safety_mads_alternative_experience()
+      self.truck.acc = True
+      self.assertEqual(self._stalk(0), not staged)
+      self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_up_one_release_restores_expired_grant_only_for_a_valid_click(self):
+    for frames, drive, granted in ((2, True, True), (99, True, True), (100, True, False), (60, False, False)):
+      self.safety.set_controls_allowed_lateral(False)
+      self._stalk(0)
+      for frame in range(frames):
+        self._stalk(1)
+        if frame % 10 == 0:
+          self.safety.safety_heartbeat_check()
+      self.assertEqual(self.safety.get_controls_allowed_lateral(), frames == 2)
+      self.truck.gear = 4 if drive else 2
+      self.assertEqual(self._stalk(0), granted)
+      self.assertEqual(self.safety.get_mads_button_press(), int(granted and frames > 2))
+
+  def test_stalk_rearm_requires_fresh_checked_neutral(self):
+    def rx(request, counter, ts):
+      addr, dat, bus = self.truck.packers["pt"].make_can_msg(
+        "VDM_AdasSts", 0, {"VDM_UserAdasRequest": request, "VDM_AdasStatus_Counter": counter})
+      self.safety.set_timer(ts)
+      self.assertTrue(self.safety.safety_rx_hook(libsafety_py.make_CANPacket(addr, bus, dat)))
+      return self.safety.get_controls_allowed_lateral()
+
+    self.assertFalse(rx(0, 10, 100_000))
+    self.assertTrue(rx(1, 11, 110_000))
+    for _ in range(3):
+      self.safety.safety_heartbeat_check()
+    self.assertFalse(rx(1, 12, 160_001))
+    self.assertFalse(rx(0, 13, 170_001))
+
+    cases = ((10, 11, 50_001, False), (12, 14, 10_000, False), (15, 1, 10_000, False), (2, 3, 50_000, True))
+    for i, (neutral, pressed, gap, granted) in enumerate(cases, start=2):
+      self.assertFalse(rx(0, neutral, i * 100_000))
+      self.assertEqual(rx(4, pressed, i * 100_000 + gap), granted)
+
+  def test_brake_on_first_detent_does_not_arm_full_press(self):
+    self.truck.brake = True
+    self.assertFalse(self._stalk(3))
+    self.truck.brake = False
+    self.assertFalse(self._stalk(4))
+    self.assertFalse(self._stalk(0))
+    self.assertTrue(self._stalk(4))
+
+  def test_rejected_stalk_does_not_grant_when_held(self):
+    for speed, gear, target, brake in ((1.9, 4, 4, False), (20, 2, 4, False), (20, 4, 2, False), (20, 4, 4, True)):
+      with self.subTest(speed=speed, gear=gear, target=target, brake=brake):
+        t = self.truck
+        t.speed, t.gear, t.gear_request, t.brake = speed, gear, target, brake
+        t.run(10)
+        self.assertFalse(self._stalk(1))
+        self.assertFalse(self._stalk(0))
+        self.assertFalse(self._stalk(3))
+        self.assertFalse(self._stalk(4))
+        t.speed, t.gear, t.gear_request, t.brake = 20, 4, 4, False
+        t.run(10)
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self._stalk(0))
+        self.assertTrue(self._stalk(4))
+        self.safety.safety_heartbeat_mads(True)
+        self.assertFalse(self._stalk(2))
+        self.safety.safety_heartbeat_mads(False)
+        self.assertFalse(self._stalk(0))
 
 
 class TestRivianIgnition(common.CanIgnitionSafetyTest):

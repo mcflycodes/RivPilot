@@ -225,7 +225,10 @@ class HarnessController:
       self.update_engage_feedback(CS, HS, block_engage)
 
     for msg in CS.vdm_adas_status:
-      can_sends.append(create_harness_adas_status(self.packer, msg, interface_status, block_engage))
+      # Steering-add is a Panda/MADS request. With ACC already on only DOWN_2 can leave ACM hold.
+      staged_block = (HS.grant.staged and CS.out.cruiseState.enabled and
+                      (msg["VDM_UserAdasRequest"] != 4 or not CS.out.cruiseState.standstill))
+      can_sends.append(create_harness_adas_status(self.packer, msg, interface_status, block_engage or staged_block))
 
     new_actuators = actuators.as_builder()
     # Report the torque actually applied, never the request. In angle mode the torque channel is idle, so this

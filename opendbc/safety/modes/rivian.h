@@ -56,6 +56,10 @@ static bool rivian_angle_harness(void) {
   return GET_FLAG(safety_setup.current_safety_param, FLAG_RIVIAN_ANGLE_CONTROL);
 }
 
+static bool rivian_staged_stalk(void) {
+  return rivian_angle_harness() && GET_FLAG(safety_setup.alternative_experience, ALT_EXP_RIVIAN_STAGED_STALK);
+}
+
 // Angle harness: the torque request is released for up to this many frames (zero torque, request bit low) to
 // stop the EPAS latching a torque overlay fault, then resumes at the torque it had. The torque memory is held
 // through such a release so the resume is not a rate violation, but only this long and not back to back.
@@ -74,6 +78,9 @@ static bool rivian_angle_harness(void) {
 // openpilot applies the same rule a little more strictly (car/rivian/stalk.py, 5 mph), so that it never
 // counts on a permission the panda did not give.
 #define RIVIAN_STALK_MIN_SPEED 2000  // 2 m/s, in vehicle_speed units
+#define RIVIAN_STALK_FRAME_GAP_US 50000U
+#define RIVIAN_STALK_UP_REARM_US 750000U
+#define RIVIAN_STALK_UP_CLICK_US 1000000U
 
 // Angle harness: how fast the angle request may move, in the 0.1 deg units of the request. One frame may move it
 // by no more than this, however much time has passed: the rate openpilot limits itself to (2.5 deg per 10 ms
@@ -152,6 +159,9 @@ static void rivian_forget_requests(void) {
   safety.rivian_stalk_request_seen[2] = false;
   safety.rivian_stalk_request_seen[3] = false;
   safety.rivian_stalk_request_seen[4] = false;
+  safety.rivian_stalk_down_armed = false;
+  safety.rivian_stalk_neutral = false;
+  safety.rivian_stalk_up_pending = false;
   mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
   safety.m_mads_state.controls_requested_lateral = false;
 }
@@ -177,6 +187,43 @@ static bool rivian_get_quality_flag_valid(const CANPacket_t *msg) {
     valid = ((msg->data[2] >> 5) & 0x3U) == 0x1U;  // iBESP2_BrakePedalApplied_Q
   }
   return valid;
+}
+
+static bool rivian_staged_lateral_request(uint8_t request, uint8_t counter, bool admissible) {
+  const bool fresh = (safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_last_ts) <= RIVIAN_STALK_FRAME_GAP_US) &&
+                     (counter == ((safety.rivian_stalk_counter + 1U) % 15U));
+  const bool from_neutral = fresh && safety.rivian_stalk_neutral;
+  const bool down_armed = from_neutral || (fresh && safety.rivian_stalk_down_armed);
+
+  if (request == 2U) {
+    safety.rivian_stalk_wait_up = true;
+    mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
+  } else if (from_neutral && (safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_neutral_ts) >= RIVIAN_STALK_UP_REARM_US)) {
+    safety.rivian_stalk_wait_up = false;
+  } else if ((request == 0U) && !from_neutral) {
+    safety.rivian_stalk_neutral_ts = safety_ts;
+  } else {
+  }
+
+  const bool eligible = admissible && !safety.rivian_stalk_suppressed && !safety.brake_pressed;
+  const bool up_lat = (request == 1U) && from_neutral && !safety.rivian_stalk_wait_up;
+  const bool down_lat = (request == 4U) && down_armed;
+  // The host confirms a light click on release to distinguish it from a full up pull.
+  // Refresh provisional permission on that release if the MADS heartbeat let it expire.
+  const bool up_release = (request == 0U) && fresh && safety.rivian_stalk_up_pending && !safety.controls_allowed_lateral &&
+                          (safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_up_press_ts) < RIVIAN_STALK_UP_CLICK_US);
+  if ((request != 1U) || !fresh || !eligible) {
+    safety.rivian_stalk_up_pending = false;
+  } else if (up_lat) {
+    safety.rivian_stalk_up_pending = true;
+    safety.rivian_stalk_up_press_ts = safety_ts;
+  } else {
+  }
+  safety.rivian_stalk_down_armed = (request == 3U) && down_armed && eligible;
+  safety.rivian_stalk_neutral = (request == 0U) && (counter != 15U) && safety.rivian_in_drive;
+  safety.rivian_stalk_counter = counter;
+  safety.rivian_stalk_last_ts = safety_ts;
+  return eligible && (up_lat || up_release || down_lat);
 }
 
 static void rivian_rx_hook(const CANPacket_t *msg) {
@@ -247,8 +294,11 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     // MADS: one detent up while ACC is off asks for steering without ACC. With ACC on the same movement
     // cancels ACC and is no request.
     const bool stalk_up = (request == 1U) && !safety.rivian_stalk_suppressed;
-    const bool request_lat = rivian_angle_harness() && stalk_up && !safety.rivian_stalk_up_prev &&
-                             !safety.cruise_engaged_prev && !(safety.brake_pressed && safety.m_mads_state.disengage_lateral_on_brake);
+    bool request_lat = rivian_angle_harness() && stalk_up && !safety.rivian_stalk_up_prev &&
+                       !safety.cruise_engaged_prev && !(safety.brake_pressed && safety.m_mads_state.disengage_lateral_on_brake);
+    if (rivian_staged_stalk()) {
+      request_lat = rivian_staged_lateral_request(request, rivian_get_counter(msg), admissible);
+    }
     safety.mads_button_press = request_lat ? MADS_BUTTON_PRESSED : MADS_BUTTON_NOT_PRESSED;
     safety.rivian_stalk_up_prev = stalk_up;
   }
@@ -291,6 +341,8 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
   };
 
   bool tx = true;
+  // In staged mode ACC permission alone must never authorize lateral actuation.
+  const bool lateral_blocked = rivian_staged_stalk() && !safety.controls_allowed_lateral;
 
   // Angle steering control, only in the TX list with the angle harness
   if (msg_matches(msg, 0x110U, 0U)) {
@@ -315,6 +367,9 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     if (steer_angle_cmd_checks_vm(desired_angle, eac_enabled, RIVIAN_ANGLE_STEERING_LIMITS, RIVIAN_ANGLE_STEERING_PARAMS)) {
       tx = false;
     }
+    if (eac_enabled && lateral_blocked) {
+      tx = false;
+    }
 
     if (rate_ceiling_violation) {
       // as for any other violation: the next request is measured from where the wheel is
@@ -336,7 +391,7 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
   // 0 = off and 1 = ACC mirror the stock ACM. 2 = HWP is what lets the EPAS accept the angle request.
   if (msg_matches(msg, 0x100U, 0U)) {
     const uint8_t feature_status = msg->data[2] >> 5U;
-    if ((feature_status > 2U) || ((feature_status == 2U) && !(safety.controls_allowed || safety.controls_allowed_lateral))) {
+    if ((feature_status > 2U) || ((feature_status == 2U) && (lateral_blocked || !(safety.controls_allowed || safety.controls_allowed_lateral)))) {
       tx = false;
     }
   }
@@ -346,7 +401,9 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
     int desired_torque = from_offset(GET_BYTES_BE(msg, 2, 2) >> 5U, 1024);
     bool steer_req = GET_BIT(msg, 28U);
 
-    if (!rivian_torque_release_allowed(desired_torque, steer_req)) {
+    if (lateral_blocked && ((desired_torque != 0) || steer_req)) {
+      tx = false;
+    } else if (!rivian_torque_release_allowed(desired_torque, steer_req)) {
       if (steer_torque_cmd_checks(desired_torque, steer_req, RIVIAN_STEERING_LIMITS)) {
         tx = false;
       } else if (steer_req) {
@@ -355,6 +412,8 @@ static bool rivian_tx_hook(const CANPacket_t *msg) {
       } else {
         // idle or ramped to zero: nothing to hold
       }
+    } else {
+      // Preserve the torque memory during an authorized release.
     }
   }
 

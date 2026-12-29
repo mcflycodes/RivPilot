@@ -1,9 +1,13 @@
 """Mirror physical Panda permission edges. Engagement belongs to sunnypilot's MADS."""
 from opendbc.car import structs
+from opendbc.car.rivian.stalk import STALK_MIN_REQUEST_SPEED
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
 
 
 REARM_NEUTRAL_NS = 750_000_000
+UP_CLICK_WINDOW_NS = 1_000_000_000
+# Leave time for carControl to use the DOWN_2 grant before three Panda heartbeat checks can reclaim it.
+ACM_ENGAGE_WINDOW_NS = 150_000_000
 
 
 class LateralGrant:
@@ -22,13 +26,24 @@ class LateralGrant:
     self.press_time = 0
     self.last_time = 0
     self.counter = -1
+    self.down_detent = 0
+    self.down_request_ns: int | None = None
+    self.lateral_suppressed = False
+    self.relay_requests: list[int] = []
 
   @property
   def enabled(self):
     # Set by card after constructing the interface.
     return bool(self.CP.alternativeExperience & Experience.ENABLE_MADS)
 
+  @property
+  def staged(self):
+    return bool(self.CP.alternativeExperience & Experience.RIVIAN_STAGED_STALK)
+
   def update(self, cs, messages, timestamp, gear_operation, lost):
+    if self.staged:
+      return self.update_staged(cs, messages, timestamp, gear_operation, lost)
+
     cruise = cs.cruiseState.enabled
     rising = cruise and not self.cruise
     off = not cruise and not self.cruise
@@ -82,7 +97,7 @@ class LateralGrant:
         else:
           if request in (3, 4) and not gear_operation and not cancel:
             self.require_down = False
-          engage |= self.pending and request == 0 and timestamp - self.press_time < 1_000_000_000
+          engage |= self.pending and request == 0 and timestamp - self.press_time < UP_CLICK_WINDOW_NS
           self.pending = False
         self.armed = not cruise and not gear_operation and not lost and request == 0
     # A delayed or bouncing ACM status after cancel is not a new engagement.
@@ -107,6 +122,118 @@ class LateralGrant:
       self.blocked = False
     return [structs.CarState.ButtonEvent(type="lkas", pressed=True)] if engage else []
 
+  def update_staged(self, cs, messages, timestamp, gear_operation, lost):
+    cruise = cs.cruiseState.enabled
+    rising = cruise and not self.cruise
+    self.cruise = cruise
+    cancel = self.cancel and (cruise or self.session)
+    eligible = not (gear_operation or lost or cs.brakePressed)
+    moving = min(cs.vEgoRaw, cs.vEgo) >= STALK_MIN_REQUEST_SPEED
+    engage = steer_off = False
+    self.relay_requests = []
+
+    if not eligible:
+      self.pending = False
+      self.down_detent = 0
+      self.down_request_ns = None
+    elif not moving:
+      self.pending = False
+      self.down_request_ns = None
+    fresh = 0 < timestamp - self.last_time <= 50_000_000
+    if messages:
+      self.last_time = timestamp
+    for msg in messages:
+      counter = int(msg["VDM_AdasStatus_Counter"])
+      request = int(msg["VDM_UserAdasRequest"])
+      if not fresh or counter != (self.counter + 1) % 15 or counter == 15:
+        self.armed = self.pending = False
+        self.down_detent = 0
+        self.down_request_ns = self.neutral_since = None
+      self.counter = counter
+
+      if self.neutral_since is not None and timestamp - self.neutral_since >= REARM_NEUTRAL_NS:
+        self.wait_neutral = False
+      valid_neutral = request == 0 and counter != 15 and not gear_operation and not lost
+      if valid_neutral:
+        if self.neutral_since is None:
+          self.neutral_since = timestamp
+      else:
+        self.neutral_since = None
+      if request == 0:
+        self.lateral_suppressed = False
+      elif not moving or gear_operation:
+        # Panda keeps a slow or gear-selection gesture suppressed until neutral, even with ACC on.
+        self.lateral_suppressed = True
+
+      relay = 0
+      if request == 2:
+        cancel = self.wait_neutral = self.require_down = True
+        self.down_request_ns = None
+        self.pending = False
+        self.down_detent = 0
+        relay = 2
+      elif request == 1:
+        if self.armed and eligible and moving and not cancel and not self.wait_neutral:
+          self.pending = True
+          self.press_time = timestamp
+        self.down_detent = 0
+      elif request == 0:
+        engage |= self.pending and eligible and timestamp - self.press_time < UP_CLICK_WINDOW_NS
+        if self.down_detent == 3:
+          steer_off = True
+          engage = False
+          self.down_request_ns = None
+        self.pending = False
+        self.down_detent = 0
+      else:
+        self.pending = False
+        if request not in (3, 4):
+          self.down_detent = 0
+        elif eligible and not cancel:
+          if self.armed:
+            self.require_down = False
+            self.down_detent = request
+          if request == 4 and (self.armed or self.down_detent == 3):
+            self.down_detent = 4
+            if not self.lateral_suppressed:
+              self.down_request_ns = timestamp
+          if self.down_detent:
+            relay = request
+      self.relay_requests.append(relay)
+      # A single checked neutral frame re-arms a new down pull. Easing 4 to 3 is the same pull.
+      self.armed = valid_neutral
+
+    if self.down_request_ns is not None:
+      if timestamp - self.down_request_ns > ACM_ENGAGE_WINDOW_NS or cancel:
+        self.down_request_ns = None
+      elif cruise and messages:
+        engage = True
+        self.down_request_ns = None
+
+    self.cancel = cancel or (cruise and self.require_down)
+    cs.blockPcmEnable = self.cancel
+    if lost:
+      report = self.granted or (cruise and not self.blocked)
+      self.granted = False
+      self.blocked = True
+      return [structs.CarState.ButtonEvent(type="lkas", pressed=False)] if report else []
+    if self.cancel:
+      self.granted = False
+      return [structs.CarState.ButtonEvent(type="cancel", pressed=True)]
+    if rising:
+      self.blocked = False
+    if cs.brakePressed and self.CP.alternativeExperience & Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE:
+      self.granted = False
+    if engage:
+      self.granted = True
+      self.blocked = False
+      return [structs.CarState.ButtonEvent(type="lkas", pressed=True)]
+    if steer_off:
+      self.granted = False
+      # Keep driver-selected steering off distinct from lkas release on permission loss.
+      return [structs.CarState.ButtonEvent(type="altButton2", pressed=True)]
+    return []
+
   def allows(self, cs):
     paused = cs.brakePressed and self.CP.alternativeExperience & Experience.MADS_PAUSE_LATERAL_ON_BRAKE
-    return self.granted and not self.pending and not paused
+    return self.granted and (self.staged or not self.pending) and not paused

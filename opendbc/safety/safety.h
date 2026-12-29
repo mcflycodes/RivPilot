@@ -199,7 +199,10 @@ static bool rx_hook_copy(const CANPacket_t *msg) {
   // Handles gas, brake, and regen paddle
   generic_rx_checks();
 
-  mads_state_update(safety.vehicle_moving, safety.acc_main_on, safety.controls_allowed, safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
+  // A staged Rivian ACC engagement supplies longitudinal permission only.
+  const bool staged = (safety_setup.current_safety_mode == SAFETY_RIVIAN) && rivian_staged_stalk();
+  mads_state_update(safety.vehicle_moving, safety.acc_main_on, safety.controls_allowed && !staged,
+                    safety.brake_pressed || safety.regen_braking, safety.steering_disengage);
 
   if (safety_setup.current_safety_mode == SAFETY_RIVIAN) {
     rivian_check_brake_grant();

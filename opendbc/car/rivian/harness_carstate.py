@@ -122,16 +122,18 @@ class HarnessCarState:
       vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
       self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]) or self.transport_lost
       self.transport_lost = False
+    button_events = []
+    if self.angle:
+      timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
+      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost)
+      if self.grant.staged:
+        vdm_adas_status = [dict(msg, VDM_UserAdasRequest=request if msg["VDM_UserAdasRequest"] else 0)
+                           for msg, request in zip(vdm_adas_status, self.grant.relay_requests, strict=True)]
     # Only the set-speed and resume counters bridge short gaps. Never synthesize a relay or a gesture.
     if vdm_adas_status:
       self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"])
     elif self.stalk_gear_operation or cp._last_update_nanos - cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"] >= 50_000_000:
       self.filtered_stalk_request = 0
-
-    button_events = []
-    if self.angle:
-      timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
-      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost)
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]
       if self.CP.openpilotLongitudinalControl:
@@ -302,6 +304,8 @@ class HarnessCarState:
     self.stalk_down_counter = self.stalk_down_counter + 1 if stalk_down else 0
     # Keep sunnypilot's half-second hold on torque vehicles.
     raise_speed = (stalk_down and not self._prev_stalk_down) if self.angle else self.stalk_down_counter == 50
+    if self.grant.staged and self.grant.session and self.filtered_stalk_request == 3:
+      raise_speed = False  # selecting cruise only keeps the existing speed
     if raise_speed and not self._resume_eligible:
       # like the stock ACC: a stalk press brings the set speed up to the current speed, never down
       self.set_speed = max(self.set_speed, ret.vEgoCluster)
@@ -312,12 +316,14 @@ class HarnessCarState:
     self._frames_since_acc_on = (self._frames_since_acc_on + 1) if ret.cruiseState.enabled else 0
 
     # Resume: the stalk held fully down for half a second with ACC on, after arming
-    if self.resume_enabled and self._resume_eligible and ret.cruiseState.enabled and stalk_down2:
+    # In staged mode count from physical contact, including frames waiting for the ACM to report ACC on.
+    waiting_for_acc = self.grant.staged and not ret.cruiseState.enabled and self.grant.down_request_ns is not None
+    if self.resume_enabled and stalk_down2 and ((self._resume_eligible and ret.cruiseState.enabled) or waiting_for_acc):
       self._resume_acc_counter += 1
     else:
       self._resume_acc_counter = 0
 
-    if self._resume_acc_counter == 50 and self.last_active_set_speed is not None:
+    if self._resume_acc_counter == 50 and self._resume_eligible and self.last_active_set_speed is not None:
       self.set_speed = self.last_active_set_speed
       # forget it, so a later hold in the same ACC session cannot resume to a stale speed
       self.last_active_set_speed = None
