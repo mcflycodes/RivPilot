@@ -37,10 +37,24 @@ sections:
       widget: toggle
       title: Unified Engagement Mode (UEM)
       description: 'Engage lateral and longitudinal control with cruise control engagement. Note: Once lateral control is
-        engaged via UEM, it will remain engaged until it is manually disabled via the MADS button or car shut off.'
+        engaged via UEM, it will remain engaged until it is manually disabled via the MADS button or car shut off.
+        Rivian Staged Stalk Engagement overrides UEM when active.'
       enablement:
       - $ref: '#/macros/offroad'
       - $ref: '#/macros/mads_full_platforms'
+    - key: RivianStagedStalkEngagement
+      widget: toggle
+      title: Rivian Staged Stalk Engagement
+      description: >-
+        Up first detent turns steering on. Up second detent turns everything off. Down first detent selects cruise only.
+        Down second detent selects cruise and steering. Hold down at the second detent for 0.5 seconds to resume.
+        Overrides Unified Engagement Mode.
+      enablement:
+      - $ref: '#/macros/offroad'
+      - $ref: '#/macros/longitudinal'
+      - {type: param, key: Mads, equals: true}
+      - {type: capability, field: brand, equals: rivian}
+      - {type: capability, field: steer_control_type, equals: angle}
     - key: MadsSteeringMode
       widget: multiple_button
       title: Steering Mode on Brake Pedal

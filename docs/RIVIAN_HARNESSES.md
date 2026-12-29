@@ -41,9 +41,22 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 MADS off contributes zero bits. Torque owners retain sunnypilot’s limited settings. The angle configuration uses neither RivianEnhancedMads nor MadsMinEngageSpeed. The gear-selector filter still rejects a new steering gesture at low speed.
 
+**Rivian Staged Stalk Engagement** is off by default. With the angle harness, RivPilot longitudinal control and MADS enabled, turn it on while parked under **Customize MADS**. It overrides Unified Engagement Mode on the next drive.
+
+| Detent | Result |
+| --- | --- |
+| Up first | Turns steering on and leaves cruise as it was |
+| Up second | Turns cruise and steering off |
+| Down first | Selects cruise only. Releasing from this detent turns any active steering off and prompts you to steer. |
+| Down second | Selects cruise and steering. Hold for 0.5 seconds to restore an eligible saved set speed once. |
+
+One checked neutral frame re-arms a fresh down pull. Easing back from the second down detent or releasing it keeps steering on. A brief second-detent pull keeps the current set speed, subject to the usual raise to road speed. An already engaged ACC session can still resume from an ACM hold. New engagement still requires a fresh press while moving in Drive.
+
 ### Turning RivPilot off with angle steering and MADS
 
-Click the stalk up once to turn off both cruise and steering, even during a lane change or brake pause. Either detent works. The display says **RivPilot Off**. This works even at a stop.
+Pull the stalk up to the second detent to turn off both cruise and steering, even during a lane change, brake pause or stop. With staged mode off, the first up detent also cancels while engaged. The display says **RivPilot Off**.
+
+Braking ends cruise in either mode. The configured brake setting applies to steering that was already engaged. Staged mode requires the brake released before a new steering request.
 
 After canceling, leave the stalk centered for **0.75 seconds** before tapping up for steering alone. Another upward tap restarts the wait. Missing stalk frames interrupt the neutral interval. A down press for cruise has no such wait.
 
@@ -51,7 +64,7 @@ With both off, tap up lightly in Drive at or above 5 mph and release in under on
 
 Shifting out of Drive at a stop silently pauses steering-only assistance. Returning to Drive can resume it once Panda confirms permission and other engagement conditions allow. To keep steering off, click up before shifting. The brake setting still controls what happens when you press the pedal.
 
-The controller stops requesting steering on cancellation. Panda grants permission on a light upward edge without cruise, even if already permitted. It clears unused lateral permission after three disengaged heartbeat checks. A new light click starts that count over. RivPilot waits for neutral before accepting a tap so moving through the first detent cannot engage steering on a full pull.
+The controller stops requesting steering on cancellation. In staged mode Panda grants lateral permission on an admitted first up or second down detent. With staged mode off, ACC engagement or a light up detent without cruise can grant permission. Panda clears unused lateral permission after three disengaged heartbeat checks. RivPilot waits for the up tap to return to neutral so moving through the first up detent cannot engage steering on a full pull.
 
 A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. A missing or restarted Panda also ends engagement. Two consecutive new reports denying permission end control with ACC on or off. Pause release requires an engaged MADS heartbeat and fresh permission. Monitoring remains engaged during pauses, including when no actuation is requested.
 
@@ -66,6 +79,8 @@ After physically replacing an angle harness with torque hardware, park and go of
 A missing physical stalk message produces no relay. Only the set-speed and resume counters retain the previous request for less than 50 ms. The next fresh message is processed normally. Extended interruptions can end control and require engagement again.
 
 ## Sources and test correspondence
+
+Staged stalk coverage uses simulated Rivian CAN and compiled Panda safety in the staged MADS and Rivian safety tests. Vehicle road validation is pending.
 
 * [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc), mcflycodes. Adapted the Rivian harness, stalk, synthetic simulation and safety mode to [sunnypilot opendbc bce48b3348](https://github.com/sunnypilot/opendbc/tree/bce48b3348). The existing DBCs already provide the required harness signals.
 * [AdventurePilot e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/tree/e056f4d3a5/opendbc_repo/opendbc). The split between stock and sunnypilot params and synthetic hardware matrix draw on rawsignal's car/rivian/interface.py and tests/test_harness_configs.py. Button and set-speed scenarios draw on Geomglot's sunnypilot/car/rivian/tests/test_cruise_set_speed.py. Torque timing stays with sunnypilot. No donor engagement policy, recordings or tuning tables were imported.

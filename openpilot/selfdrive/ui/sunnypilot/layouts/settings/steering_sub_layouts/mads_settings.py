@@ -7,9 +7,10 @@ See the LICENSE.md file in the root directory for more details.
 from collections.abc import Callable
 import raylib_nb as rl
 
+from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, rivian_angle
+from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, rivian_angle, rivian_staged_stalk_supported
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.network import NavButton
@@ -32,6 +33,10 @@ STATUS_CHECK_COMPATIBILITY = tr("Start the vehicle to check vehicle compatibilit
 DEFAULT_TO_OFF = tr("This feature defaults to OFF, and does not allow selection due to vehicle limitations.")
 DEFAULT_TO_ON = tr("This feature defaults to ON, and does not allow selection due to vehicle limitations.")
 STATUS_DISENGAGE_ONLY = tr("This platform only supports Disengage mode due to vehicle limitations.")
+STAGED_STALK_DESC = (
+  tr("Up first detent: steering on. Up second detent: everything off.") + "<br>" +
+  tr("Down first detent: cruise only. Down second detent: cruise and steering. Hold the second detent for 0.5 seconds to resume.")
+)
 
 
 class MadsSettingsLayout(Widget):
@@ -49,9 +54,14 @@ class MadsSettingsLayout(Widget):
       param="MadsMainCruiseAllowed",
     )
     self._unified_engagement_toggle = toggle_item_sp(
-      title=lambda: tr("Unified Engagement Mode (UEM)"),
+      title=lambda: tr("Unified Engagement Mode (Overridden)") if self._staged_stalk_enabled() else tr("Unified Engagement Mode (UEM)"),
       description=MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC,
       param="MadsUnifiedEngagementMode"
+    )
+    self._staged_stalk_toggle = toggle_item_sp(
+      title=lambda: tr("Rivian Staged Stalk Engagement"),
+      description=STAGED_STALK_DESC,
+      param="RivianStagedStalkEngagement",
     )
     self._steering_mode = multiple_button_item_sp(
       param="MadsSteeringMode",
@@ -66,6 +76,7 @@ class MadsSettingsLayout(Widget):
     self.items = [
       self._main_cruise_toggle,
       self._unified_engagement_toggle,
+      self._staged_stalk_toggle,
       self._steering_mode,
     ]
 
@@ -110,8 +121,11 @@ class MadsSettingsLayout(Widget):
   def _update_steering_mode_description(self, button_index: int):
     base_desc = tr("Choose how Automatic Lane Centering (ALC) behaves after the brake pedal is manually pressed in sunnypilot.")
     if ui_state.CP is not None and rivian_angle(ui_state.CP):
-      base_desc = tr("Click up once to turn off RivPilot cruise and steering. Leave the stalk centered for 0.75 seconds before tapping up for steering only.")
-      base_desc += "<br>" + tr("Another tap restarts the wait. Full up never engages. Press down for cruise without waiting.")
+      if self._staged_stalk_enabled():
+        base_desc = STAGED_STALK_DESC
+      else:
+        base_desc = tr("Click up once to turn off RivPilot cruise and steering. Leave the stalk centered for 0.75 seconds before tapping up for steering only.")
+        base_desc += "<br>" + tr("Another tap restarts the wait. Full up never engages. Press down for cruise without waiting.")
     result = base_desc + "<br><br>"
     for opt in MADS_STEERING_MODE_OPTIONS:
       desc = "<b>" + opt[1] + "</b>" if button_index == MADS_STEERING_MODE_OPTIONS.index(opt) else opt[1]
@@ -119,8 +133,21 @@ class MadsSettingsLayout(Widget):
     self._steering_mode.set_description(result)
     self._steering_mode.show_description(True)
 
+  @staticmethod
+  def _staged_stalk_enabled() -> bool:
+    cp = ui_state.CP
+    if cp is None or not rivian_staged_stalk_supported(cp):
+      return False
+    if not ui_state.is_offroad():
+      return bool(cp.alternativeExperience & AE.RIVIAN_STAGED_STALK)
+    return ui_state.params.get_bool("Mads") and ui_state.params.get_bool("RivianStagedStalkEngagement")
+
   def _update_toggles(self):
     self._update_steering_mode_description(self._steering_mode.action_item.selected_button)
+    cp = ui_state.CP
+    staged_supported = cp is not None and rivian_staged_stalk_supported(cp)
+    self._staged_stalk_toggle.set_visible(staged_supported)
+    self._staged_stalk_toggle.action_item.set_enabled(staged_supported and ui_state.is_offroad() and ui_state.params.get_bool("Mads"))
     if self._mads_limited_settings():
       # Rivian restrictions are applied after fingerprinting. A missing CP cannot identify a torque truck.
       if self._settings_brand() == "tesla":
@@ -146,8 +173,9 @@ class MadsSettingsLayout(Widget):
         self._main_cruise_toggle.action_item.set_state(False)
       self._main_cruise_toggle.set_description(MADS_MAIN_CRUISE_BASE_DESC)
 
-      self._unified_engagement_toggle.action_item.set_enabled(True)
-      self._unified_engagement_toggle.set_description(MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC)
+      staged = self._staged_stalk_enabled()
+      self._unified_engagement_toggle.action_item.set_enabled(not staged)
+      self._unified_engagement_toggle.set_description(tr("Overridden by Rivian Staged Stalk Engagement.") if staged else MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC)
 
       self._steering_mode.action_item.set_enabled(True)
       self._steering_mode.action_item.set_enabled_buttons(None)
