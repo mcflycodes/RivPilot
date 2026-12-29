@@ -34,10 +34,15 @@ DEFAULT_TO_OFF = tr("This feature defaults to OFF, and does not allow selection 
 DEFAULT_TO_ON = tr("This feature defaults to ON, and does not allow selection due to vehicle limitations.")
 STATUS_DISENGAGE_ONLY = tr("This platform only supports Disengage mode due to vehicle limitations.")
 STAGED_STALK_DESC = (
-  tr("Takes effect on the next drive.") + "<br>" +
-  tr("Click up once (under 1 second) for steering. Full up turns everything off. Center for 0.75 seconds after canceling.") + "<br>" +
-  tr("Center for 0.25 seconds before first down, then release to select cruise only.") + "<br>" +
-  tr("Second down selects cruise and steering. At a stop, steering waits for motion. Hold for 0.5 seconds to resume.")
+  tr("Takes effect on the next drive.")
+  + "<br>"
+  + tr("Click up once (under 1 second) for steering. Full up turns everything off. Center for 0.75 seconds after canceling.")
+  + "<br>"
+  + tr("Center for 0.25 seconds before first down, then release to select cruise only.")
+  + "<br>"
+  + tr("Second down selects cruise and steering from 4.5 mph (2 m/s). Hold for 0.5 seconds to resume when admitted.")
+  + "<br>"
+  + tr("Below 4.5 mph, second down alerts, keeps the current mode and leaves ACC hold on.")
 )
 
 

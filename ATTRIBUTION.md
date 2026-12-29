@@ -27,7 +27,7 @@ they are fetched from.
 
 | Path | Source | Commit | License |
 |---|---|---|---|
-| `opendbc_repo` | [RivPilot `feat/rivian-staged-stalk-opendbc`](https://github.com/mcflycodes/RivPilot/tree/feat/rivian-staged-stalk-opendbc), built on [sunnypilot/opendbc `bce48b3348`](https://github.com/sunnypilot/opendbc/commit/bce48b33482ade404091adcf06f5e3d601769bb4) | `9767b71ea0615326da77e58da7af4f45b1d11615` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
+| `opendbc_repo` | [RivPilot `feat/rivian-staged-stalk-opendbc`](https://github.com/mcflycodes/RivPilot/tree/feat/rivian-staged-stalk-opendbc), built on [sunnypilot/opendbc `bce48b3348`](https://github.com/sunnypilot/opendbc/commit/bce48b33482ade404091adcf06f5e3d601769bb4) | `2964966d05d052829741e713b7a1bd0a1d616a97` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
 | `panda` | [sunnyhaibin/panda](https://github.com/sunnyhaibin/panda) | `bb6cef0d604324b515f60f48cf1aba281b3f4e9d` | MIT (`LICENSE`) and sunnypilot custom license (`LICENSE.md`) |
 | `msgq_repo` | [sunnypilot/msgq](https://github.com/sunnypilot/msgq) | `5ae2281f6f2af3b3540eacd37c3365db88638b8d` | MIT |
 | `rednose_repo` | [commaai/rednose](https://github.com/commaai/rednose) | `b0113ffe5e0cd161275c9216351c75ded5230cdc` | MIT |

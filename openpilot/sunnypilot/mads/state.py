@@ -43,7 +43,7 @@ class StateMachine:
   def check_contains_in_list(self) -> bool:
     return bool(self._events.contains_in_list(GEARS_ALLOW_PAUSED) or self._events_sp.contains_in_list(GEARS_ALLOW_PAUSED_SILENT))
 
-  def update(self, enable_paused=False):
+  def update(self):
     # soft disable timer and current alert types are from the state machine of openpilot
     # decrement the soft disable timer at every step, as it's reset on
     # entrance in SOFT_DISABLING state
@@ -124,9 +124,6 @@ class StateMachine:
             self.state = State.paused
           self.add_current_alert_types(ET.NO_ENTRY)
 
-        elif enable_paused:
-          self.state = State.paused
-          self.add_current_alert_types(ET.ENABLE)
         else:
           if self.check_contains(ET.OVERRIDE_LATERAL):
             self.state = State.overriding

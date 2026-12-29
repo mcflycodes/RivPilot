@@ -50,9 +50,9 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 | Down first | Selects cruise only on release once the ACM confirms cruise. If cruise is refused, existing steering continues. |
 | Down second | Selects cruise and steering. Hold for 0.5 seconds to restore an eligible saved set speed once. |
 
-First down requires 0.25 seconds of contiguous neutral after another detent. Second down can re-arm after one checked neutral frame, including a pull through first down. Easing back or releasing from second down keeps steering on. Adding steering to running cruise keeps its set speed. If the ACM takes more than 0.5 seconds to accept second down, RivPilot displays a refusal and cancels any late ACC response.
+First down requires 0.25 seconds of contiguous neutral after another detent. Second down can re-arm after one checked neutral frame, including a pull through first down. Easing back or releasing from second down keeps steering on. Adding steering to running cruise keeps its set speed. If the ACM takes more than 0.5 seconds to accept second down, RivPilot displays a refusal and cancels any late ACC response while preserving steering already active.
 
-At an ACC hold, a brief second-down click arms steering in the paused state without releasing the hold. Hold second down for 0.5 seconds to resume. Armed steering engages once the vehicle has reached the Panda speed floor of 2 m/s and Panda confirms permission. A new engagement from off still requires a fresh press in Drive at or above 5 mph.
+A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. Below that speed it displays a refusal once and keeps the current mode. A tap or hold begun below the floor leaves an existing ACC hold in place. If the pull was admitted while moving, holding for 0.5 seconds can resume an eligible saved speed, including when the truck stops during that pull. You can release the stalk immediately after the hold threshold.
 
 ### Turning RivPilot off with angle steering and MADS
 

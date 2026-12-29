@@ -25,6 +25,17 @@ class Samples(dict):
     self.recv_time = {}
     self.valid = {"pandaStates": True}
 
+  def publish_panda_permissions(self, safety):
+    ps = self["pandaStates"][0]
+    ps.controlsAllowed = safety.get_controls_allowed()
+    ps.controlsAllowedLongitudinal = safety.get_controls_allowed()
+    ps.controlsAllowedLateral = bool(safety.get_controls_allowed() or safety.get_controls_allowed_lateral())
+    assert (ps.controlsAllowed, ps.controlsAllowedLongitudinal, ps.controlsAllowedLateral) == (
+      safety.get_controls_allowed(),
+      safety.get_controls_allowed(),
+      bool(safety.get_controls_allowed() or safety.get_controls_allowed_lateral()),
+    )
+
 
 class Rig:
   def __init__(self, mode=0, unified=True, angle=True, kit=False, enabled=True):
@@ -69,8 +80,9 @@ class Rig:
     if fresh:
       self.sm.recv_frame["pandaStates"] = self.sm.frame
       if self.sm["pandaStates"]:
-        actual = t.safety.get_controls_allowed() or t.safety.get_controls_allowed_lateral()
-        self.sm["pandaStates"][0].controlsAllowedLateral = actual if allowed is None else allowed
+        self.sm.publish_panda_permissions(t.safety)
+        if allowed is not None:
+          self.sm["pandaStates"][0].controlsAllowedLateral = allowed
     self.mads.check_rivian_permission(cs)
     self.enabled, _ = self.state_machine.update(self.events)
     self.mads.update(cs)
