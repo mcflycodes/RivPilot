@@ -6,7 +6,7 @@ import numpy as np
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.rivian.interface import CarInterface
 from opendbc.car.rivian.harness import HarnessControllerParams
-from opendbc.car.rivian.tests.harness_sim import Truck
+from opendbc.car.rivian.tests.harness_sim import DT_NS, Truck
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
 import opendbc.safety.tests.common as common
@@ -1370,9 +1370,9 @@ class TestRivianStagedStalkSafety(unittest.TestCase):
     self.safety.safety_mads_alternative_experience()
     self.truck.run(10)
 
-  def _stalk(self, request):
+  def _stalk(self, request, offset_ns=0):
     self.truck.stalk = request
-    self.truck.step()
+    self.truck.step(now_ns=self.truck.frame * DT_NS + offset_ns)
     return self.safety.get_controls_allowed_lateral()
 
   def _tx(self, name, **values):
@@ -1418,6 +1418,8 @@ class TestRivianStagedStalkSafety(unittest.TestCase):
     self.assertTrue(self._stalk(4))
     self.safety.safety_heartbeat_mads(True)
     self.assertFalse(self._stalk(2))
+    self.assertFalse(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
+    self.assertFalse(self._tx("ACM_Status", ACM_FeatureStatus=2))
     self.truck.acc = False
     self.assertFalse(self._stalk(0))
     self.assertFalse(self.safety.get_controls_allowed())
@@ -1495,6 +1497,56 @@ class TestRivianStagedStalkSafety(unittest.TestCase):
     self.assertFalse(self._stalk(4))
     self.assertFalse(self._stalk(0))
     self.assertTrue(self._stalk(4))
+
+  def test_down_two_grant_can_be_refreshed_by_acm_through_500_ms(self):
+    for delay, offset, speed in ((5, 0, 20), (49, 0, 20), (50, 0, 2), (50, 1000, 20), (51, 0, 20), (50, 0, 1.99)):
+      t = self.truck
+      t.acc = False
+      t.speed = 20
+      self._stalk(0)
+      self.assertTrue(self._stalk(4))
+      t.speed = speed
+      for _ in range(delay - 1):
+        self._stalk(0)
+      if delay > 5:
+        for _ in range(3):
+          self.safety.safety_heartbeat_check()
+      t.acc = True
+      on_time = delay <= 50 and offset == 0
+      granted = on_time and speed >= 2
+      self.assertEqual(self._stalk(0, offset), granted)
+      self.assertEqual(self.safety.get_mads_button_press(), int(granted and delay > 5))
+      if on_time and speed < 2:
+        self.safety.safety_heartbeat_mads(True)
+        t.speed = 2
+        t.run(10)
+        self.assertTrue(self.safety.get_controls_allowed_lateral())
+
+  def test_down_two_at_acc_hold_waits_for_speed_and_mads_heartbeat(self):
+    for interrupt in (None, "upTwo", "brake", "gear", "acc"):
+      t = self.truck
+      t.acc = True
+      t.speed = 0
+      t.run(10)
+      self.assertFalse(self._stalk(3))
+      self.assertFalse(self._stalk(4))
+      self.assertFalse(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
+      self.assertFalse(self._stalk(2 if interrupt == "upTwo" else 0))
+      t.brake = interrupt == "brake"
+      t.gear_request = 2 if interrupt == "gear" else 4
+      t.acc = interrupt != "acc"
+      self.assertFalse(self._stalk(0))
+      t.brake = False
+      t.gear_request = 4
+      t.acc = True
+      t.speed = 2.0
+      t.run(10)
+      self.assertFalse(self.safety.get_controls_allowed_lateral())
+      self.safety.safety_heartbeat_mads(True)
+      self.assertEqual(self._stalk(0), interrupt is None)
+      self.assertFalse(self._stalk(2))
+      self.safety.safety_heartbeat_mads(False)
+      self._stalk(0)
 
   def test_rejected_stalk_does_not_grant_when_held(self):
     for speed, gear, target, brake in ((1.9, 4, 4, False), (20, 2, 4, False), (20, 4, 2, False), (20, 4, 4, True)):

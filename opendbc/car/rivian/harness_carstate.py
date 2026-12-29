@@ -5,7 +5,7 @@ from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.lateral_grant import LateralGrant
-from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, StalkRequestFilter
+from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, DOWN_TWO_HOLD_FRAMES, StalkRequestFilter
 from opendbc.car.rivian.values import DBC, RivianFlags
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
 from opendbc.car.rivian.torque_rt import LONG_REFUSED_CYCLES, TORQUE_PROBE, refused_torque_parser
@@ -19,6 +19,7 @@ ButtonType = structs.CarState.ButtonEvent.Type
 TOI_FAULT_FRAMES = 30  # 0.3 s at 100 Hz
 
 MAX_SET_SPEED = 85 * CV.MPH_TO_MS
+CANCEL_STEERING_ECHO_NS = 25_000_000  # two 100 Hz TX cycles plus scheduling margin
 
 # The panda ends steering when its two speed sources are more than 2 m/s apart. A little less here, so the
 # controller has stopped asking by then.
@@ -69,6 +70,8 @@ class HarnessCarState:
     self.acc_fault_recorder = AccFaultRecorder()
     self.permission_lost = False
     self.transport_lost = False
+    self.last_physical_stalk = 0
+    self.steering_cancel_ns: int | None = None
     self._bus_was_valid = False
 
     # set speed kept here: the ACM's own set speed is not on the bus
@@ -116,11 +119,21 @@ class HarnessCarState:
       self.acc_fault_recorder.update(ret, cp, cp_cam)
       self.update_steering(ret, cp)
       self.acm_fault_supervisor_state = int(cp_cam.vl["ACM_Status"]["ACM_FaultSupervisorState"])
+      ignore_steering_echo = False
+      if self.grant.staged:
+        ts = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
+        for msg in physical_stalk:
+          request = int(msg["VDM_UserAdasRequest"])
+          if request == 2 and self.last_physical_stalk != 2 and (self.grant.session or self.grant.cruise) and not self.grant.cancel:
+            self.steering_cancel_ns = ts
+          self.last_physical_stalk = request
+        ignore_steering_echo = (self.steering_cancel_ns is not None and
+                                0 <= cp._last_update_nanos - self.steering_cancel_ns <= CANCEL_STEERING_ECHO_NS)
       # NO_OUTPUT echoes idle frames too. Either an active bit or torque is a request.
       refused = can_parsers[Bus.main].vl_all["ACM_lkaHbaCmd"]
-      self.torque_tx_refused = any(refused["ACM_lkaActToi"]) or any(refused["ACM_lkaStrToqReq"])
+      self.torque_tx_refused = not ignore_steering_echo and (any(refused["ACM_lkaActToi"]) or any(refused["ACM_lkaStrToqReq"]))
       vdm_adas_status = self.filter_stalk_requests(vdm_adas_status, ret, cp)
-      self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main]) or self.transport_lost
+      self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main], ignore_steering_echo) or self.transport_lost
       self.transport_lost = False
     button_events = []
     if self.angle:
@@ -143,7 +156,7 @@ class HarnessCarState:
 
     return vdm_adas_status
 
-  def lateral_permission_lost(self, ret: structs.CarState, cp, cp_refused) -> bool:
+  def lateral_permission_lost(self, ret: structs.CarState, cp, cp_refused, ignore_steering_echo=False) -> bool:
     """The panda has taken its permissions back, or will on the frames just read (safety.h). Each of these ends
     its permission for ACC as well as the one for steering without ACC, or shows it refusing already."""
     # it refused a frame that asked for angle steering: the request itself, or the status that unlocks it
@@ -169,7 +182,7 @@ class HarnessCarState:
                     ret.cruiseState.enabled and not ret.gasPressed and not ret.brakePressed)
     self.long_refused_cycles = self.long_refused_cycles + 1 if long_refused else 0
     long_lost = self.long_refused_cycles >= LONG_REFUSED_CYCLES
-    return (refused or torque_refused or probe_refused or long_lost or speed_mismatch or
+    return ((not ignore_steering_echo and (refused or torque_refused or probe_refused)) or long_lost or speed_mismatch or
             (self._bus_was_valid and not cp.can_valid))
 
   def update_steering(self, ret: structs.CarState, cp) -> None:
@@ -304,8 +317,8 @@ class HarnessCarState:
     self.stalk_down_counter = self.stalk_down_counter + 1 if stalk_down else 0
     # Keep sunnypilot's half-second hold on torque vehicles.
     raise_speed = (stalk_down and not self._prev_stalk_down) if self.angle else self.stalk_down_counter == 50
-    if self.grant.staged and self.grant.session and self.filtered_stalk_request == 3:
-      raise_speed = False  # selecting cruise only keeps the existing speed
+    if self.grant.staged:
+      raise_speed = ret.cruiseState.enabled and not self._prev_cruise_enabled
     if raise_speed and not self._resume_eligible:
       # like the stock ACC: a stalk press brings the set speed up to the current speed, never down
       self.set_speed = max(self.set_speed, ret.vEgoCluster)
@@ -323,7 +336,7 @@ class HarnessCarState:
     else:
       self._resume_acc_counter = 0
 
-    if self._resume_acc_counter == 50 and self._resume_eligible and self.last_active_set_speed is not None:
+    if self._resume_acc_counter == DOWN_TWO_HOLD_FRAMES and self._resume_eligible and self.last_active_set_speed is not None:
       self.set_speed = self.last_active_set_speed
       # forget it, so a later hold in the same ACC session cannot resume to a stale speed
       self.last_active_set_speed = None

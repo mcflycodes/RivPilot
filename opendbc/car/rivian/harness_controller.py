@@ -1,19 +1,17 @@
 """RivPilot: CarController for the xnor angle harness. See harness.py. Only built when the harness is detected."""
 import numpy as np
 
-from opendbc.car import structs
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.rivian.ext_controller import ExternalController
 from opendbc.car.rivian.harness import HarnessControllerParams
 from opendbc.car.rivian.riviancan import create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status
-from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED
+from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, ACM_ENGAGE_TIMEOUT_FRAMES, DOWN_TWO_HOLD_FRAMES
 from opendbc.car.rivian.turn_pause import TurnPause
 from opendbc.car.rivian.values import RivianFlags
 
 GearShifter = structs.CarState.GearShifter
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
-# The stock ACM answers an ACC stalk press within ~30 ms when it takes it. If it hasn't after this long, it declined.
-ACM_ENGAGE_TIMEOUT_FRAMES = 50  # 0.5 s
 RADAR_RECOVERY_FRAMES = 100  # one second at 100 Hz
 
 
@@ -75,7 +73,8 @@ def create_acm_status(packer, frame, feature_status):
 
 def create_harness_adas_status(packer, vdm_adas_status, interface_status, block_engage):
   # VDM_UserAdasRequest: 0=IDLE, 1=UP_1, 2=UP_2, 3=DOWN_1, 4=DOWN_2. DOWN_1/DOWN_2 turn stock ACC on: hide them from
-  # the ACM while openpilot would refuse to engage. UP_1/UP_2 (cancel) always pass through.
+  # the ACM while openpilot would refuse to engage. Staged UP_1 is already idle here. UP_2 reaches the ACM unless
+  # the normal software cancel path substitutes request 1.
   if block_engage and vdm_adas_status["VDM_UserAdasRequest"] in (3, 4):
     vdm_adas_status = dict(vdm_adas_status, VDM_UserAdasRequest=0)
   # a cancel also tells the ACM the driver pushed the stalk up
@@ -225,9 +224,11 @@ class HarnessController:
       self.update_engage_feedback(CS, HS, block_engage)
 
     for msg in CS.vdm_adas_status:
-      # Steering-add is a Panda/MADS request. With ACC already on only DOWN_2 can leave ACM hold.
-      staged_block = (HS.grant.staged and CS.out.cruiseState.enabled and
-                      (msg["VDM_UserAdasRequest"] != 4 or not CS.out.cruiseState.standstill))
+      # While already cruising, relay only an actual hold-resume after MADS has acknowledged the steering request.
+      down_two_since = HS.grant.down_two_held_ns
+      hold_resume = (msg["VDM_UserAdasRequest"] == 4 and CS.out.cruiseState.standstill and HS.grant.session and
+                     down_two_since is not None and now_nanos - down_two_since >= round((DOWN_TWO_HOLD_FRAMES - 1) * DT_CTRL * 1e9))
+      staged_block = HS.grant.staged and CS.out.cruiseState.enabled and not hold_resume
       can_sends.append(create_harness_adas_status(self.packer, msg, interface_status, block_engage or staged_block))
 
     new_actuators = actuators.as_builder()

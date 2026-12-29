@@ -5,6 +5,7 @@ interface sends through the panda safety mode configured from the same CarParams
 refuse is a test failure unless the test asks for it: on the truck a refused frame is a gap in a stream the
 EPAS and the VDM watch.
 """
+from collections import deque
 from typing import Any
 
 from opendbc.can import CANPacker
@@ -56,6 +57,8 @@ class Truck:
     self.refused: list[tuple[int, int]] = []
     self.echo: list[tuple[int, bytes, int]] = []
     self.sent: list[tuple[int, bytes, int]] = []
+    self.tx_delay = 0
+    self.tx_queue: deque[list[tuple[int, bytes, int]]] = deque()
     self.car_state = structs.CarState()
 
     pt_dbc = DBC[self.CP.carFingerprint][Bus.pt]
@@ -82,6 +85,8 @@ class Truck:
     self.toi_active = True
     self.acc = False  # the stock ACM is in ACC
     self.acc_hold = False
+    self.door_open = False
+    self.seatbelt_unlatched = False
     self.acm_supervisor = 0  # ACM_FaultSupervisorState
     self.vdm_fault = 0
     self.stalk = 0  # VDM_UserAdasRequest
@@ -125,10 +130,11 @@ class Truck:
                                                "H_CAN_EPSS_ToiFlt": int(self.toi_fault), "H_CAN_EPSS_ToiActive": int(self.toi_active)}),
       self._msg("pt", "VDM_AdasSts", 0, {"VDM_UserAdasRequest": self.stalk, "VDM_AdasFaultStatus": self.vdm_fault,
                                          "VDM_AdasVehicleHoldStatus": int(self.acc_hold)}),
-      self._msg("pt", "RCM_Status", 0, {}),
+      self._msg("pt", "RCM_Status", 0, {"RCM_Status_IND_WARN_BELT_DRIVER": int(self.seatbelt_unlatched)}),
       self._msg("pt", "SCCM_WheelTouch", 0, {"SCCM_WheelTouch_Calibration": 100}),
       self._msg("pt", "Cluster", 1, {"Cluster_Unit": 0 if self.metric else 1, "Cluster_VehicleSpeed": cluster}),
-      self._msg("pt", "IndicatorLights", 1, {door: 2 for door in ("RearDriverDoor", "FrontPassengerDoor", "DriverDoor", "RearPassengerDoor")}),
+      self._msg("pt", "IndicatorLights", 1, {"DriverDoor": 1 if self.door_open else 2, "RearDriverDoor": 2,
+                                           "FrontPassengerDoor": 2, "RearPassengerDoor": 2}),
       self._msg("pt", "ACM_Status", 2, {"ACM_FeatureStatus": int(self.acc), "ACM_FaultSupervisorState": self.acm_supervisor}),
       self._msg("pt", "ACM_AebRequest", 2, {}),
       self._msg("pt", "ACM_lkaHbaCmd", 2, {}),
@@ -146,11 +152,14 @@ class Truck:
     return msgs
 
   def step(self, lat_active=False, long_active=False, enabled=None, curvature=0.0, torque=0.0, accel=0.0, cancel=False,
-           extra_rx=(), allow_refused=False, mads_available=False, now_ns=None, mads_enabled=False, long_state="off"):
+           extra_rx=(), allow_refused=False, mads_available=False, now_ns=None, mads_enabled=False, long_state="off", drop_stalk=False):
     """One 100 Hz cycle: the truck talks, CarState reads it, CarController answers, the panda checks the answer."""
     now_ns = self.frame * DT_NS if now_ns is None else now_ns
     # the panda sends a frame it refused back on bus 192
-    msgs = self.bus_frames() + list(extra_rx) + [(addr, dat, 192) for addr, dat, _ in self.echo]
+    bus_frames = self.bus_frames()
+    if drop_stalk:
+      bus_frames = [msg for msg in bus_frames if msg[0] != 0x162]
+    msgs = bus_frames + list(extra_rx) + [(addr, dat, 192) for addr, dat, _ in self.echo]
     if self.safety is not None:
       self.safety.set_timer(now_ns // 1000)
       for addr, dat, bus in msgs:
@@ -172,7 +181,8 @@ class Truck:
     cc_sp.mads.enabled = mads_enabled
     actuators, can_sends = self.CI.apply(CC.as_reader(), cc_sp, now_ns)
 
-    self.sent = [(addr, bytes(dat), bus) for addr, dat, bus in can_sends]
+    self.tx_queue.append([(addr, bytes(dat), bus) for addr, dat, bus in can_sends])
+    self.sent = self.tx_queue.popleft() if len(self.tx_queue) > self.tx_delay else []
     refused = []
     self.echo = []
     if self.safety is not None:
@@ -186,7 +196,7 @@ class Truck:
 
     if self.epas_follows:
       cmd = self.sent_values("ACM_SteeringControl")
-      if cmd is not None and cmd["ACM_EacEnabled"]:
+      if cmd is not None and cmd["ACM_EacEnabled"] and (not self.tx_delay or (0x110, 0) not in refused):
         self.eac_status = 2  # active
         self.angle = cmd["ACM_SteeringAngleRequest"]
       elif self.eac_status == 2:

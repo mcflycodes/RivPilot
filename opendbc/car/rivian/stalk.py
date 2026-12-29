@@ -1,7 +1,7 @@
 """Separate shared gear-selector gestures from ADAS requests before decoding/forwarding."""
 import math
 
-from opendbc.car import structs
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 
 # The stock ACM refuses ACC below this speed unless it has a lead; it is also its lowest set speed.
@@ -9,6 +9,11 @@ ACC_MIN_ENGAGE_SPEED = 20 * CV.MPH_TO_MS
 # Below this speed a stalk movement is treated as a gear selection, never as a new ADAS request.
 # A conservative admission limit, not a claimed mechanical shift limit.
 STALK_MIN_REQUEST_SPEED = 5 * CV.MPH_TO_MS
+PANDA_STALK_MIN_SPEED = 2.0  # m/s, RIVIAN_STALK_MIN_SPEED
+STALK_FRAME_GAP_NS = 50_000_000
+ACM_ENGAGE_TIMEOUT_FRAMES = 50
+ACM_ENGAGE_WINDOW_NS = round(ACM_ENGAGE_TIMEOUT_FRAMES * DT_CTRL * 1e9)
+DOWN_TWO_HOLD_FRAMES = 50
 
 
 class StalkRequestFilter:
