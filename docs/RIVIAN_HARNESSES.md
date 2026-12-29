@@ -47,10 +47,12 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 | --- | --- |
 | Up first | Turns steering on and leaves cruise as it was |
 | Up second | Turns cruise and steering off |
-| Down first | Selects cruise only. Releasing from this detent turns any active steering off and prompts you to steer. |
+| Down first | Selects cruise only on release once the ACM confirms cruise. If cruise is refused, existing steering continues. |
 | Down second | Selects cruise and steering. Hold for 0.5 seconds to restore an eligible saved set speed once. |
 
-One checked neutral frame re-arms a fresh down pull. Easing back from the second down detent or releasing it keeps steering on. A brief second-detent pull keeps the current set speed, subject to the usual raise to road speed. An already engaged ACC session can still resume from an ACM hold. New engagement still requires a fresh press while moving in Drive.
+First down requires 0.25 seconds of contiguous neutral after another detent. Second down can re-arm after one checked neutral frame, including a pull through first down. Easing back or releasing from second down keeps steering on. Adding steering to running cruise keeps its set speed. If the ACM takes more than 0.5 seconds to accept second down, RivPilot displays a refusal and cancels any late ACC response.
+
+At an ACC hold, a brief second-down click arms steering in the paused state without releasing the hold. Hold second down for 0.5 seconds to resume. Armed steering engages once the vehicle has reached the Panda speed floor of 2 m/s and Panda confirms permission. A new engagement from off still requires a fresh press in Drive at or above 5 mph.
 
 ### Turning RivPilot off with angle steering and MADS
 
@@ -58,7 +60,7 @@ Pull the stalk up to the second detent to turn off both cruise and steering, eve
 
 Braking ends cruise in either mode. The configured brake setting applies to steering that was already engaged. Staged mode requires the brake released before a new steering request.
 
-After canceling, leave the stalk centered for **0.75 seconds** before tapping up for steering alone. Another upward tap restarts the wait. Missing stalk frames interrupt the neutral interval. A down press for cruise has no such wait.
+After canceling, leave the stalk centered for **0.75 seconds** before tapping up for steering alone. In staged mode the same pause applies before first down. Another detent restarts the wait, and missing stalk frames interrupt the neutral interval.
 
 With both off, tap up lightly in Drive at or above 5 mph and release in under one second for steering alone. A full pull up never engages steering. Below 5 mph, pressing down with cruise off leaves steering unchanged.
 
@@ -66,7 +68,7 @@ Shifting out of Drive at a stop silently pauses steering-only assistance. Return
 
 The controller stops requesting steering on cancellation. In staged mode Panda grants lateral permission on an admitted first up or second down detent. With staged mode off, ACC engagement or a light up detent without cruise can grant permission. Panda clears unused lateral permission after three disengaged heartbeat checks. RivPilot waits for the up tap to return to neutral so moving through the first up detent cannot engage steering on a full pull.
 
-A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. A missing or restarted Panda also ends engagement. Two consecutive new reports denying permission end control with ACC on or off. Pause release requires an engaged MADS heartbeat and fresh permission. Monitoring remains engaged during pauses, including when no actuation is requested.
+A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. After physical full-up cancel, Panda still refuses steering immediately. For up to 25 ms the host ignores only steering refusal echoes from frames already in flight. A missing or restarted Panda also ends engagement. Two consecutive new reports denying the permission in use end control with ACC on or off. Pause release requires an engaged MADS heartbeat and fresh permission. Monitoring remains engaged during pauses, including when no actuation is requested.
 
 ## Startup and recovery
 

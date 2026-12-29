@@ -46,9 +46,10 @@ sections:
       widget: toggle
       title: Rivian Staged Stalk Engagement
       description: >-
-        Up first detent turns steering on. Up second detent turns everything off. Down first detent selects cruise only.
-        Down second detent selects cruise and steering. Hold down at the second detent for 0.5 seconds to resume.
-        Overrides Unified Engagement Mode.
+        Takes effect on the next drive and overrides Unified Engagement Mode. Click up once (under 1 second) for steering.
+        Full up turns everything off. Center for 0.75 seconds after canceling. Center for 0.25 seconds before first down,
+        then release to select cruise only. Second down selects cruise and steering. At a stop, steering waits for motion.
+        Hold second down for 0.5 seconds to resume.
       enablement:
       - $ref: '#/macros/offroad'
       - $ref: '#/macros/longitudinal'

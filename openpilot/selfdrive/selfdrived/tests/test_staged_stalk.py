@@ -1,10 +1,15 @@
 import itertools
 import random
+import re
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
 from opendbc.car import structs
-from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED
+from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.rivian import stalk
+from opendbc.car.rivian.lateral_grant import DOWN_NEUTRAL_REARM_NS, REARM_NEUTRAL_NS, UP_CLICK_WINDOW_NS
+from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, ACM_ENGAGE_WINDOW_NS, PANDA_STALK_MIN_SPEED, STALK_FRAME_GAP_NS
 from opendbc.car.rivian.tests.harness_sim import Truck
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
 from openpilot.cereal import custom, log
@@ -21,7 +26,7 @@ from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 
 class StagedRig:
-  def __init__(self, staged=True, brake_mode=0, kit=True, angle=True, mads=True):
+  def __init__(self, staged=True, brake_mode=0, kit=True, angle=True, mads=True, acm_delay=1, tx_delay=0):
     self.truck = Truck(angle=angle, long_kit=kit, alpha_long=kit, check_safety=True)
     t = self.truck
     self.CP, self.CP_SP = t.CP, t.CP_SP
@@ -47,13 +52,22 @@ class StagedRig:
     self.relay = 0
     self.accel = 0.0
     self.alerts: list[str] = []
+    self.alert_reasons: list[str] = []
     t.run(20)
+    t.tx_delay = tx_delay
+    self.acm_delay = acm_delay
+    self.acm_transition: tuple[int, bool] | None = None
+    self.unanswered_acc_cycles = 0
+    self.acm_fault = False
+    self.acm_refusal: str | None = None
 
-  def step(self, request=0, *extra_events, should_stop=False, stock_brake_cancel=True):
+  def step(self, request=0, *extra_events, should_stop=False, stock_brake_cancel=True,
+           drop_stalk=False, drop_car_state=False, allowed=None, allow_refused=False):
     t = self.truck
     t.stalk = request
     if t.brake and stock_brake_cancel:
       t.acc = False
+      self.acm_transition = None
     self.lat_active = self.mads.active
     self.cancel = self.CS_prev.cruiseState.enabled and not self.enabled
     accel = float(self.lo.update(self.enabled, self.CS_prev, 0.5, should_stop, (-3.5, 2.0)))
@@ -67,13 +81,17 @@ class StagedRig:
       long_state=self.lo.long_control_state,
       cancel=self.cancel,
       curvature=0.004,
+      drop_stalk=drop_stalk,
+      allow_refused=allow_refused,
     )
-    assert not t.refused
     cs = t.car_state
     assert self.harness is not None
+    self.acm_refusal = t.CC.engage_request_refused
     self.harness.update_state(cs)
-    self.relay = t.sent_values("VDM_AdasSts", 2)["VDM_UserAdasRequest"]
-    self.accel = t.sent_values("ACM_longitudinalRequest")["ACM_AccelerationRequest"]
+    relay = t.sent_values("VDM_AdasSts", 2)
+    longitudinal = t.sent_values("ACM_longitudinalRequest")
+    self.relay = relay["VDM_UserAdasRequest"] if relay else 0
+    self.accel = longitudinal["ACM_AccelerationRequest"] if longitudinal else 0
 
     self.events.clear()
     self.events_sp.clear()
@@ -84,35 +102,50 @@ class StagedRig:
       self.events.add(E.pedalPressed)
 
     self.sm.frame += 1
-    fresh = self.sm.frame % 10 == 0
+    fresh = self.sm.frame % 10 == 0 or allowed is not None
     self.sm.updated["pandaStates"] = fresh
     if fresh:
       self.sm.recv_frame["pandaStates"] = self.sm.frame
       ps = self.sm["pandaStates"][0]
       ps.controlsAllowedLateral = t.safety.get_controls_allowed_lateral()
-      if not self.mads.staged_stalk:
-        ps.controlsAllowedLateral |= t.safety.get_controls_allowed()
-    self.mads.check_rivian_permission(cs)
-    self.enabled, _ = self.state_machine.update(self.events)
-    self.mads.update(cs)
-    alerts = self.events_sp.create_alerts(self.state_machine.current_alert_types)
-    self.mads.update_rivian_alerts(alerts, set())
-    self.alerts = [alert.alert_text_1 for alert in alerts if alert.alert_text_1]
-    self.CS_prev = cs
-    t.CC.openpilot_engageable = not (self.events.contains(ET.NO_ENTRY) or self.events_sp.contains(ET.NO_ENTRY))
+      ps.controlsAllowed = t.safety.get_controls_allowed() if allowed is None else allowed
+    if not drop_car_state:
+      self.mads.check_rivian_permission(cs)
+      self.enabled, _ = self.state_machine.update(self.events)
+      self.mads.update(cs)
+      types = self.state_machine.current_alert_types
+      args = [self.CP, cs, self.sm, False, self.state_machine.soft_disable_timer, log.LongitudinalPersonality.standard]
+      alerts = self.events_sp.create_alerts(types, args)
+      self.mads.update_rivian_alerts(alerts, set())
+      alerts += self.events.create_alerts(types, args)
+      self.alerts = [alert.alert_text_1 for alert in alerts if alert.alert_text_1]
+      self.alert_reasons = [alert.alert_text_2 for alert in alerts if alert.alert_text_2]
+      self.CS_prev = cs
+      t.CC.openpilot_engageable = not (self.events.contains(ET.NO_ENTRY) or self.events_sp.contains(ET.NO_ENTRY))
     if fresh:
       t.safety.safety_heartbeat(self.enabled)
       t.safety.safety_heartbeat_mads(self.mads.enabled)
       t.safety.safety_heartbeat_check()
 
-    # Model an ACM reading the relayed VDM, with status acknowledged on the next cycle.
-    if self.relay == 1:
-      t.acc = False
-    elif self.relay in (3, 4) and not t.brake and not t.acm_supervisor and t.gear == t.gear_request == 4:
-      if t.speed >= ACC_MIN_ENGAGE_SPEED:
-        t.acc = True
-      if self.relay == 4 and t.acc:
+    # Count acknowledgments from the wire and allow a cancel already in flight to settle.
+    if self.relay in (1, 2):
+      if self.acm_transition is None or self.acm_transition[1]:
+        self.acm_transition = (t.frame + self.acm_delay - 1, False)
+    elif self.relay in (3, 4) and not (t.brake or t.acm_supervisor or self.acm_fault) and t.gear == t.gear_request == 4:
+      if t.speed >= ACC_MIN_ENGAGE_SPEED and not t.acc and self.acm_transition is None:
+        self.acm_transition = (t.frame + self.acm_delay - 1, True)
+      elif self.relay == 4 and t.acc:
         t.acc_hold = False
+    accepted_long = longitudinal and longitudinal["ACM_longInterfaceEnable"] and (0x160, 0) not in t.refused
+    awaiting_cancel = self.acm_transition is not None and not self.acm_transition[1]
+    self.unanswered_acc_cycles = self.unanswered_acc_cycles + 1 if t.acc and not (accepted_long or awaiting_cancel) else 0
+    if self.unanswered_acc_cycles >= 5:
+      self.acm_fault = True
+      t.vdm_fault = 3
+      t.acc = False
+    if self.acm_transition is not None and t.frame >= self.acm_transition[0]:
+      t.acc = self.acm_transition[1]
+      self.acm_transition = None
 
   def mode(self):
     return self.enabled, self.mads.enabled
@@ -120,10 +153,12 @@ class StagedRig:
   def start(self, mode):
     for request in {0: (0,), 1: (1, 0), 2: (3, 0), 3: (4, 0)}[mode]:
       self.step(request)
-    self.step()
+    for _ in range(25):
+      self.step()
 
   def eac_enabled(self):
-    return bool(self.truck.sent_values("ACM_SteeringControl")["ACM_EacEnabled"])
+    values = self.truck.sent_values("ACM_SteeringControl")
+    return bool(values and values["ACM_EacEnabled"] and (0x110, 0) not in self.truck.refused)
 
 
 class TestStagedStalk(unittest.TestCase):
@@ -131,7 +166,7 @@ class TestStagedStalk(unittest.TestCase):
     params = Params()
     self.assertFalse(params.get_default_value("RivianStagedStalkEngagement"))
     for flag in (ParamKeyFlag.PERSISTENT, ParamKeyFlag.BACKUP):
-      self.assertIn(b"RivianStagedStalkEngagement", params.all_keys(flag))
+      assert b"RivianStagedStalkEngagement" in params.all_keys(flag)
     for staged, brake_mode, kit, angle, mads in (
       (False, 0, True, True, True),
       (True, 0, False, True, True),
@@ -188,7 +223,7 @@ class TestStagedStalk(unittest.TestCase):
         if gesture == (2,):
           self.assertEqual(texts.count("RivPilot Off"), int(start != 0))
           if start >= 2:
-            self.assertIn(1, relays)
+            assert 1 in relays
         else:
           self.assertNotIn("RivPilot Off", texts)
         if gesture == (3,) and start in (1, 3):
@@ -209,7 +244,9 @@ class TestStagedStalk(unittest.TestCase):
     for request in (4, 3, 3, 0):
       r.step(request)
       self.assertTrue(r.lat_active and r.eac_enabled())
-    r.step(3)  # one neutral frame was sufficient to re-arm
+    for _ in range(24):  # one neutral frame was read in the ease/release sequence above
+      r.step()
+    r.step(3)
     self.assertTrue(r.lat_active and r.eac_enabled())
     r.step()
     self.assertEqual(r.mode(), (True, False))
@@ -232,7 +269,7 @@ class TestStagedStalk(unittest.TestCase):
     self.assertEqual(r.accel, 0)
     r.step()
     t.speed_vdm = None
-    for _ in range(10):
+    for _ in range(25):
       r.step()
     r.start(2)
     self.assertEqual(r.mode(), (True, False))
@@ -255,6 +292,191 @@ class TestStagedStalk(unittest.TestCase):
     r.step(1)
     r.step()
     self.assertEqual(r.mode(), (False, True))
+
+  def test_down_one_neutral_boundary_and_review_bounces(self):
+    for frames in (24, 25):
+      r = StagedRig()
+      r.start(3)
+      r.step(4)
+      for _ in range(frames):
+        r.step()
+      r.step(3)
+      r.step()
+      self.assertEqual(r.mode(), (True, frames == 24))
+    for start, sequence, expected in (
+      (2, (4, 4, 3, 0, 3, 0), (True, True)),
+      (3, (4, 0, 3, 0), (True, True)),
+      (2, (1, 1, 0, 3, 0), (True, True)),
+      (0, (1, 1, 0, 3, 0), (False, True)),
+      (3, (2, 0, 3, 0), (False, False)),
+    ):
+      r = StagedRig()
+      r.start(start)
+      r.acm_delay = 1
+      for request in sequence:
+        r.step(request)
+        if request == 3:
+          self.assertNotEqual(r.relay, 3)
+      r.step()
+      self.assertEqual(r.mode(), expected)
+    for neutral in (74, 75):
+      r = StagedRig()
+      r.start(3)
+      r.step(2)
+      for _ in range(neutral):
+        r.step()
+      r.step(3)
+      self.assertEqual(r.relay, 3 if neutral == 75 else 0)
+
+  def test_physical_cancel_with_in_flight_steering(self):
+    for delay in (1, 2):
+      r = StagedRig(acm_delay=3, tx_delay=delay)
+      r.start(3)
+      self.assertTrue(r.eac_enabled())
+      notices = []
+      for i in range(12):
+        r.step(2 if not i else 0, allow_refused=True)
+        notices.extend(r.alerts)
+        self.assertEqual(r.mode(), (False, False))
+        self.assertFalse(r.events.has(E.controlsMismatch))
+        self.assertEqual(r.truck.refused, [(0x110, 0), (0x100, 0)] if i < delay else [])
+        if i == delay:
+          self.assertEqual(r.relay, 2)
+        if i >= delay + r.acm_delay:
+          self.assertFalse(r.truck.acc or r.truck.car_state.cruiseState.enabled)
+      self.assertEqual(notices.count("RivPilot Off"), 1)
+      self.assertFalse(r.acm_fault)
+
+  def test_steering_off_repeats_until_observed_and_never_auto_resumes(self):
+    r = StagedRig()
+    r.start(3)
+    r.step(3)
+    for _ in range(3):
+      r.step(drop_car_state=True)
+      self.assertFalse(r.truck.CS.grant.granted or r.eac_enabled())
+      self.assertTrue(r.mads.enabled)
+    r.step()
+    self.assertEqual(r.mode(), (True, False))
+    self.assertEqual(r.alerts, ["Automatic Lane Centering is OFF"])
+    for _ in range(2):  # CarController's MADS acknowledgment follows the carState step.
+      r.step()
+    self.assertFalse(r.truck.CS.grant.steering_off)
+    for field, active, restored, event in (("door_open", True, False, E.doorOpen), ("seatbelt_unlatched", True, False, E.seatbeltNotLatched),
+                                           ("gear", 2, 4, E.wrongGear)):
+      setattr(r.truck, field, active)
+      r.step()
+      self.assertTrue(r.events.has(event))
+      setattr(r.truck, field, restored)
+      r.step()
+      self.assertEqual(r.mads.state_machine.state, State.disabled)
+      self.assertFalse(r.eac_enabled())
+    r.truck.brake = True
+    r.step()
+    r.truck.brake = False
+    r.step()
+    self.assertEqual(r.mode(), (False, False))
+
+  def test_down_one_interrupted_by_gap_or_brake(self):
+    for brake in (False, True):
+      r = StagedRig()
+      r.start(3)
+      r.step(3)
+      r.truck.brake = brake
+      r.step(3, drop_stalk=not brake)
+      r.truck.brake = False
+      r.step()
+      self.assertEqual(r.mode(), (not brake, True))
+      self.assertNotIn("Automatic Lane Centering is OFF", r.alerts)
+
+  def test_down_one_from_lat_only_keeps_steering_on_refusal(self):
+    for cause in (None, "lowSpeed", "notReady"):
+      r = StagedRig(acm_delay=3)
+      r.start(1)
+      t = r.truck
+      if cause == "lowSpeed":
+        t.speed = 4
+      if cause == "notReady":
+        t.acm_supervisor = 3
+      for _ in range(40):
+        r.step()
+      r.step(3)
+      r.step()
+      self.assertTrue(r.mads.active)
+      notices = []
+      ready = False
+      refusals = []
+      for _ in range(55):
+        r.step()
+        notices.extend(r.alerts)
+        if r.acm_refusal:
+          refusals.append(r.acm_refusal)
+        ready |= t.car_state.carNotReady
+        self.assertFalse(r.events.has(E.controlsMismatch))
+      self.assertEqual(r.mode(), (cause is None, cause is not None))
+      self.assertEqual(ready, cause is not None)
+      self.assertEqual(refusals, [cause] if cause is not None else [])
+      self.assertEqual("Automatic Lane Centering is OFF" in notices, cause is None)
+      self.assertFalse(r.acm_fault)
+
+  def test_long_only_watchdog_counts_consecutive_longitudinal_reports(self):
+    r = StagedRig()
+    r.start(2)
+    for permission in (False, True, False):
+      r.step(allowed=permission)
+      self.assertEqual(r.mode(), (True, False))
+      self.assertFalse(r.events.has(E.controlsMismatch))
+    r.step(allowed=False)
+    self.assertEqual(r.mode(), (False, False))
+    self.assertTrue(r.events.has(E.controlsMismatch))
+
+  def test_down_two_acm_deadline_and_fault_model(self):
+    for delay in (1, 3, 15, 45, 49, 50, 51):
+      with self.subTest(delay=delay):
+        r = StagedRig(acm_delay=delay)
+        r.step(4)
+        notices = []
+        for _ in range(115):
+          r.step()
+          notices.extend(r.alert_reasons)
+          self.assertFalse(r.events.has(E.controlsMismatch))
+        self.assertEqual(r.mode(), (delay <= 50, delay <= 50))
+        self.assertEqual("Car Not Ready" in notices, delay > 50)
+        self.assertFalse(r.acm_fault)
+        self.assertEqual(r.truck.acc, delay <= 50)
+
+    r = StagedRig(tx_delay=10)
+    r.truck.acc = True
+    for _ in range(5):
+      r.step()
+    self.assertTrue(r.acm_fault)
+    self.assertFalse(r.truck.acc)
+
+  def test_down_two_preserves_set_speed_when_cruise_is_running(self):
+    for frames in (1, 55):
+      r = StagedRig()
+      r.start(2)
+      t = r.truck
+      t.speed = 78 * CV.MPH_TO_MS
+      t.CS.set_speed = 65 * CV.MPH_TO_MS
+      for _ in range(frames):
+        r.step(4)
+        self.assertEqual(t.CS.set_speed, 65 * CV.MPH_TO_MS)
+      r.step()
+      self.assertEqual(r.mode(), (True, True))
+
+  def test_stalk_constants_match_panda_header(self):
+    header = (Path(stalk.__file__).resolve().parents[2] / "safety/modes/rivian.h").read_text()
+    for name, value in (
+      ("RIVIAN_STALK_FRAME_GAP_US", STALK_FRAME_GAP_NS // 1000),
+      ("RIVIAN_STALK_UP_REARM_US", REARM_NEUTRAL_NS // 1000),
+      ("RIVIAN_STALK_UP_CLICK_US", UP_CLICK_WINDOW_NS // 1000),
+      ("RIVIAN_STALK_ACM_ENGAGE_US", ACM_ENGAGE_WINDOW_NS // 1000),
+      ("RIVIAN_STALK_MIN_SPEED", round(PANDA_STALK_MIN_SPEED * 1000)),
+    ):
+      match = re.search(rf"^#define {name} (\d+)U?\b", header, re.MULTILINE)
+      assert match is not None
+      self.assertEqual(int(match[1]), value)
+    self.assertEqual(DOWN_NEUTRAL_REARM_NS, 25 * 10_000_000)
 
   def test_up_one_release_after_provisional_permission_expires(self):
     r = StagedRig()
@@ -295,7 +517,7 @@ class TestStagedStalk(unittest.TestCase):
         self.assertEqual(not_ready, fault in ("noEntry", "radar", "acm", "lowSpeed"))
 
   def test_brake_modes(self):
-    for start, mode, stock_cancel in itertools.product((2, 3), range(3), (False, True)):
+    for start, mode, stock_cancel in itertools.product((1, 2, 3), range(3), (False, True)):
       with self.subTest(start=start, mode=mode, stock_cancel=stock_cancel):
         r = StagedRig(brake_mode=mode)
         r.start(start)
@@ -305,17 +527,17 @@ class TestStagedStalk(unittest.TestCase):
         t.brake = True
         r.step(stock_brake_cancel=stock_cancel)
         self.assertFalse(r.enabled or t.safety.get_controls_allowed() or r.accel)
-        self.assertEqual(r.mads.active, start == 3 and mode == 0)
+        self.assertEqual(r.mads.active, start != 2 and mode == 0)
         self.assertEqual("Cruise Off, Steering Stays On" in r.alerts, start == 3 and mode == 0)
         for request in (0, 1, 0, 4, 0):
           r.step(request)
           self.assertFalse(r.enabled)
-          self.assertEqual(r.mads.active, start == 3 and mode == 0)
+          self.assertEqual(r.mads.active, start != 2 and mode == 0)
         t.brake = False
         for _ in range(20):
           r.step()
-        self.assertEqual(r.mode(), (False, start == 3 and mode != 2))
-        self.assertEqual(r.eac_enabled(), start == 3 and mode != 2)
+        self.assertEqual(r.mode(), (False, start != 2 and mode != 2))
+        self.assertEqual(r.eac_enabled(), start != 2 and mode != 2)
 
   def test_hold_resume_at_exactly_fifty_frames(self):
     r = StagedRig()
@@ -356,31 +578,51 @@ class TestStagedStalk(unittest.TestCase):
     self.assertEqual(r.mode(), (True, True))
 
   def test_stop_and_go_uses_physical_hold_and_normal_longcontrol(self):
-    r = StagedRig()
-    t = r.truck
-    r.start(3)
-    t.CS.last_active_set_speed = 29
-    t.speed = 0
-    t.acc_hold = True
-    for _ in range(100):
-      r.step(should_stop=True)
-    for _ in range(25):
-      r.step()
-      self.assertLess(r.accel, 0)
-    self.assertTrue(t.car_state.cruiseState.standstill)
-    r.step(4)
-    self.assertEqual(r.relay, 4)
-    self.assertLess(r.accel, 0)
-    r.step(4)
-    self.assertFalse(t.car_state.cruiseState.standstill)
-    for _ in range(18):
-      r.step(4)
-      self.assertLess(r.accel, 0)
-    for _ in range(30):
-      r.step(4)
-    self.assertGreater(r.accel, 0)
-    self.assertEqual(t.CS.set_speed, 29)
-    self.assertEqual(r.mode(), (True, True))
+    from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
+
+    for hold in (False, True):
+      r = StagedRig()
+      t = r.truck
+      r.start(2)
+      t.CS.last_active_set_speed = 29
+      t.speed = 0
+      t.acc_hold = True
+      for _ in range(100):
+        r.step(should_stop=True)
+      for _ in range(49 if hold else 5):
+        r.step(4)
+        self.assertEqual(r.mode(), (True, True))
+        self.assertEqual(r.mads.state_machine.state, State.paused)
+        self.assertFalse(r.eac_enabled() or t.safety.get_controls_allowed_lateral())
+        self.assertEqual(r.relay, 0)
+        self.assertLess(r.accel, 0)
+      ss = log.SelfdriveState.new_message(enabled=True)
+      sp = custom.SelfdriveStateSP.new_message(mads={"available": True, "enabled": True, "state": r.mads.state_machine.state})
+      self.assertEqual(UIStateSP.update_status(ss, sp, []), "override")
+      r.step(4 if hold else 0)
+      self.assertEqual(r.relay, 4 if hold else 0)
+      self.assertEqual(t.acc_hold, not hold)
+      if hold:
+        self.assertEqual(t.CS.set_speed, 29)
+        for _ in range(18):
+          r.step()
+          self.assertLess(r.accel, 0)
+      else:
+        for _ in range(50):
+          r.step()
+          self.assertLess(r.accel, 0)
+          self.assertTrue(t.acc_hold)
+        t.acc_hold = False  # Independent release of the stock hold, not a relayed tap.
+      t.speed = PANDA_STALK_MIN_SPEED - 0.01
+      for _ in range(50):
+        r.step()
+        self.assertEqual(r.mads.state_machine.state, State.paused)
+        self.assertFalse(t.safety.get_controls_allowed_lateral() or r.events.has(E.controlsMismatch))
+      t.speed = PANDA_STALK_MIN_SPEED + 0.02
+      for _ in range(100):
+        r.step()
+      self.assertTrue(r.enabled and r.mads.active and r.eac_enabled())
+      self.assertGreater(r.accel, 0)
 
   def test_randomized_real_safety_agreement(self):
     gestures = ((0,), (1, 0), (1, 2, 1, 0), (3, 0), (4, 3, 0), (3, 4, 3, 0), (4, 0))
@@ -390,15 +632,17 @@ class TestStagedStalk(unittest.TestCase):
       t = r.truck
       sequence = []
       previous = 0
+      neutral_frames = 25
       for frame in range(5000):
         if not sequence:
-          sequence = list(rng.choice(gestures)) + [0] * rng.randrange(1, 20)
+          sequence = list(rng.choice(gestures)) + [0] * rng.randrange(1, 35)
           if rng.random() < 0.08:
             t.brake = not t.brake
           t.gear_request = rng.choice((2, 4)) if not any(r.mode()) else 4
         request = sequence.pop(0)
         cruise, lateral = r.mode()
         old_speed = t.CS.set_speed
+        down_one_release = request == 0 and t.CS.grant.down_detent == 3
         r.step(request)
         detail = staged, seed, frame, previous, request
         if r.eac_enabled() or t.sent_values("ACM_lkaHbaCmd")["ACM_lkaActToi"]:
@@ -408,13 +652,17 @@ class TestStagedStalk(unittest.TestCase):
         if not any((cruise, lateral)) and t.CS.stalk_gear_operation:
           self.assertEqual(r.mode(), (False, False), detail)
         if staged:
+          if request == 3 and previous == 0 and neutral_frames < 25:
+            self.assertNotEqual(r.relay, 3, detail)
+            self.assertNotEqual(t.CS.grant.down_detent, 3, detail)
           if request == 2:
             self.assertEqual(r.mode(), (False, False), detail)
           if cruise and request in (1, 4) and not t.brake:
             self.assertTrue(r.enabled and t.acc and not r.cancel, detail)
-            self.assertGreaterEqual(t.CS.set_speed, old_speed, detail)
+            self.assertEqual(t.CS.set_speed, old_speed, detail)
           if lateral and not r.mads.enabled and not t.brake:
-            self.assertTrue(request == 2 or (request == 0 and previous == 3), detail)
+            self.assertTrue(request == 2 or down_one_release, detail)
           if r.mads.active:
             self.assertTrue(t.safety.get_controls_allowed_lateral(), detail)
         previous = request
+        neutral_frames = neutral_frames + 1 if request == 0 else 0
