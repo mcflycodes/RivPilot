@@ -1,6 +1,6 @@
 """Mirror physical Panda permission edges. Engagement belongs to sunnypilot's MADS."""
 from opendbc.car import structs
-from opendbc.car.rivian.stalk import ACM_ENGAGE_WINDOW_NS, PANDA_STALK_MIN_SPEED, STALK_FRAME_GAP_NS, STALK_MIN_REQUEST_SPEED
+from opendbc.car.rivian.stalk import ACM_ENGAGE_WINDOW_NS, STALK_FRAME_GAP_NS, STALK_MIN_REQUEST_SPEED
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as Experience
 
 
@@ -25,6 +25,10 @@ class LateralGrant:
     self.press_time = 0
     self.last_time = 0
     self.counter = -1
+    self.acm_cancel = False
+    self.reject_late_acc = False
+    self.lateral_suppressed = False
+    self.last_request = 0
     self.down_detent = 0
     self.down_one_needs_neutral = False
     self.through_first_detent = False
@@ -43,9 +47,9 @@ class LateralGrant:
   def staged(self):
     return bool(self.CP.alternativeExperience & Experience.RIVIAN_STAGED_STALK)
 
-  def update(self, cs, messages, timestamp, gear_operation, lost):
+  def update(self, cs, messages, timestamp, gear_operation, lost, lateral_speed_ready=False):
     if self.staged:
-      return self.update_staged(cs, messages, timestamp, gear_operation, lost)
+      return self.update_staged(cs, messages, timestamp, gear_operation, lost, lateral_speed_ready)
 
     cruise = cs.cruiseState.enabled
     rising = cruise and not self.cruise
@@ -125,17 +129,18 @@ class LateralGrant:
       self.blocked = False
     return [structs.CarState.ButtonEvent(type="lkas", pressed=True)] if engage else []
 
-  def update_staged(self, cs, messages, timestamp, gear_operation, lost):
+  def update_staged(self, cs, messages, timestamp, gear_operation, lost, lateral_speed_ready):
     cruise = cs.cruiseState.enabled
     rising = cruise and not self.cruise
     self.cruise = cruise
     cancel = self.cancel and (cruise or self.session)
     eligible = not (gear_operation or lost or cs.brakePressed)
     moving = min(cs.vEgoRaw, cs.vEgo) >= STALK_MIN_REQUEST_SPEED
-    engage = arm = False
+    engage = False
     self.relay_requests = []
 
     if not eligible:
+      self.reject_late_acc |= self.down_request_ns is not None
       self.pending = False
       self.down_detent = 0
       self.through_first_detent = False
@@ -154,7 +159,7 @@ class LateralGrant:
         self.down_detent = 0
         self.through_first_detent = False
         self.down_one_release_ns = self.down_two_held_ns = None
-        self.down_request_ns = self.neutral_since = None
+        self.neutral_since = None
       self.counter = counter
 
       if self.neutral_since is not None and timestamp - self.neutral_since >= REARM_NEUTRAL_NS:
@@ -171,26 +176,34 @@ class LateralGrant:
       if request != 4:
         self.down_two_held_ns = None
 
+      if request == 0:
+        self.lateral_suppressed = False
+      elif not lateral_speed_ready or gear_operation:
+        self.lateral_suppressed = True
+      lateral_eligible = eligible and lateral_speed_ready and not self.lateral_suppressed
+      new_down_two = request == 4 and self.last_request != 4
+      self.last_request = request
+
       relay = 0
       if request == 2:
         cancel = self.wait_neutral = self.require_down = True
+        self.reject_late_acc = False
         self.down_one_release_ns = self.down_request_ns = None
         self.pending = False
         self.down_detent = 0
         relay = 2
       elif request == 1:
-        if self.armed and eligible and moving and not cancel and not self.wait_neutral:
+        if self.armed and lateral_eligible and moving and not cancel and not self.wait_neutral:
           self.pending = True
           self.press_time = timestamp
           self.steering_off = False
-          self.down_one_release_ns = self.down_request_ns = None
+          self.down_one_release_ns = None
         self.down_detent = 0
       elif request == 0:
         engage |= self.pending and eligible and timestamp - self.press_time < UP_CLICK_WINDOW_NS
         if self.down_detent == 3:
           engage = False
           self.down_one_release_ns = timestamp
-          self.down_request_ns = None
         self.pending = False
         self.down_detent = 0
       else:
@@ -198,21 +211,25 @@ class LateralGrant:
         if request not in (3, 4):
           self.down_detent = 0
         elif eligible and not cancel:
-          if request == 3 and self.armed and down_one_ready and not self.wait_neutral:
-            self.require_down = False
+          if request == 3 and self.armed and down_one_ready and not self.wait_neutral and (cruise or moving):
+            self.require_down = self.reject_late_acc = False
+            self.down_request_ns = None
             self.down_detent = 3
-          if request == 4 and (self.armed or self.through_first_detent):
-            self.require_down = self.steering_off = False
-            self.down_detent = 4
-            self.down_one_release_ns = None
-            self.down_two_held_ns = timestamp
-            if cruise and min(cs.vEgoRaw, cs.vEgo) < PANDA_STALK_MIN_SPEED:
-              arm = True
-              self.down_request_ns = None
-            elif cruise or moving:
+          if new_down_two and (self.armed or self.through_first_detent):
+            if lateral_eligible:
+              self.require_down = self.reject_late_acc = self.steering_off = False
+              self.down_detent = 4
+              self.down_one_release_ns = None
+              self.down_two_held_ns = timestamp
               self.down_request_ns = timestamp
           if request == self.down_detent:
             relay = request
+      if new_down_two and not lateral_eligible:
+        self.reject_late_acc |= self.down_request_ns is not None
+        self.down_request_ns = None
+        self.down_detent = 0
+        relay = 0
+        cs.carNotReady = True
       self.relay_requests.append(relay)
       # Keep a pass through 3 responsive for 4, even when 3 itself cannot relay.
       self.through_first_detent = request == 3 and eligible and not cancel and (self.armed or self.through_first_detent)
@@ -225,23 +242,23 @@ class LateralGrant:
         self.steering_off = True
         self.down_one_release_ns = None
     if self.down_request_ns is not None:
-      if timestamp - self.down_request_ns > ACM_ENGAGE_WINDOW_NS:
+      if timestamp - self.down_request_ns > ACM_ENGAGE_WINDOW_NS or (cruise and not lateral_speed_ready):
         cs.carNotReady = True
-        self.require_down = True  # Do not accept late ACC after the steering request expired.
+        self.reject_late_acc = True
         self.down_request_ns = None
         self.down_detent = 0
+        self.down_two_held_ns = None
         self.relay_requests = [0 if request == 4 else request for request in self.relay_requests]
       elif cancel:
         self.down_request_ns = None
       elif cruise and messages:
-        if min(cs.vEgoRaw, cs.vEgo) < PANDA_STALK_MIN_SPEED:
-          arm = True
-        else:
-          engage = True
+        engage = True
         self.down_request_ns = None
 
     self.cancel = cancel or (cruise and self.require_down)
-    cs.blockPcmEnable = self.cancel
+    # A late ACM acknowledgment belongs to the expired request. Cancel ACC without sending a MADS cancel event.
+    self.acm_cancel = cruise and self.reject_late_acc
+    cs.blockPcmEnable = self.cancel or self.acm_cancel
     if lost:
       report = self.granted or (cruise and not self.blocked)
       self.granted = False
@@ -255,10 +272,10 @@ class LateralGrant:
       self.blocked = False
     if cs.brakePressed and self.CP.alternativeExperience & Experience.MADS_DISENGAGE_LATERAL_ON_BRAKE:
       self.granted = False
-    if engage or arm:
+    if engage:
       self.granted = True
       self.blocked = self.steering_off = False
-      return [structs.CarState.ButtonEvent(type="lkas" if engage else "altButton2", pressed=engage)]
+      return [structs.CarState.ButtonEvent(type="lkas", pressed=True)]
     if self.steering_off:
       self.granted = False
       # Keep driver-selected steering off distinct from lkas release on permission loss.

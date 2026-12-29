@@ -365,7 +365,6 @@ typedef struct {
   bool rivian_stalk_wait_up;
   bool rivian_stalk_up_pending;
   bool rivian_stalk_wait_acc;
-  bool rivian_stalk_wait_speed;
   uint8_t rivian_stalk_counter;
   uint32_t rivian_stalk_last_ts;
   uint32_t rivian_stalk_neutral_ts;

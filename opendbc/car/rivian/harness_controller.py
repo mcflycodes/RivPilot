@@ -183,7 +183,7 @@ class HarnessController:
     # with nothing accepting its request and latch an ACC fault. The ACM needs to see "available" before it
     # accepts "unavailable"; send "available" right away as the VDM itself takes a few frames to acknowledge.
     interface_status = None
-    if CC.cruiseControl.cancel:
+    if CC.cruiseControl.cancel or HS.grant.acm_cancel:
       interface_status = 1 if self.cancel_frames < 5 else 0
       self.cancel_frames += 1
     else:
@@ -219,7 +219,7 @@ class HarnessController:
 
       # If openpilot would refuse to engage, hide the driver's ACC-on stalk request so the ACM never enters ACC:
       # once it is in ACC with nothing accepting its request, it latches an ACC fault that only clears when the
-      # truck sleeps. Cancels pass through.
+      # truck sleeps. The cancel relay uses the same bounded sequence for late ACC.
       block_engage = not HS.radar_ready or (not self.openpilot_engageable and not CS.out.cruiseState.enabled)
       self.update_engage_feedback(CS, HS, block_engage)
 

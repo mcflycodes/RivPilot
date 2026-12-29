@@ -67,7 +67,7 @@ static bool rivian_staged_stalk(void) {
 #define RIVIAN_MIN_FRAMES_BETWEEN_RELEASES 2
 
 // RivPilot MADS, angle harness only: steering may be on without ACC.
-//   granted by: the ACM entering ACC, or the driver pushing the stalk up one detent while ACC is off
+//   granted by: ACC or a light up detent with staged mode off, or an admitted first up or second down in staged mode
 //   ended by:   the brake pedal (if set so), an invalid or missing rx message, two speed sources that disagree,
 //               or openpilot not reporting steering engaged for a few seconds (safety.h)
 // Whether the brake ends it, suspends it while pressed, or leaves it alone is the driver's setting.
@@ -75,8 +75,7 @@ static bool rivian_staged_stalk(void) {
 // The ACC stalk is also the gear selector. A stalk movement is a request to steer only if it began in Drive,
 // with no other gear asked for, and above walking pace. One that began otherwise is a gear selection for as
 // long as the stalk is held, whatever the truck does meanwhile: it has to come back to idle first.
-// openpilot applies the same rule a little more strictly (car/rivian/stalk.py, 5 mph), so that it never
-// counts on a permission the panda did not give.
+// Openpilot mirrors this floor for staged second-down requests. Other engagement paths use 5 mph.
 #define RIVIAN_STALK_MIN_SPEED 2000  // 2 m/s, in vehicle_speed units
 #define RIVIAN_STALK_FRAME_GAP_US 50000U
 #define RIVIAN_STALK_UP_REARM_US 750000U
@@ -164,7 +163,6 @@ static void rivian_forget_requests(void) {
   safety.rivian_stalk_neutral = false;
   safety.rivian_stalk_up_pending = false;
   safety.rivian_stalk_wait_acc = false;
-  safety.rivian_stalk_wait_speed = false;
   mads_exit_controls(MADS_DISENGAGE_REASON_LAG);
   safety.m_mads_state.controls_requested_lateral = false;
 }
@@ -201,7 +199,6 @@ static bool rivian_staged_lateral_request(uint8_t request, uint8_t counter, bool
   if (request == 2U) {
     safety.rivian_stalk_wait_up = true;
     safety.rivian_stalk_wait_acc = false;
-    safety.rivian_stalk_wait_speed = false;
     mads_exit_controls(MADS_DISENGAGE_REASON_STEERING_DISENGAGE);
   } else if (from_neutral && (safety_get_ts_elapsed(safety_ts, safety.rivian_stalk_neutral_ts) >= RIVIAN_STALK_UP_REARM_US)) {
     safety.rivian_stalk_wait_up = false;
@@ -224,25 +221,15 @@ static bool rivian_staged_lateral_request(uint8_t request, uint8_t counter, bool
     safety.rivian_stalk_up_press_ts = safety_ts;
   } else {
   }
-  const bool stopped_acc = !admissible && safety.rivian_in_drive && safety.cruise_engaged_prev && !safety.brake_pressed;
-  if (down_lat && stopped_acc) {
-    safety.rivian_stalk_wait_speed = true;
-  }
   if (down_lat && eligible && !safety.cruise_engaged_prev) {
     safety.rivian_stalk_wait_acc = true;
     safety.rivian_stalk_down_press_ts = safety_ts;
   }
-  // At an ACC hold the physical click arms MADS without giving motor permission. Once
-  // the host acknowledges the paused session, grant only after the measured speed is safe.
-  const bool resume_lat = safety.rivian_stalk_wait_speed && admissible && safety.heartbeat_engaged_mads;
-  if (resume_lat) {
-    safety.rivian_stalk_wait_speed = false;
-  }
-  safety.rivian_stalk_down_armed = (request == 3U) && down_armed && (eligible || stopped_acc);
+  safety.rivian_stalk_down_armed = (request == 3U) && down_armed && eligible;
   safety.rivian_stalk_neutral = (request == 0U) && (counter != 15U) && safety.rivian_in_drive;
   safety.rivian_stalk_counter = counter;
   safety.rivian_stalk_last_ts = safety_ts;
-  return resume_lat || (eligible && (up_lat || up_release || down_lat));
+  return eligible && (up_lat || up_release || down_lat);
 }
 
 static void rivian_rx_hook(const CANPacket_t *msg) {
@@ -269,7 +256,6 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     safety.rivian_in_drive = (prndl_status == 4U) && ((prndl_request == 0U) || (prndl_request == 4U));
     if (!safety.rivian_in_drive) {
       safety.rivian_stalk_wait_acc = false;
-      safety.rivian_stalk_wait_speed = false;
     }
 
     // Disable controls if speeds from VDM and ESP ECUs are too far apart.
@@ -296,7 +282,6 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     safety.brake_pressed = brake_pressed;
     if (brake_pressed) {
       safety.rivian_stalk_wait_acc = false;
-      safety.rivian_stalk_wait_speed = false;
     }
   }
 
@@ -308,17 +293,10 @@ static void rivian_rx_hook(const CANPacket_t *msg) {
     if (rivian_staged_stalk()) {
       if (cruise_engaged && safety.rivian_stalk_wait_acc) {
         // Refresh a genuine DOWN_2 grant if the ACM responded after the pre-engagement heartbeat expired it.
-        if (safety.vehicle_speed.min < RIVIAN_STALK_MIN_SPEED) {
-          safety.rivian_stalk_wait_speed = true;
-        } else if (!safety.controls_allowed_lateral) {
+        if ((safety.vehicle_speed.min >= RIVIAN_STALK_MIN_SPEED) && !safety.controls_allowed_lateral) {
           safety.mads_button_press = MADS_BUTTON_PRESSED;
-        } else {
-          // An existing grant needs no refresh.
         }
         safety.rivian_stalk_wait_acc = false;
-      }
-      if (!cruise_engaged) {
-        safety.rivian_stalk_wait_speed = false;
       }
     }
   }

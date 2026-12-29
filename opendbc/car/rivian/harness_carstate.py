@@ -1,11 +1,12 @@
 """RivPilot: CarState additions for the angle harness and longitudinal kit, independently detected."""
 import math
+from collections import deque
 
 from opendbc.can import CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.lateral_grant import LateralGrant
-from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, DOWN_TWO_HOLD_FRAMES, StalkRequestFilter
+from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, DOWN_TWO_HOLD_FRAMES, LATERAL_ENGAGE_MIN_SPEED_MS, LATERAL_SPEED_SAMPLES, StalkRequestFilter
 from opendbc.car.rivian.values import DBC, RivianFlags
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
 from opendbc.car.rivian.torque_rt import LONG_REFUSED_CYCLES, TORQUE_PROBE, refused_torque_parser
@@ -64,6 +65,7 @@ class HarnessCarState:
 
     # the ACC stalk is also the gear selector
     self.stalk_filter = StalkRequestFilter()
+    self.lateral_speeds = deque([0.0] * LATERAL_SPEED_SAMPLES, maxlen=LATERAL_SPEED_SAMPLES)
     self.grant = LateralGrant(CP)
     self.stalk_gear_operation = False
     self.filtered_stalk_request = 0
@@ -138,7 +140,11 @@ class HarnessCarState:
     button_events = []
     if self.angle:
       timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
-      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost)
+      if self.grant.staged:
+        # Match the minimum of six raw ESP samples Panda uses for a new lateral request.
+        self.lateral_speeds.extend(speed * CV.KPH_TO_MS for speed in cp.vl_all["ESP_Status"]["ESP_Vehicle_Speed"])
+      lateral_speed_ready = min(self.lateral_speeds) >= LATERAL_ENGAGE_MIN_SPEED_MS
+      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost, lateral_speed_ready)
       if self.grant.staged:
         vdm_adas_status = [dict(msg, VDM_UserAdasRequest=request if msg["VDM_UserAdasRequest"] else 0)
                            for msg, request in zip(vdm_adas_status, self.grant.relay_requests, strict=True)]
@@ -212,7 +218,7 @@ class HarnessCarState:
     # Keep every counter-bearing frame, including batches; neutralize only the ADAS request on the copy
     # relayed to the ACM. The gear selection itself is never touched.
     for msg in vdm_adas_status:
-      request = self.stalk_filter.update(int(msg["VDM_UserAdasRequest"]), ret, prndl_request)
+      request = self.stalk_filter.update(int(msg["VDM_UserAdasRequest"]), ret, prndl_request, staged=self.grant.staged)
       rejected_in_batch |= msg["VDM_UserAdasRequest"] != 0 and request == 0
       filtered.append(dict(msg, VDM_UserAdasRequest=request))
     self.stalk_gear_operation = self.stalk_filter.gear_operation or rejected_in_batch

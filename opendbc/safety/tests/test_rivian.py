@@ -1520,33 +1520,28 @@ class TestRivianStagedStalkSafety(unittest.TestCase):
         self.safety.safety_heartbeat_mads(True)
         t.speed = 2
         t.run(10)
-        self.assertTrue(self.safety.get_controls_allowed_lateral())
+        self.assertFalse(self.safety.get_controls_allowed_lateral())
 
-  def test_down_two_at_acc_hold_waits_for_speed_and_mads_heartbeat(self):
-    for interrupt in (None, "upTwo", "brake", "gear", "acc"):
-      t = self.truck
-      t.acc = True
-      t.speed = 0
-      t.run(10)
-      self.assertFalse(self._stalk(3))
-      self.assertFalse(self._stalk(4))
-      self.assertFalse(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
-      self.assertFalse(self._stalk(2 if interrupt == "upTwo" else 0))
-      t.brake = interrupt == "brake"
-      t.gear_request = 2 if interrupt == "gear" else 4
-      t.acc = interrupt != "acc"
-      self.assertFalse(self._stalk(0))
-      t.brake = False
-      t.gear_request = 4
-      t.acc = True
-      t.speed = 2.0
-      t.run(10)
-      self.assertFalse(self.safety.get_controls_allowed_lateral())
-      self.safety.safety_heartbeat_mads(True)
-      self.assertEqual(self._stalk(0), interrupt is None)
-      self.assertFalse(self._stalk(2))
-      self.safety.safety_heartbeat_mads(False)
-      self._stalk(0)
+  def test_down_two_at_acc_hold_needs_fresh_press_at_speed(self):
+    t = self.truck
+    t.acc = True
+    t.speed = 0
+    t.run(10)
+    self.assertFalse(self._stalk(3))
+    self.assertFalse(self._stalk(4))
+    self.assertFalse(self._tx("ACM_SteeringControl", ACM_EacEnabled=1))
+    self.safety.safety_heartbeat_mads(True)
+    t.speed = 2
+    t.run(10)
+    self.assertFalse(self.safety.get_controls_allowed_lateral())
+    self.assertFalse(self._stalk(0))
+    t.speed = 1.99
+    t.run(10)
+    self.assertFalse(self._stalk(4))
+    t.speed = 2
+    t.run(10)
+    self.assertFalse(self._stalk(0))
+    self.assertTrue(self._stalk(4))
 
   def test_rejected_stalk_does_not_grant_when_held(self):
     for speed, gear, target, brake in ((1.9, 4, 4, False), (20, 2, 4, False), (20, 4, 2, False), (20, 4, 4, True)):
