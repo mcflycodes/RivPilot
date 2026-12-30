@@ -64,6 +64,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"IsRhdDetected", {PERSISTENT, BOOL}},
     {"IsReleaseBranch", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsTestedBranch", {CLEAR_ON_MANAGER_START, BOOL}},
+    {"JetlinkChargePhone", {PERSISTENT, BOOL, "0"}},
+    {"JetlinkFetch", {CLEAR_ON_MANAGER_START, JSON}},
+    {"JetlinkLink", {PERSISTENT | BACKUP, INT, "0"}},
+    {"JetlinkProgress", {CLEAR_ON_MANAGER_START, JSON}},
+    {"JetlinkSpec", {PERSISTENT, JSON}},
     {"JoystickDebugMode", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL}},
     {"LanguageSetting", {PERSISTENT | BACKUP, STRING, "en"}},
     {"LastAthenaPingTime", {CLEAR_ON_MANAGER_START, INT}},
@@ -100,6 +105,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Offroad_ConnectivityNeeded", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_ConnectivityNeededPrompt", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_ExcessiveActuation", {PERSISTENT, JSON}},
+    {"Offroad_JetlinkUnavailable", {CLEAR_ON_MANAGER_START, JSON}},
+    {"Offroad_PandaRecoveryFailed", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_Recalibration", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, JSON}},
     {"Offroad_TemperatureTooHigh", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_UnregisteredHardware", {CLEAR_ON_MANAGER_START, JSON}},
@@ -139,6 +146,10 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"ChestnutLoading", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION | CLEAR_ON_IGNITION_ON, BOOL}},
     {"ChestnutRetry", {CLEAR_ON_MANAGER_START | CLEAR_ON_IGNITION_ON, BOOL}},
     {"InitialCruiseSpeedKph", {PERSISTENT, INT, "40"}},
+    {"RivianAngleHarnessMemory", {PERSISTENT, STRING}},
+    {"RivPilotSettingsMigrated", {PERSISTENT, BOOL}},
+    {"RivianResumeEnabled", {PERSISTENT, BOOL, "0"}},
+    {"RivianStagedStalkEngagement", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},
@@ -146,14 +157,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"Offroad_UploadsIgnored", {CLEAR_ON_MANAGER_START, JSON}},
     {"PairingEmail", {PERSISTENT, STRING}},
     {"PairingProvider", {PERSISTENT, STRING}},
-
-    // Jetlink: run the large driving model on a computer connected over USB
-    {"JetlinkLink", {PERSISTENT | BACKUP, INT, "0"}},
-    {"JetlinkProgress", {CLEAR_ON_MANAGER_START, JSON}},
-    {"JetlinkSpec", {PERSISTENT, JSON}},
-    {"JetlinkChargePhone", {PERSISTENT, BOOL, "0"}},
-    {"Offroad_JetlinkUnavailable", {CLEAR_ON_MANAGER_START, JSON}},
-
     {"Version", {PERSISTENT, STRING}},
 
     // --- sunnypilot params --- //
@@ -177,7 +180,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"DeviceBootMode", {PERSISTENT | BACKUP, INT, "0"}},
     {"DevUIInfo", {PERSISTENT | BACKUP, INT, "0"}},
     {"EnableCopyparty", {PERSISTENT | BACKUP, BOOL}},
-    {"OpviewEnabled", {PERSISTENT | BACKUP, BOOL}},
     {"EnableGithubRunner", {PERSISTENT | BACKUP, BOOL}},
     {"GreenLightAlert", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"HasAcceptedTermsSP", {PERSISTENT, STRING, "0"}},
@@ -186,15 +188,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"InteractivityTimeout", {PERSISTENT | BACKUP, INT, "0"}},
     {"IsDevelopmentBranch", {CLEAR_ON_MANAGER_START, BOOL}},
     {"IsReleaseSpBranch", {CLEAR_ON_MANAGER_START, BOOL}},
-    {"LaneCenteringDeadband", {PERSISTENT | BACKUP, FLOAT, "0.02"}},  // m, how far off center is close enough, 0.02 settled by road testing
-    {"LaneCenteringDisplay", {PERSISTENT | BACKUP, BOOL, "0"}},  // draw the correction indicator on the onroad screen
-    {"LaneCenteringE2EAuthority", {PERSISTENT | BACKUP, FLOAT, "1.0"}},  // 0 = always center, 1 = defer to a confident model
-    {"LaneCenteringEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"LaneCenteringGain", {PERSISTENT | BACKUP, FLOAT, "0.60"}},  // fraction of the geometric demand applied, 0.60 settled by road testing
-    {"LaneCenteringOffset", {PERSISTENT | BACKUP, FLOAT, "0.0"}},  // meters, positive is to the right
-    {"LaneCenteringSingleLine", {PERSISTENT | BACKUP, BOOL, "0"}},  // keep clear of the one trusted line when the other is not trusted
-    {"LaneCenteringSingleLineEdgeDist", {PERSISTENT | BACKUP, FLOAT, "1.5"}},  // m in model units, from a line at the road edge, 1.5 = normal position
-    {"LaneCenteringSingleLineLaneDist", {PERSISTENT | BACKUP, FLOAT, "1.5"}},  // m in model units, from a center or lane line, 1.5 = normal position
     {"LastGPSPositionFused", {PERSISTENT, STRING}},
     {"LeadDepartAlert", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"MaxTimeOffroad", {PERSISTENT | BACKUP, INT, "1800"}},
@@ -211,10 +204,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RainbowMode", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RoadEdgeLaneChangeEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"RocketFuel", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"ScreenSaverCustomText", {PERSISTENT | BACKUP, STRING, ""}},
     {"ScreenSaverEnabled", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"ScreenSaverLogo", {PERSISTENT | BACKUP, STRING, ""}},
-    {"ScreenSaverText", {PERSISTENT | BACKUP, INT, "0"}},
     {"ScreenSaverTimeout", {PERSISTENT | BACKUP, INT, "300"}},
     {"ShowAdvancedControls", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"ShowTurnSignals", {PERSISTENT | BACKUP, BOOL, "0"}},
@@ -226,7 +216,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"MadsMainCruiseAllowed", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"MadsSteeringMode", {PERSISTENT | BACKUP, INT, "0"}},
     {"MadsUnifiedEngagementMode", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"MadsMinEngageSpeed", {PERSISTENT | BACKUP, INT, "5"}},  // always stored in mph; 0 = disabled
 
     // Model Manager params
     {"ModelManager_ActiveBundle", {PERSISTENT, JSON}},
@@ -252,7 +241,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SunnylinkCache_Users", {PERSISTENT, STRING}},
     {"SunnylinkDongleId", {PERSISTENT, STRING}},
     {"SunnylinkdPid", {PERSISTENT, INT}},
-    {"SunnylinkEnabled", {PERSISTENT, BOOL, "1"}},
+    {"SunnylinkEnabled", {PERSISTENT, BOOL, "0"}},
     {"SunnylinkTempFault", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, BOOL, "0"}},
 
     // Backup Manager params
@@ -261,11 +250,11 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // sunnypilot car specific params
     {"HyundaiLongitudinalTuning", {PERSISTENT | BACKUP, INT, "0"}},
-    {"RivianAggressiveTune", {PERSISTENT | BACKUP, INT, "0"}},  // 0=auto (Gen1 R1T->aggressive, else tame), 1=force tame
     {"SubaruStopAndGo", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SubaruStopAndGoManualParkingBrake", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaCoopSteering", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TeslaMadsScreenButton", {PERSISTENT | BACKUP, INT, "0"}},
+    {"ToyotaEnhancedBsm", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"ToyotaEnforceStockLongitudinal", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"ToyotaStopAndGoHack", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"ToyotaTSS2Smooth", {PERSISTENT | BACKUP, BOOL, "0"}},
@@ -279,7 +268,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LagdValueCache", {PERSISTENT, FLOAT, "0.2"}},
     {"LaneTurnDesire", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"LaneTurnValue", {PERSISTENT | BACKUP, FLOAT, "19.0"}},
-    {"Blendful", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"Blendful", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"PlanplusControl", {PERSISTENT | BACKUP, FLOAT, "1.0"}},
 
     // mapd
@@ -288,7 +277,6 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"MapdVersion", {PERSISTENT, STRING}},
     {"MapSpeedLimit", {CLEAR_ON_ONROAD_TRANSITION, FLOAT, "0.0"}},
     {"NextMapSpeedLimit", {CLEAR_ON_ONROAD_TRANSITION, JSON}},
-    {"Offroad_ControlMapUnknown", {CLEAR_ON_MANAGER_START, JSON}},
     {"Offroad_OSMUpdateRequired", {CLEAR_ON_MANAGER_START, JSON}},
     {"OsmDbUpdatesCheck", {CLEAR_ON_MANAGER_START, BOOL}},  // mapd database update happens with device ON, reset on boot
     {"OSMDownloadBounds", {PERSISTENT, STRING}},
@@ -307,46 +295,22 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     // Speed Limit
     {"SpeedLimitMode", {PERSISTENT | BACKUP, INT, "1"}},
-    {"SpeedLimitAssistLossChime", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"SpeedLimitSignConfirmedRaise", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"RivPilotFollowRelaxed", {PERSISTENT | BACKUP, INT, "0"}},  // percent
+    {"RivPilotFollowStandard", {PERSISTENT | BACKUP, INT, "-5"}},  // percent
+    {"RivPilotFollowAggressive", {PERSISTENT | BACKUP, INT, "-10"}},  // percent
+    {"RivPilotSpeedRelaxed", {PERSISTENT | BACKUP, INT, "0"}},  // percent
+    {"RivPilotSpeedStandard", {PERSISTENT | BACKUP, INT, "8"}},  // percent
+    {"RivPilotSpeedAggressive", {PERSISTENT | BACKUP, INT, "15"}},  // percent
+    {"SPStopDistance", {PERSISTENT | BACKUP, INT, "60"}},  // decimetres
+    {"RivPilotPersonalitySpeedOffset", {PERSISTENT | BACKUP, BOOL, "1"}},
     {"SpeedLimitOffsetType", {PERSISTENT | BACKUP, INT, "0"}},
     {"SpeedLimitPolicy", {PERSISTENT | BACKUP, INT, "3"}},
     {"SpeedLimitValueOffset", {PERSISTENT | BACKUP, INT, "0"}},
-
-    // Rivian
-    {"RivianResumeEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"RivianEnhancedMads", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"RivianEnableAngleSteering",       {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"RivianAngleSteerMinSpeed",        {PERSISTENT | BACKUP, INT,  "0"}},
-    {"RivianForceTorqueSteer",          {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, BOOL, "0"}},
-    {"RivianForceTorqueSteerReq",       {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, BOOL, "0"}},
-    {"RivianAngleSteerPhase",           {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, INT,  "0"}},
-    {"RivianAngleSaturated",            {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION, BOOL, "0"}},
-    {"RivianOfftrackCompensationEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"RivianOfftrackCompensationGain", {PERSISTENT | BACKUP, FLOAT, "0.5"}},
-
-    // Stop Distance
-    {"SPStopDistance",            {PERSISTENT | BACKUP, INT, "60"}},
-    {"SPStopDistancePersonality", {PERSISTENT | BACKUP, BOOL, "0"}},
-
-    // Following Distance
-    {"SPFollowingTimeOffset", {PERSISTENT | BACKUP, INT, "0"}},
-
-    // Legacy (Chill) Speed Control
-    {"LegacySpeedControl", {PERSISTENT | BACKUP, BOOL, "0"}},
-
-    // RivPilot combined speed control (docs/COMBINED_SPEED.md): cruise holds the set speed, the model gets it for a reason
-    {"RivPilotDefaultsVersion", {PERSISTENT | BACKUP, INT, "0"}},
-    {"RivPilotPersonalitySpeedOffset", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"RivPilotSpeedRecovery", {PERSISTENT | BACKUP, BOOL, "1"}},
-    {"RivPilotCombinedSpeed", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"RivPilotSetSpeedCeiling", {PERSISTENT | BACKUP, INT, "0"}},  // Speed Limit Assist: 0 set speed always caps, 1 only at 65 mph limits and above, 2 never
 
     // Smart Cruise Control
     {"MapTargetVelocities", {CLEAR_ON_ONROAD_TRANSITION, STRING}},
     {"SmartCruiseControlMap", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"SmartCruiseControlVision", {PERSISTENT | BACKUP, BOOL, "0"}},
-    {"CurveSpeedControl", {PERSISTENT | BACKUP, BOOL, "0"}},
 
     // Torque lateral control custom params
     {"CustomTorqueParams", {PERSISTENT | BACKUP , BOOL}},
@@ -354,7 +318,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"LateralJerkTorqueController", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"LiveTorqueParamsToggle", {PERSISTENT | BACKUP , BOOL}},
     {"LiveTorqueParamsRelaxedToggle", {PERSISTENT | BACKUP , BOOL}},
-    {"TorqueControlTune", {PERSISTENT | BACKUP, FLOAT, "0.0"}},
+    {"TorqueControlTune", {PERSISTENT | BACKUP, FLOAT}},
+    {"TorqueControlTuneMigrated", {PERSISTENT | BACKUP, STRING, "0.0"}},
     {"TorqueParamsOverrideEnabled", {PERSISTENT | BACKUP, BOOL, "0"}},
     {"TorqueParamsOverrideFriction", {PERSISTENT | BACKUP, FLOAT, "0.1"}},
     {"TorqueParamsOverrideLatAccelFactor", {PERSISTENT | BACKUP, FLOAT, "2.5"}},

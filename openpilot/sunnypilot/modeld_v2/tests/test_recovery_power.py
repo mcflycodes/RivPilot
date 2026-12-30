@@ -64,7 +64,7 @@ class TestRecoveryPower(OpenpilotTestCase):
       state.PLANPLUS_CONTROL = control
       recorded_vel.clear()
       recorded_curv_plans.clear()
-      ModelState.get_action_from_model(state, model_output, prev_action, 0.0, 0.0, v_ego)  # type: ignore[arg-type]
+      ModelState.get_action_from_model(state, model_output, prev_action, 0.0, 0.0, v_ego, state.LAT_SMOOTH_SECONDS)  # type: ignore[arg-type]
 
       expected_accel_plan_vel = plan[0, :, Plan.VELOCITY][:, 0] + planplus[0, :, Plan.VELOCITY][:, 0]
       np.testing.assert_allclose(recorded_vel[0], expected_accel_plan_vel, rtol=1e-5, atol=1e-6)

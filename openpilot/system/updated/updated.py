@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import sys
 import os
 import re
 import datetime
@@ -14,10 +15,11 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.markdown import parse_markdown
+from openpilot.common.software_info import package_version
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
-from openpilot.common.version import SP_BRANCH_MIGRATIONS, available_update_branches, is_rivpilot_prebuilt, RIVPILOT_PREBUILT_CHANNELS
+from openpilot.common.version import SP_BRANCH_MIGRATIONS
 
 LOCK_FILE = os.getenv("UPDATER_LOCK_FILE", "/tmp/safe_staging_overlay.lock")
 STAGING_ROOT = os.getenv("UPDATER_STAGING_ROOT", "/data/safe_staging")
@@ -228,8 +230,6 @@ class Updater:
   @property
   def target_branch(self) -> str:
     b: str | None = self.params.get("UpdaterTargetBranch")
-    if is_rivpilot_prebuilt() and b not in RIVPILOT_PREBUILT_CHANNELS:
-      return self.get_branch(BASEDIR)
     if b is None:
       b = self.get_branch(BASEDIR)
     b = SP_BRANCH_MIGRATIONS.get((HARDWARE.get_device_type(), b), b)
@@ -264,9 +264,8 @@ class Updater:
     self.params.put("UpdaterTargetBranch", self.target_branch, block=True)
 
     self.params.put_bool("UpdaterFetchAvailable", self.update_available, block=True)
-    branches = available_update_branches(self.branches)
-    if branches or is_rivpilot_prebuilt():
-      self.params.put("UpdaterAvailableBranches", ','.join(branches), block=True)
+    if len(self.branches):
+      self.params.put("UpdaterAvailableBranches", ','.join(self.branches.keys()), block=True)
 
     last_uptime_onroad = self.params.get("UptimeOnroad", return_default=True)
     last_route_count = self.params.get("RouteCount", return_default=True)
@@ -297,6 +296,7 @@ class Updater:
         commit = self.get_commit_hash(basedir)[:7]
         with open(os.path.join(basedir, "openpilot", "sunnypilot", "common", "version.h")) as f:
           version = f.read().split('"')[1]
+        version = package_version(basedir) or version  # shown only: updates are found by branch and commit
 
         commit_unix_ts = run(["git", "show", "-s", "--format=%ct", "HEAD"], basedir).rstrip()
         dt = datetime.datetime.fromtimestamp(int(commit_unix_ts))
@@ -345,8 +345,6 @@ class Updater:
       x = re.fullmatch(ls_remotes_re, line.strip())
       if x is not None and x.group('branch_name') not in excluded_branches:
         self.branches[x.group('branch_name')] = x.group('commit_sha')
-
-    self.branches = defaultdict(str, {b: self.branches[b] for b in available_update_branches(self.branches)})
 
     cur_branch = self.get_branch(OVERLAY_MERGED)
     cur_commit = self.get_commit_hash(OVERLAY_MERGED)
@@ -405,11 +403,13 @@ class Updater:
 
 
 def main() -> None:
+  # own process group, so manager also stops git gc's children
+  os.setpgrp()
   params = Params()
 
   if params.get_bool("DisableUpdates"):
     cloudlog.warning("updates are disabled by the DisableUpdates param")
-    exit(0)
+    sys.exit(0)
 
   with open(LOCK_FILE, 'w') as ov_lock_fd:
     try:

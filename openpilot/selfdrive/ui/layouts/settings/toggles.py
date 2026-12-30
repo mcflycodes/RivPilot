@@ -24,8 +24,8 @@ DESCRIPTIONS = {
   ),
   "DisengageOnAccelerator": tr_noop("When enabled, pressing the accelerator pedal will disengage sunnypilot."),
   "LongitudinalPersonality": tr_noop(
-    "In aggressive mode, sunnypilot will follow lead cars closer and more confidently accelerate towards the max speed. " +
-    "Relaxed lets the driving model decide your speed, regardless of max speed. Relaxed is recommended. " +
+    "Standard is recommended. Aggressive uses firmer gas and braking. " +
+    "Relaxed uses gentler acceleration. " +
     "On supported cars, you can cycle through these personalities with your steering wheel distance button."
   ),
   "IsLdwEnabled": tr_noop(
@@ -47,7 +47,7 @@ class TogglesLayout(Widget):
     # param, title, desc, icon, needs_restart
     self._toggle_defs = {
       "OpenpilotEnabledToggle": (
-        lambda: tr("Enable RivPilot"),
+        lambda: tr("Enable sunnypilot"),
         DESCRIPTIONS["OpenpilotEnabledToggle"],
         "chffr_wheel.png",
         True,

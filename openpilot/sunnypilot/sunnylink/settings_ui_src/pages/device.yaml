@@ -24,6 +24,21 @@ sections:
       label: Standard
     - value: 1
       label: Always Offroad
+  - key: JetlinkLink
+    widget: multiple_button
+    title: Jetlink (Experimental)
+    description: Runs the big driving model on a Jetson, Mac, Linux PC, Android phone (USB) or iPhone/iPad plugged into
+      the comma's USB-C port with a USB 3 cable. Power the comma from the car, not that port. If the link drops while
+      engaged, the comma says TAKE CONTROL and keeps driving on the small model.
+    options:
+    - value: 0
+      label: 'Off'
+    - value: 1
+      label: USB
+    - value: 2
+      label: iPhone
+    enablement:
+    - $ref: '#/macros/offroad'
   - key: QuietMode
     widget: toggle
     title: Quiet Mode
@@ -59,21 +74,6 @@ sections:
       label: 24h
     - value: 1800
       label: 30h (Default)
-  - key: JetlinkLink
-    widget: multiple_button
-    title: Jetlink (Experimental)
-    description: Runs the big driving model on a Jetson, Mac or Linux PC (USB), or an iPhone/iPad (iOS), plugged into
-      the comma's USB-C port with a USB 3 cable. Power the comma from the car, not that port. If the link drops, the comma
-      keeps driving on the small model. Not used when a chestnut is fitted. Also on the device under Models.
-    options:
-    - value: 0
-      label: 'Off'
-    - value: 1
-      label: USB
-    - value: 2
-      label: iOS
-    enablement:
-    - $ref: '#/macros/offroad'
 - id: language
   title: Language
   items:

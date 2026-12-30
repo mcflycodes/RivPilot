@@ -29,7 +29,6 @@ class ModelParser:
     artifact = custom.ModelManagerSP.Artifact()
     artifact.fileName = artifact_data.get("file_name")
     artifact.downloadUri = ModelParser._parse_download_uri(artifact_data.get("download_uri", {}))
-
     return artifact
 
   @staticmethod
@@ -141,10 +140,6 @@ class ModelFetcher:
   def _fetch_and_cache_models(self, source: str) -> list[custom.ModelManagerSP.ModelBundle] | None:
     """Fetches fresh model data from remote and updates cache.
     Returns None on transport errors. Raises on 404 and other fatal HTTP errors.
-
-    Deliberately not replaced by jetlink's model index, which is live, unpinned
-    and third-party, so the model manager keeps the catalog it fetched itself
-    (see the jetlink adapter).
     """
     model_url, _ = self.MODEL_SOURCES[source]
     try:

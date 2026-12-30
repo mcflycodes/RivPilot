@@ -1,0 +1,166 @@
+name: rivpilot
+
+# RivPilot's own checks on the main line, next to sunnypilot's tests.yaml (which runs unchanged and,
+# outside commaai/openpilot, already uses GitHub's standard hosted runners). Standard hosted runners
+# only: never larger or self-hosted. tools/rivpilot/check_workflows.py keeps every inherited workflow
+# that publishes, uses upstream secrets or runs on a schedule from running in this repository.
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: rivpilot-${{ github.head_ref || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CI: 1
+  PYTHONPATH: ${{ github.workspace }}
+  GIT_CONFIG_COUNT: 1
+  GIT_CONFIG_KEY_0: lfs.fetchexclude
+  GIT_CONFIG_VALUE_0: openpilot/selfdrive/modeld/models/big_driving_tinygrad.pkl
+
+jobs:
+  checks:
+    name: workflows and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Inherited workflows cannot run here
+      run: |
+        source .venv/bin/activate
+        python tools/rivpilot/check_workflows.py
+    - name: Lint and type check RivPilot tools
+      run: |
+        source .venv/bin/activate
+        ruff check tools/rivpilot
+        ty check tools/rivpilot
+    - name: RivPilot tool tests
+      run: |
+        source .venv/bin/activate
+        python tools/test_runner.py tools/rivpilot
+
+  opendbc:
+    name: opendbc ./test.sh
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    # lint, MISRA and every opendbc unit test, the Rivian car tests among them
+    - run: ./test.sh
+      working-directory: opendbc_repo
+
+  safety:
+    name: opendbc safety
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    # every safety mode under UBSan, then again for 100% line and branch coverage
+    - run: ./opendbc/safety/tests/test.sh
+      working-directory: opendbc_repo
+
+  mutation:
+    name: opendbc safety mutation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+      with:
+        submodules: true
+    - name: Run mutation tests
+      working-directory: opendbc_repo
+      run: |
+        source setup.sh
+        python opendbc/safety/tests/mutation.py
+
+  rivian:
+    name: rivian
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Build openpilot
+      run: tools/op.sh build
+    - name: Rivian car port, safety, MADS and speed limit
+      run: |
+        source .venv/bin/activate
+        python tools/test_runner.py -v \
+          opendbc_repo/opendbc/car/rivian/tests/test_rivian.py \
+          opendbc_repo/opendbc/safety/tests/test_rivian.py \
+          opendbc_repo/opendbc/sunnypilot/car/tests/test_has_bsm.py \
+          openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py \
+          openpilot/sunnypilot/selfdrive/controls/lib/speed_limit/tests/test_speed_limit_assist.py
+
+  # The four jobs below are the checks the `Protect main` ruleset requires by name. Renaming one blocks every merge to main.
+  c8_gates_main:
+    name: C8 gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Build openpilot
+      run: tools/op.sh build
+    - name: Rivian safety, car port and control contracts
+      run: |
+        source .venv/bin/activate
+        python tools/test_runner.py -v \
+          opendbc_repo/opendbc/car/rivian/tests/test_rivian.py \
+          opendbc_repo/opendbc/safety/tests/test_rivian.py \
+          openpilot/sunnypilot/mads/tests/test_mads_steering_mode.py
+
+  tool_suites_main:
+    name: Tool suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: RivPilot tool suites
+      run: |
+        source .venv/bin/activate
+        python tools/test_runner.py tools/rivpilot
+
+  workflow_spelling_main:
+    name: Workflow and spelling lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+    - uses: actions/checkout@v7
+    - run: ./tools/op.sh setup
+    - name: Workflow rules and repository lint/spelling
+      run: |
+        set -e
+        source .venv/bin/activate
+        python tools/rivpilot/check_workflows.py
+        bash scripts/lint/lint.sh
+
+  dependency_review_main:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        persist-credentials: false
+    - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+      with:
+        fail-on-severity: moderate
+        comment-summary-in-pr: never

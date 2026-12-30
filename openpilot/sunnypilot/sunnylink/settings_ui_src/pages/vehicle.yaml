@@ -6,44 +6,6 @@ icon: vehicle
 order: 99
 kind: vehicle
 sections:
-- id: rivian
-  title: Rivian Settings
-  description: ''
-  items:
-  - key: RivianResumeEnabled
-    widget: toggle
-    title: 'Rivian: Enable Resume'
-    description: >-
-      When enabled a full stalk down action held for at least 0.5s, provided
-      activation of ACC is available on stock Rivian, will set the cruise speed
-      to be equal to that from the last time cruise was deactivated. If cruise has
-      never been activated it will set the cruise speed to the current vehicle speed.
-      It is recommended to disable the stock Rivian feature: "Set to speed limit
-      on divided highways", which uses the same activation mechanism.
-    enablement:
-    - $ref: '#/macros/offroad'
-    - $ref: '#/macros/longitudinal'
-  - key: RivianOfftrackCompensationEnabled
-    widget: toggle
-    title: Rear-Axle Off-Tracking Compensation
-    description: Widens tight turns so the rear wheels, which cut inside the front wheels' path on a long
-      wheelbase, are less likely to clip a curb. A geometric estimate from the wheelbase (3.45 m on an R1T,
-      3.08 m on an R1S, read from the VIN), not curb sensing. Off by default.
-    enablement:
-    - $ref: '#/macros/offroad'
-    sub_items:
-    - key: RivianOfftrackCompensationGain
-      widget: option
-      title: Compensation Gain
-      description: 0 = off, 1 = full geometric compensation.
-      min: 0.0
-      max: 1.0
-      step: 0.05
-      enablement:
-      - $ref: '#/macros/offroad'
-      - type: param
-        key: RivianOfftrackCompensationEnabled
-        equals: true
 - id: hyundai
   title: Hyundai / Kia / Genesis Settings
   description: ''
@@ -139,6 +101,17 @@ sections:
     - type: param
       key: ToyotaEnforceStockLongitudinal
       equals: false
+  - key: ToyotaEnhancedBsm
+    widget: toggle
+    needs_onroad_cycle: true
+    title: Enhanced Blind Spot Monitoring (Alpha)
+    description: sunnypilot will read blind spot status directly from the blind spot sensors, for vehicles that don't report
+      it otherwise. Works above 7 mph (11 km/h). This is an alpha feature. Use at your own risk.
+    enablement:
+    - $ref: '#/macros/not_engaged'
+    - type: capability
+      field: toyota_enhanced_bsm_available
+      equals: true
   - key: ToyotaTSS2Smooth
     widget: toggle
     needs_onroad_cycle: true

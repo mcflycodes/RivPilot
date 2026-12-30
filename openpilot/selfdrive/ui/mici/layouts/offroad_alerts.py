@@ -18,11 +18,13 @@ from openpilot.selfdrive.ui.mici.widgets.button import GreyBigButton, BigPillBut
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog
 from openpilot.selfdrive.ui.mici.widgets.qr import QR
 from openpilot.common.hardware import HARDWARE
+from openpilot.common.software_info import with_product
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import NavScroller
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.rivpilot_brand import alert_text
 
 REFRESH_INTERVAL = 5.0  # seconds
 
@@ -380,7 +382,7 @@ class MiciOffroadAlerts(NavScroller):
       if update_available:
         # format: "version / branch / commit / date"
         parts = (pending_params["UpdaterNewDescription"] or "").split(" / ")
-        version = f"RivPilot {parts[0]} ({parts[3]}) is ready to install. " if len(parts) > 3 else ""
+        version = f"{with_product(parts[0])} ({parts[3]}) is ready to install. " if len(parts) > 3 else ""
         update_alert_data.text = f"Update available. {version}Tap to update. See mcflycodes/RivPilot on GitHub for release notes."
         update_alert_data.visible = True
         active_count += 1
@@ -397,7 +399,7 @@ class MiciOffroadAlerts(NavScroller):
       alert_json = pending_params[alert_data.key]
 
       if alert_json:
-        text = alert_json.get("text", "").replace("%1", alert_json.get("extra", ""))
+        text = alert_text(alert_json.get("text", "")).replace("%1", alert_json.get("extra", ""))
 
       if text and not alert_data.visible:
         # Bump newly visible alerts to the top, severity sort keeps it at the top of its category
@@ -442,6 +444,7 @@ class MiciOffroadAlerts(NavScroller):
   def _render(self, rect: rl.Rectangle):
     """Render the alerts scroller or empty state."""
     if self.active_alerts() == 0:
+      self._scroller.scroll_panel.set_offset(0.0)
       self._empty_label.render(rect)
     else:
       self._scroller.render(rect)

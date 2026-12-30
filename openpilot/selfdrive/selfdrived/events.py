@@ -4,6 +4,7 @@ import os
 
 from openpilot.cereal import log
 from opendbc.car.structs import car
+from opendbc.car.rivian.values import RivianFlags
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
 from openpilot.common.git import get_short_branch
@@ -74,19 +75,17 @@ def startup_master_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubM
   return StartupAlert("WARNING: This branch is not tested", branch, alert_status=AlertStatus.userPrompt)
 
 def below_engage_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  if CP.brand == 'rivian':
-    # the stock ACM, which openpilot engages through, refuses ACC below 20 mph unless it has a lead
-    return NoEntryAlert(f"ACC Needs {get_display_speed(20 * CV.MPH_TO_MS, metric)} or a Lead Car")
   return NoEntryAlert(f"Drive above {get_display_speed(CP.minEnableSpeed, metric)} to engage")
 
 
-def car_not_ready_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
-  if CP.brand == 'rivian':
-    return NoEntryAlert("Rivian ACC Not Ready Yet")
-  return NoEntryAlert("Car Not Ready")
-
-
 def below_steer_speed_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
+  if CP.brand == "rivian" and CP.flags & RivianFlags.ANGLE_HARNESS:
+    # RivPilot: the car port raises this in a sharp turn when its torque assist is not getting through and nobody is steering
+    return Alert(
+      "Steering Paused",
+      "Sharp Turn: Steer Manually",
+      AlertStatus.userPrompt, AlertSize.mid,
+      Priority.LOW, VisualAlert.none, AudibleAlert.prompt, 0.4)
   return Alert(
     f"Steer Assist Unavailable Below {get_display_speed(CP.minSteerSpeed, metric)}",
     "",
@@ -105,6 +104,8 @@ def calibration_incomplete_alert(CP: car.CarParams, CS: car.CarState, sm: messag
 
 def too_distracted_alert(CP: car.CarParams, CS: car.CarState, sm: messaging.SubMaster, metric: bool, soft_disable_time: int, personality) -> Alert:
   if sm['driverMonitoringState'].lockout:
+    if sm['driverMonitoringState'].lockoutUntilRestart:
+      return NoEntryAlert("Too Distracted", "Unavailable Until Restart", priority=Priority.HIGH)
     mins_left = sm['driverMonitoringState'].lockoutMinutesRemaining
     return NoEntryAlert("Too Distracted", f"{mins_left} minute{'s' if mins_left != 1 else ''} Left", priority=Priority.HIGH)
   return NoEntryAlert("Pay Attention to Engage", priority=Priority.HIGH)
@@ -217,6 +218,12 @@ def invalid_lkas_setting_alert(CP: car.CarParams, CS: car.CarState, sm: messagin
 
 
 
+def dashcam_alert(CP, CS, sm, metric, soft_disable_time, personality):
+  if CP.brand == "rivian" and CP.flags & RivianFlags.ANGLE_MISSING:
+    return NormalPermanentAlert("Dashcam Mode", "Rivian Angle Harness Missing", priority=Priority.HIGH)
+  return NormalPermanentAlert("Dashcam Mode", priority=Priority.LOWEST)
+
+
 EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   # ********** events with no alerts **********
 
@@ -278,8 +285,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.dashcamMode: {
-    ET.PERMANENT: NormalPermanentAlert("Dashcam Mode",
-                                       priority=Priority.LOWEST),
+    ET.PERMANENT: dashcam_alert,
   },
 
   EventName.invalidLkasSetting: {
@@ -328,6 +334,14 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
       "Risk of Collision",
       AlertStatus.critical, AlertSize.full,
       Priority.HIGHEST, VisualAlert.fcw, AudibleAlert.warningSoft, 2.),
+  },
+
+  EventName.sleepWarning: {
+    ET.PERMANENT: Alert(
+      "PAY ATTENTION",
+      "Sleep Detected",
+      AlertStatus.userPrompt, AlertSize.full,
+      Priority.HIGH, VisualAlert.steerRequired, AudibleAlert.prompt, 3.),
   },
 
   EventName.ldw: {
@@ -579,7 +593,7 @@ EVENTS: dict[int, dict[str, Alert | AlertCallbackType]] = {
   },
 
   EventName.carNotReady: {
-    ET.NO_ENTRY: car_not_ready_alert,
+    ET.NO_ENTRY: NoEntryAlert("Car Not Ready"),
   },
 
   EventName.wrongCruiseMode: {

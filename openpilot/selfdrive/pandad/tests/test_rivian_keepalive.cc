@@ -1,10 +1,10 @@
 // Standalone test for rivian_keepalive.h, no panda or messaging needed:
-//   g++ -std=c++17 -I. openpilot/selfdrive/pandad/tests/test_rivian_keepalive.cc -o /tmp/test_rivian_keepalive && /tmp/test_rivian_keepalive
+//   g++ -std=c++17 -Iopenpilot openpilot/selfdrive/pandad/tests/test_rivian_keepalive.cc -o test_rivian_keepalive && ./test_rivian_keepalive
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
 
-#include "openpilot/selfdrive/pandad/rivian_keepalive.h"
+#include "selfdrive/pandad/rivian_keepalive.h"
 
 using KA = RivianKeepalive;
 static const uint64_t MS = 1000000ULL;
@@ -43,6 +43,68 @@ static const KeepaliveFrame *find(const std::vector<KeepaliveFrame> &v, uint32_t
 }
 
 int main() {
+  {
+    KA ka;
+    // The wheel continues to turn after a short burst. Clear the lag while still moving.
+    const int times[] = {10, 50, 51, 52, 53, 63, 73};
+    for (int i = 0; i < 7; ++i) {
+      uint8_t dat[8] = {0, 0x10, 0x80, static_cast<uint8_t>(32 * i)};
+      ka.on_frame(0x110, 0, dat, 8, times[i] * MS);
+      if (i == 6) assert((dat[3] >> 1) == 96);
+    }
+  }
+  {
+    KA ka;
+    // Regular card steps queued behind a stalled sender.
+    for (int i = 0; i < 5; ++i) {
+      uint8_t dat[8] = {0, 0x10, 0x80, static_cast<uint8_t>(50 * i)};
+      ka.on_frame(0x110, 0, dat, 8, (i == 0 ? 10 : 49 + i) * MS);
+      if (i == 4) {
+        assert((dat[3] >> 1) <= 57);
+        assert(dat[0] == KA::checksum(dat, 8, 0x41));
+      }
+    }
+  }
+  for (bool stale : {false, true}) {
+    KA ka;
+    ka.vehicle_state(-2.3f, 2.f, true);
+    uint8_t start[8] = {0, 0x10, 0x80, 0};
+    ka.on_frame(0x110, 0, start, 8, 10 * MS);
+    if (stale) {
+      ka.discard(0x110, 0, start, 8, 65 * MS);
+      ka.stop();
+    }
+    // Catch-up beyond the lag threshold or a discarded active command releases to measured angle.
+    uint8_t angle[8] = {0, 0x12, 0x80, static_cast<uint8_t>(stale ? 2 : 120)};
+    ka.on_frame(0x110, 0, angle, 8, 70 * MS);
+    assert(ka.releasing() && !(angle[1] & 0x30));
+    assert(((angle[2] << 7) | (angle[3] >> 1)) == 16384 - 23);
+    assert(angle[0] == KA::checksum(angle, 8, 0x41));
+    if (stale) assert((angle[1] & 15) == 1);
+    uint8_t status[8] = {0, 2, 0x40};
+    ka.on_frame(0x100, 0, status, 8, 70 * MS);
+    assert(status[2] == 0x20 && status[0] == KA::checksum(status, 8, 0x5F));
+    uint8_t torque[8] = {0, 3, 0x81, 0x70};
+    ka.on_frame(0x120, 0, torque, 8, 80 * MS);
+    assert(torque[2] == 0x80 && torque[3] == 0 && torque[0] == KA::checksum(torque, 8, 0x63));
+    ka.acknowledge(80 * MS);
+    assert(ka.releasing());
+    ka.on_frame(0x120, 0, torque, 8, 90 * MS);
+    ka.on_frame(0x110, 0, angle, 8, 90 * MS);
+    ka.acknowledge(60 * MS);
+    assert(ka.releasing());
+    ka.acknowledge(90 * MS);
+    assert(!ka.releasing());
+  }
+  {
+    KA ka;
+    ka.vehicle_state(0.f, 30.f, false);
+    uint8_t dat[8] = {0, 0x10, 0x80, 0};
+    ka.on_frame(0x110, 0, dat, 8, 10 * MS);
+    dat[3] = 40;
+    ka.on_frame(0x110, 0, dat, 8, 50 * MS);
+    assert((dat[3] >> 1) <= 2 && (dat[1] & 0x10));
+  }
   // checksums match opendbc
   const uint8_t xors[] = {0x41, 0x5F, 0x12, 0x63};
   for (int i = 0; i < 4; i++) {
@@ -145,11 +207,12 @@ int main() {
   }
 
   {
-    // VDM_AdasSts relay on bus 2, real frames from c17ea97dc5472650/0000008d (VDM counters 4, 5, 6 with an
-    // unchanged payload): the fill after counter 4 must be exactly the frame the VDM sent next
-    const uint8_t v4[8] = {0x38, 0x04, 0x10, 0x01, 0x03, 0xfe, 0x04, 0x08};
-    const uint8_t v5[8] = {0x65, 0x05, 0x10, 0x01, 0x03, 0xfe, 0x04, 0x08};
-    const uint8_t v6[8] = {0x82, 0x06, 0x10, 0x01, 0x03, 0xfe, 0x04, 0x08};
+    // VDM_AdasSts relay on bus 2, three consecutive frames (counters 4, 5, 6) with an unchanged payload: the
+    // fill after counter 4 must be exactly the frame that follows it. Made-up payload; the checksums were
+    // computed separately with the CRC the car port uses for this message.
+    const uint8_t v4[8] = {0x99, 0x04, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x00};
+    const uint8_t v5[8] = {0xc4, 0x05, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x00};
+    const uint8_t v6[8] = {0x23, 0x06, 0x12, 0x34, 0x56, 0x78, 0x9a, 0x00};
     assert(KA::checksum(v4, 8, 0xD1) == v4[0] && KA::checksum(v6, 8, 0xD1) == v6[0]);
 
     KA ka;
@@ -179,6 +242,29 @@ int main() {
       }
     }
     assert(fills == 8);  // 25, 35, ..., 95 ms
+  }
+
+  {
+    KA ka;
+    uint8_t buf[4][8];
+    real_message(ka, 3, 1000 * MS, buf);
+    ka.on_real_message(1000 * MS);
+    assert(ka.fill(1200 * MS).empty());  // delayed first poll
+    real_message(ka, 4, 1300 * MS, buf);
+    ka.on_real_message(1300 * MS);
+    assert(!ka.fill(1325 * MS).empty());
+    ka.stop();
+    assert(ka.fill(1335 * MS).empty());
+    assert(ka.fill(5000 * MS).empty());
+    for (uint8_t request : {0, 1, 2, 3, 4}) {
+      KA relay;
+      uint8_t d[8] = {0, 4, 0, 0, 0, 0, 0, request};
+      relay.on_frame(0x162, 2, d, 8, 1000 * MS);
+      relay.on_real_message(1000 * MS);
+      auto f = relay.fill(1025 * MS);
+      assert(f.size() == 1 && f[0].dat[7] == (request == 1 ? 1 : 0));
+      assert(f[0].dat[0] == KA::checksum(f[0].dat, 8, 0xD1));
+    }
   }
 
   printf("ok\n");

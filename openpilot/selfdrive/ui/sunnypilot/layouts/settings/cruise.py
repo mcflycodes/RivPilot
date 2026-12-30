@@ -6,10 +6,12 @@ See the LICENSE.md file in the root directory for more details.
 """
 from enum import IntEnum
 
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_settings import SpeedLimitSettingsLayout
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera, rivian_gap
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.multilang import tr, tr_noop
-from openpilot.system.ui.sunnypilot.widgets.list_view import toggle_item_sp, option_item_sp, simple_button_item_sp
+from openpilot.system.ui.sunnypilot.widgets.list_view import button_item_sp, toggle_item_sp, option_item_sp, simple_button_item_sp
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
@@ -29,16 +31,6 @@ ACC_ENABLED_DESCRIPTION = tr_noop("Enable custom Short & Long press increments f
 ACC_NOLONG_DESCRIPTION = tr_noop("This feature can only be used with sunnypilot longitudinal control enabled.")
 ACC_PCMCRUISE_DISABLED_DESCRIPTION = tr_noop("This feature is not supported on this platform due to vehicle limitations.")
 ONROAD_ONLY_DESCRIPTION = tr_noop("Start the vehicle to check vehicle compatibility.")
-
-
-def _stop_distance_label(v: int) -> str:
-  return f"{v / 10:.1f}m"
-
-
-def _t_follow_offset_label(v: int) -> str:
-  if v == 0:
-    return tr("Default")
-  return f"+{v}%" if v > 0 else f"{v}%"
 
 
 class CruiseLayout(Widget):
@@ -67,29 +59,6 @@ class CruiseLayout(Widget):
       description=tr("Use map data to estimate the appropriate speed to drive through turns ahead."),
       param="SmartCruiseControlMap")
 
-    self.curve_speed_toggle = toggle_item_sp(
-      title=tr("Curve Speed Control"),
-      description=tr("Slow down ahead of curves and power smoothly through them, keeping cornering within the " +
-                     "steering's limits. Uses the vision path; no map data required."),
-      param="CurveSpeedControl")
-
-    LIMIT = ("Absence on the map never prevents a model stop. NO MAP marks stops without map confirmation and " +
-             "refused non-stop slowdowns. Override a phantom stop with the gas.")
-    self.combined_speed_toggle = toggle_item_sp(
-      title=tr("Combined Speed Control"),
-      description=tr("Experimental, off by default. Offline replay evidence only; not validated on the road. " +
-                     "On: cruise holds the set speed and follows a lead car; the driving model gets the speed only for a " +
-                     "stop or slowdown ahead, at a standstill or on a collision warning, and the set speed shows amber while it has it. " +
-                     LIMIT + " Off: ordinary Autospeed (model longitudinal). Legacy is a separate explicit choice. Can only be changed while parked."),
-      param="RivPilotCombinedSpeed")
-
-    self.model_controls_speed_toggle = toggle_item_sp(
-      title=tr("Use Legacy (Chill) Speed Control"),
-      # Keep a literal so the AST translation extractor sees the complete message.
-      # A callable, re-read each frame, so the tap speed follows the metric setting.
-      description=lambda: tr('Off (default): the driving model can slow the car below the set speed, as in Experimental Mode. On: cruise holds the set speed and slows only for a lead car, like the old Chill mode. With it on the car will not slow for stop lights, stop signs or curves; turn on Curve Speed Control for curves. Can only be changed here while parked. While driving above {speed}, tap the MAX box to switch it; the set speed shows light blue while it is on.').format(speed="30 km/h" if ui_state.is_metric else "20 mph"),  # noqa: E501
-      param="LegacySpeedControl")
-
     self.custom_acc_toggle = toggle_item_sp(
       title=tr("Custom ACC Speed Increments"),
       description="",
@@ -109,65 +78,25 @@ class CruiseLayout(Widget):
       min_value=1, max_value=3, value_change_step=1,
       inline=True)
 
-    self.stop_distance_option = option_item_sp(
-      title=tr("Minimum Stop Distance"),
-      description=tr("Gap behind a stopped lead car (4.5 to 6.0 m). Default 6.0 m. " +
-                     "Only active when cruise set speed is 50 kph / 31 mph or below; " +
-                     "reverts to 6.0 m above that speed. " +
-                     "Takes effect after changing from OffRoad to OnRoad."),
-      param="SPStopDistance",
-      min_value=45,
-      max_value=60,
-      value_change_step=5,
-      label_callback=_stop_distance_label,
-      on_value_changed=self._on_stop_distance_changed,
-      inline=True)
-
-    self.stop_distance_personality = toggle_item_sp(
-      title=tr("Link Stop Distance to Personality"),
-      description=tr("When enabled, and while the reduced stop distance is active: " +
-                     "Aggressive uses the minimum distance; Standard uses the midpoint; " +
-                     "Relaxed always uses 6.0 m."),
-      param="SPStopDistancePersonality")
-
-    self.following_time_offset = option_item_sp(
-      title=tr("Following Distance Offset"),
-      description=tr("Scales the time-gap to the lead car across all personality modes. " +
-                     "Negative = follow closer; positive = follow further. " +
-                     "Takes effect after changing from OffRoad to OnRoad."),
-      param="SPFollowingTimeOffset",
-      min_value=-20,
-      max_value=20,
-      value_change_step=5,
-      label_callback=_t_follow_offset_label,
-      inline=True)
-
     self.sla_settings_button = simple_button_item_sp(
       button_text=lambda: tr("Speed Limit"),
       button_width=800,
       callback=lambda: self._set_current_panel(PanelType.SLA)
     )
 
-    self.rivian_resume_toggle = toggle_item_sp(
-      title=tr("Rivian: Enable Resume"),
-      description=tr('When enabled a full stalk down action held for at least 0.5s, provided activation of ACC is available on stock Rivian, will set the cruise speed to be equal to that from the last time cruise was deactivated. If cruise has never been activated it will set the cruise speed to the current vehicle speed. It is recommended to disable the stock Rivian feature: "Set to speed limit on divided highways", which uses the same activation mechanism.'),  # noqa: E501
-      param="RivianResumeEnabled")
-
-
+    self._gap_items = [
+      button_item_sp(rivian_gap.TITLES[key], lambda k=key: rivian_gap.label(k), description=rivian_gap.HELP[key],
+                     callback=lambda k=key: rivian_gap.cycle(k), enabled=ui_state.is_offroad)
+      for key in rivian_gap.TITLES
+    ]
     items = [
+      *self._gap_items,
       self.icbm_toggle,
       self.scc_v_toggle,
       self.scc_m_toggle,
-      self.curve_speed_toggle,
-      self.combined_speed_toggle,
-      self.model_controls_speed_toggle,
       self.custom_acc_toggle,
       self.custom_acc_short_increment,
       self.custom_acc_long_increment,
-      self.stop_distance_option,
-      self.stop_distance_personality,
-      self.following_time_offset,
-      self.rivian_resume_toggle,
       self.sla_settings_button,
     ]
     return items
@@ -183,8 +112,6 @@ class CruiseLayout(Widget):
     self._scroller.show_event()
     self.icbm_toggle.show_description(True)
     self.custom_acc_toggle.show_description(True)
-    # the MAX box tap can change this while driving, after the toggle last read it
-    self.model_controls_speed_toggle.action_item.set_state(ui_state.params.get_bool("LegacySpeedControl"))
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -194,15 +121,21 @@ class CruiseLayout(Widget):
   def _update_state(self):
     super()._update_state()
 
+    for item in self._gap_items:
+      item.set_visible(rivian_camera.is_rivian())
+    self.scc_v_toggle.set_visible(not rivian_camera.is_rivian())
+    self.scc_m_toggle.set_visible(not rivian_camera.is_rivian())
     if ui_state.CP is not None and ui_state.CP_SP is not None:
-      has_icbm = ui_state.has_icbm
-      has_long = ui_state.has_longitudinal_control
+      car_recognized = is_car_recognized(ui_state.CP.brand)
+      has_icbm = car_recognized and ui_state.has_icbm
+      has_long = car_recognized and ui_state.has_longitudinal_control
 
-      if ui_state.CP_SP.intelligentCruiseButtonManagementAvailable and not has_long:
+      if car_recognized and ui_state.CP_SP.intelligentCruiseButtonManagementAvailable and not has_long:
         self.icbm_toggle.action_item.set_enabled(ui_state.is_offroad())
         self.icbm_toggle.set_description(tr(ICBM_DESC))
       else:
-        ui_state.params.remove("IntelligentCruiseButtonManagement")
+        if car_recognized:
+          ui_state.params.remove("IntelligentCruiseButtonManagement")
         self.icbm_toggle.action_item.set_enabled(False)
 
         long_desc = ICMB_UNAVAILABLE
@@ -221,51 +154,19 @@ class CruiseLayout(Widget):
         self.custom_acc_toggle.action_item.set_enabled(((has_long and not ui_state.CP.pcmCruise) or has_icbm) and ui_state.is_offroad())
         self.scc_v_toggle.action_item.set_enabled(True)
         self.scc_m_toggle.action_item.set_enabled(True)
-        # Curve Speed Control feeds the longitudinal planner, so it only does anything with openpilot
-        # longitudinal active -- gate it like the mici UI, which hides it on has_longitudinal_control,
-        # instead of leaving it always-on here.
-        self.curve_speed_toggle.action_item.set_enabled(has_long)
-        self.following_time_offset.action_item.set_enabled(has_long and ui_state.is_offroad())
-        self.model_controls_speed_toggle.action_item.set_enabled(has_long and ui_state.is_offroad())
-        self.combined_speed_toggle.action_item.set_enabled(has_long and ui_state.is_offroad())
-        self.stop_distance_option.action_item.set_enabled(has_long and ui_state.is_offroad())
-        self.stop_distance_personality.action_item.set_enabled(has_long and ui_state.is_offroad())
       else:
-        ui_state.params.remove("CustomAccIncrementsEnabled")
-        ui_state.params.remove("SmartCruiseControlVision")
-        ui_state.params.remove("SmartCruiseControlMap")
-        ui_state.params.remove("CurveSpeedControl")
+        if car_recognized:
+          ui_state.params.remove("CustomAccIncrementsEnabled")
+          ui_state.params.remove("SmartCruiseControlVision")
+          ui_state.params.remove("SmartCruiseControlMap")
         self.custom_acc_toggle.action_item.set_enabled(False)
         self.scc_v_toggle.action_item.set_enabled(False)
         self.scc_m_toggle.action_item.set_enabled(False)
-        self.curve_speed_toggle.action_item.set_enabled(False)
-        self.following_time_offset.action_item.set_enabled(False)
-        self.model_controls_speed_toggle.action_item.set_enabled(False)
-        self.combined_speed_toggle.action_item.set_enabled(False)
-        self.stop_distance_option.action_item.set_enabled(False)
-        self.stop_distance_personality.action_item.set_enabled(False)
-
-      if not has_long:
-        ui_state.params.remove("SPFollowingTimeOffset")
-        ui_state.params.remove("LegacySpeedControl")
-        ui_state.params.remove("SPStopDistance")
-        ui_state.params.remove("SPStopDistancePersonality")
-
-      is_rivian_long = ui_state.CP.brand == "rivian" and has_long
-      self.rivian_resume_toggle.action_item.set_enabled(is_rivian_long and ui_state.is_offroad())
-      if not is_rivian_long:
-        ui_state.params.remove("RivianResumeEnabled")
 
     else:
       has_icbm = has_long = False
       self.icbm_toggle.action_item.set_enabled(False)
       self.icbm_toggle.set_description(tr(ONROAD_ONLY_DESCRIPTION))
-      self.rivian_resume_toggle.action_item.set_enabled(False)
-      self.following_time_offset.action_item.set_enabled(False)
-      self.model_controls_speed_toggle.action_item.set_enabled(False)
-      self.combined_speed_toggle.action_item.set_enabled(False)
-      self.stop_distance_option.action_item.set_enabled(False)
-      self.stop_distance_personality.action_item.set_enabled(False)
 
     show_custom_acc_desc = False
 
@@ -282,7 +183,7 @@ class CruiseLayout(Widget):
       else:
         new_custom_acc_desc = tr(ACC_NOLONG_DESCRIPTION)
         show_custom_acc_desc = True
-        self.custom_acc_toggle.action_item.set_state(False)
+        self.custom_acc_toggle.action_item.set_state(ui_state.params.get_bool("CustomAccIncrementsEnabled"))
 
     if self.custom_acc_toggle.description != new_custom_acc_desc:
       self.custom_acc_toggle.set_description(new_custom_acc_desc)
@@ -290,12 +191,6 @@ class CruiseLayout(Widget):
         self.custom_acc_toggle.show_description(True)
 
     self._on_custom_acc_toggle(self.custom_acc_toggle.action_item.get_state())
-
-  def _on_stop_distance_changed(self, value: int) -> None:
-    below_max = value < 60
-    self.stop_distance_personality.set_visible(below_max)
-    if not below_max:
-      ui_state.params.remove("SPStopDistancePersonality")
 
   def _on_custom_acc_toggle(self, state):
     self.custom_acc_short_increment.set_visible(state)

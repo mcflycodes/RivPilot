@@ -7,9 +7,9 @@ See the LICENSE.md file in the root directory for more details.
 
 from openpilot.common.params import Params
 from opendbc.car import structs
+from opendbc.car.rivian.values import RivianFlags, RivianSafetyFlags
 from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
-from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
 from opendbc.sunnypilot.car.tesla.values import MadsScreenButtonType, TeslaFlagsSP
 
 
@@ -22,12 +22,24 @@ class MadsSteeringModeOnBrake:
   DISENGAGE = 2
 
 
-def get_mads_limited_brands(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params) -> bool:
-  # Rivian is limited (Disengage only) unless "Use enhanced Rivian MADS" is on. That setting brings
-  # the MADS stalk and its consistent engage/disengage signals, so the full steering-mode choice applies.
-  if CP.brand == 'rivian':
-    return not CP_SP.flags & RivianFlagsSP.ENHANCED_MADS
+def rivian_angle(CP: structs.CarParams) -> bool:
+  return CP.brand == "rivian" and not CP.dashcamOnly and (CP.flags & (RivianFlags.ANGLE_HARNESS | RivianFlags.GEN2)) == RivianFlags.ANGLE_HARNESS
 
+
+def rivian_staged_stalk_supported(CP: structs.CarParams) -> bool:
+  return rivian_angle(CP) and CP.openpilotLongitudinalControl
+
+
+def rivian_steering_engaged(sm) -> bool:
+  # Consumers without CarParams can identify the angle harness from Panda's TX configuration.
+  return sm["selfdriveStateSP"].mads.enabled and any(
+    ps.safetyModel == structs.CarParams.SafetyModel.rivian and ps.safetyParam & RivianSafetyFlags.ANGLE_CONTROL
+    for ps in sm["pandaStates"])
+
+
+def get_mads_limited_brands(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params) -> bool:
+  if CP.brand == 'rivian':
+    return not rivian_angle(CP)
   if CP.brand == 'tesla':
     if not CP_SP.flags & TeslaFlagsSP.HAS_VEHICLE_BUS:
       return True
@@ -41,7 +53,10 @@ def read_steering_mode_param(CP: structs.CarParams, CP_SP: structs.CarParamsSP, 
   if get_mads_limited_brands(CP, CP_SP, params):
     return MadsSteeringModeOnBrake.DISENGAGE
 
-  return params.get("MadsSteeringMode", return_default=True)
+  mode = params.get("MadsSteeringMode", return_default=True)
+  if rivian_angle(CP) and mode not in (0, 1, 2):
+    return MadsSteeringModeOnBrake.DISENGAGE
+  return mode
 
 
 def set_alternative_experience(CP: structs.CarParams, CP_SP: structs.CarParamsSP, params: Params):
@@ -50,6 +65,9 @@ def set_alternative_experience(CP: structs.CarParams, CP_SP: structs.CarParamsSP
 
   if enabled:
     CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.ENABLE_MADS
+    # Parked-only setting: card republishes CarParams at the start of each drive.
+    if rivian_staged_stalk_supported(CP) and params.get_bool("RivianStagedStalkEngagement"):
+      CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.RIVIAN_STAGED_STALK
 
     if steering_mode == MadsSteeringModeOnBrake.DISENGAGE:
       CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.MADS_DISENGAGE_LATERAL_ON_BRAKE
@@ -69,19 +87,12 @@ def set_car_specific_params(CP: structs.CarParams, CP_SP: structs.CarParamsSP, p
   # MADS Partial Support
   # MADS is currently partially supported for these platforms due to lack of consistent states to engage controls
   # Only MadsSteeringModeOnBrake.DISENGAGE is supported for these platforms
-  # TODO-SP: To enable MADS full support for most Tesla, identify consistent signals for MADS toggling
+  # TODO-SP: To enable MADS full support for Rivian and most Tesla, identify consistent signals for MADS toggling
   mads_partial_support = get_mads_limited_brands(CP, CP_SP, params)
   if mads_partial_support:
     params.put("MadsSteeringMode", 2, block=True)
     params.put_bool("MadsUnifiedEngagementMode", True, block=True)
 
-  # Rivian engages lateral with cruise in both MADS variants, so UEM is always on.
-  if CP.brand == "rivian":
-    params.put_bool("MadsUnifiedEngagementMode", True, block=True)
-
   # no ACC MAIN button for these brands
-  if CP.brand in MADS_NO_ACC_MAIN_BUTTON:
-    if CP.brand == "rivian" and CP_SP.flags & RivianFlagsSP.ENHANCED_MADS:
-      params.put_bool("MadsMainCruiseAllowed", False)
-    else:
-      params.remove("MadsMainCruiseAllowed")
+  if CP.brand in MADS_NO_ACC_MAIN_BUTTON and not rivian_angle(CP):
+    params.remove("MadsMainCruiseAllowed")

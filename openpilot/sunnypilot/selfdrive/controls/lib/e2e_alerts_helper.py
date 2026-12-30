@@ -14,8 +14,11 @@ from openpilot.sunnypilot import PARAMS_UPDATE_PERIOD
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 
 GREEN_LIGHT_X_THRESHOLD = 30
+GREEN_LIGHT_TRIGGER_TIME = 0.4  # seconds
 LEAD_DEPART_DIST_THRESHOLD = 1.0
 TRIGGER_TIMER_THRESHOLD = 0.3
+REARM_SPEED = 2.0  # m/s
+REARM_TIME = 1.0  # seconds
 
 
 class E2EStates:
@@ -42,6 +45,7 @@ class E2EAlertsHelper:
     self.lead_depart_trigger_timer = 0
     self.last_lead_distance = -1
     self.last_moving_frame = -1
+    self.departure_frames = 0
 
     self.allowed = False
     self.last_allowed = False
@@ -75,6 +79,12 @@ class E2EAlertsHelper:
     in_drive = CS.gearShifter == car.CarState.GearShifter.drive
     self.allowed = in_drive and not moving and not CS.gasPressed and not CC.enabled and not recent_moving
 
+    # Keep each chime consumed through temporary eligibility changes at the same stop.
+    self.departure_frames = self.departure_frames + 1 if in_drive and moving and CS.vEgo > REARM_SPEED else 0
+    if self.departure_frames * DT_MDL >= REARM_TIME:
+      self.green_light_state = E2EStates.INACTIVE
+      self.lead_depart_state = E2EStates.INACTIVE
+
     # Green Light Alert
     green_light_trigger = False
     if self.green_light_state == E2EStates.ARMED:
@@ -83,7 +93,7 @@ class E2EAlertsHelper:
       else:
         self.green_light_trigger_timer = 0
 
-      if self.green_light_trigger_timer * DT_MDL > TRIGGER_TIMER_THRESHOLD:
+      if self.green_light_trigger_timer * DT_MDL >= GREEN_LIGHT_TRIGGER_TIME:
         green_light_trigger = True
     elif self.green_light_state != E2EStates.ARMED:
       self.green_light_trigger_timer = 0
@@ -122,28 +132,17 @@ class E2EAlertsHelper:
 
     self.last_allowed = self.allowed
 
-    # The timers can reach the trigger threshold on the same frame as a shift.
-    return in_drive and green_light_trigger, in_drive and lead_depart_trigger
+    return green_light_trigger, lead_depart_trigger
 
   @staticmethod
   def update_state_machine(state: int, enabled: bool, allowed: bool, triggered: bool) -> tuple[int, bool]:
-    if state != E2EStates.INACTIVE:
-      if not allowed or not enabled:
-        state = E2EStates.INACTIVE
-
-      else:
-        if state == E2EStates.ARMED:
-          if triggered:
-            state = E2EStates.CONSUMED
-
-        elif state == E2EStates.CONSUMED:
-          pass
-
-    elif state == E2EStates.INACTIVE:
-      if allowed and enabled:
-        state = E2EStates.ARMED
-
-    return state, triggered
+    if state == E2EStates.CONSUMED:
+      return state, False
+    if not allowed or not enabled:
+      return E2EStates.INACTIVE, False
+    if state == E2EStates.ARMED and triggered:
+      return E2EStates.CONSUMED, True
+    return E2EStates.ARMED, False
 
   def update(self, sm: messaging.SubMaster, events_sp: EventsSP) -> None:
     self._read_params()

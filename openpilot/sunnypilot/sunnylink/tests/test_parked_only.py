@@ -1,0 +1,290 @@
+"""
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+"""
+import base64
+import json
+import os
+import tempfile
+from unittest import mock
+
+from opendbc.car.structs import car
+
+from openpilot.common.params import Params
+from openpilot.common.test import OpenpilotTestCase
+from openpilot.sunnypilot.sunnylink import parked_only
+from openpilot.sunnypilot.sunnylink.backups import manager as backup_manager
+from openpilot.sunnypilot.sunnylink.backups.manager import BackupManagerSP
+from openpilot.sunnypilot.sunnylink.parked_only import (RemoteWriteRefused, check_remote_write, device_onroad,
+                                                       parked_rules, refused_keys, schema_rules, writable_onroad)
+
+OFFROAD = {"type": "offroad_only"}
+LONG = {"type": "capability", "field": "has_longitudinal_control", "equals": True}
+
+
+def _param(key, equals=True):
+  return {"type": "param", "key": key, "equals": equals}
+
+
+def _schema(items, section_enablement=None, vehicle_items=None):
+  section = {"id": "s", "items": items}
+  if section_enablement is not None:
+    section["enablement"] = section_enablement
+  return {"panels": [{"id": "p", "sections": [section]}], "vehicle_settings": {"rivian": {"items": vehicle_items or []}}}
+
+
+def _item(key, enablement, **extra):
+  return {"key": key, "widget": "toggle", "enablement": enablement, **extra}
+
+
+class Inputs:
+  def __init__(self, params=None, capabilities=None, brand=None):
+    self.params = params or {}
+    self.capabilities = capabilities or {}
+    self.brand = brand
+
+  def current_brand(self):
+    if self.brand is None:
+      raise LookupError
+    return self.brand
+
+  def param(self, key):
+    return self.params[key]
+
+  def capability(self, field):
+    return self.capabilities[field]
+
+
+def _b64(value: str) -> str:
+  return base64.b64encode(value.encode()).decode()
+
+
+class TestRulesFromSchema(OpenpilotTestCase):
+  def test_item_rule_anywhere_in_its_enablement(self):
+    items = [_item("A", [OFFROAD, LONG]), _item("B", [LONG]), _item("C", [{"type": "all", "conditions": [LONG, OFFROAD]}]),
+             _item("D", [{"type": "any", "conditions": [_param("X"), OFFROAD]}])]
+    assert set(parked_rules(_schema(items))) == {"A", "C", "D"}
+
+  def test_section_sub_panel_sub_item_option_and_vehicle_settings(self):
+    sub_panel = {"id": "sp", "label": "", "trigger_key": "A", "items": [_item("S", [])]}
+    items = [_item("A", [], sub_items=[_item("C", [])]),
+             {"key": "O", "widget": "option", "options": [{"value": 0}, {"value": 1, "enablement": [OFFROAD]}]}]
+    schema = _schema(items, section_enablement=[OFFROAD], vehicle_items=[_item("V", [OFFROAD]), _item("W", [LONG])])
+    schema["panels"][0]["sections"][0]["sub_panels"] = [sub_panel]
+    assert set(parked_rules(schema)) == {"A", "C", "S", "O", "V"}
+
+  def test_comes_from_the_committed_schema(self):
+    with open(parked_only.DEFINITION_PATH) as f:
+      rules = parked_rules(json.load(f))
+    # a sample from several pages, a section-level rule (custom ACC intervals) and a vehicle (brand) setting
+    for key in ("Mads", "MadsSteeringMode", "OpenpilotEnabledToggle", "CustomAccShortPressIncrement", "TeslaCoopSteering",
+                "TorqueParamsOverrideFriction"):
+      assert key in rules, key
+    for key in ("LongitudinalPersonality", "SpeedLimitOffsetType", "AlphaLongitudinalEnabled", "LongitudinalManeuverMode"):
+      assert key not in rules, key
+
+  def test_rivpilot_rules_are_added(self):
+    rules = schema_rules()
+    assert rules is not None
+    for key in ("RivPilotFollowRelaxed", "RivPilotFollowStandard", "RivPilotFollowAggressive", "RivPilotSpeedRelaxed",
+                "RivPilotSpeedStandard", "RivPilotSpeedAggressive", "SPStopDistance", "RivPilotPersonalitySpeedOffset",
+                "SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset", "LongitudinalManeuverMode",
+                "LateralManeuverMode", "Mads"):
+      assert key in rules, key
+    assert "LongitudinalPersonality" not in rules
+    # every RivPilot key is a real param
+    params = Params()
+    for key in parked_only.RIVPILOT_PARKED_RULES:
+      params.check_key(key)
+
+  def test_empty_or_truncated_schema_is_none(self):
+    with tempfile.TemporaryDirectory() as d:
+      for i, content in enumerate(({}, {"panels": []}, {"panels": [{"id": "p", "sections": [{"id": "s", "items": []}]}]}, [])):
+        path = os.path.join(d, f"settings_ui_{i}.json")
+        with open(path, "w") as f:
+          json.dump(content, f)
+        assert schema_rules(path) is None, content
+
+  def test_unreadable_schema_is_none(self):
+    with tempfile.TemporaryDirectory() as d:
+      path = os.path.join(d, "settings_ui.json")
+      with open(path, "w") as f:
+        f.write("{not json")
+      assert schema_rules(path) is None
+
+
+class TestOnroadEvaluation(OpenpilotTestCase):
+  def test_plain_offroad_rule_is_never_writable_onroad(self):
+    assert not writable_onroad([[OFFROAD]], Inputs())
+    assert not writable_onroad([[OFFROAD, LONG]], Inputs(capabilities={"has_longitudinal_control": True}))
+
+  def test_any_with_another_way_through(self):
+    # the torque override values: writable onroad when live override is on
+    chain = [LONG, _param("Custom"), {"type": "any", "conditions": [_param("Override"), OFFROAD]}]
+    caps = {"has_longitudinal_control": True}
+    assert writable_onroad([chain], Inputs({"Custom": True, "Override": True}, caps))
+    assert not writable_onroad([chain], Inputs({"Custom": True, "Override": False}, caps))
+    assert not writable_onroad([chain], Inputs({"Custom": False, "Override": True}, caps))
+    assert not writable_onroad([chain], Inputs({"Custom": True, "Override": True}, {"has_longitudinal_control": False}))
+
+  def test_unknown_inputs_refuse(self):
+    any_unknown = [{"type": "any", "conditions": [{"type": "not_engaged"}, OFFROAD]}]
+    assert not writable_onroad([any_unknown], Inputs())
+    assert not writable_onroad([[{"type": "any", "conditions": [_param("Missing"), OFFROAD]}]], Inputs())
+    assert not writable_onroad([[{"type": "any", "conditions": [LONG, OFFROAD]}]], Inputs())
+    assert not writable_onroad([[{"type": "any", "conditions": [{"type": "new_rule"}, OFFROAD]}]], Inputs())
+
+  def test_rivian_only_camera_lock(self):
+    chains = parked_only.RIVPILOT_PARKED_RULES["SpeedLimitMode"]
+    assert not writable_onroad(chains, Inputs(brand="rivian"))
+    assert writable_onroad(chains, Inputs(brand="toyota"))
+    assert not writable_onroad(chains, Inputs())  # brand unknown
+    assert not writable_onroad(chains, Inputs(brand="mock"))  # not recognized at start: may be a Rivian
+    assert not writable_onroad(chains, Inputs(brand=""))
+    assert not writable_onroad(parked_only.RIVPILOT_PARKED_RULES["RivPilotFollowStandard"], Inputs(brand="toyota"))
+
+  def test_not_offroad_is_writable_onroad(self):
+    assert writable_onroad([[{"type": "not", "condition": OFFROAD}]], Inputs())
+
+  def test_param_compare(self):
+    chain = [{"type": "any", "conditions": [{"type": "param_compare", "key": "N", "op": ">=", "value": 2}, OFFROAD]}]
+    assert writable_onroad([chain], Inputs({"N": 3}))
+    assert not writable_onroad([chain], Inputs({"N": 1}))
+    assert not writable_onroad([chain], Inputs({"N": None}))
+
+  def test_every_place_a_setting_appears_must_allow_it(self):
+    assert not writable_onroad([[{"type": "any", "conditions": [_param("X"), OFFROAD]}], [OFFROAD]], Inputs({"X": True}))
+
+  def test_refused_keys(self):
+    rules = {"P": [[OFFROAD]]}
+    assert refused_keys(["P", "Q"], True, rules, Inputs()) == ["P"]
+    assert refused_keys(["P", "Q"], False, rules, Inputs()) == []
+    # schema unreadable: every write is refused while onroad, none while parked
+    assert refused_keys(["P", "Q"], True, None, Inputs()) == ["P", "Q"]
+    assert refused_keys(["P", "Q"], False, None, Inputs()) == []
+
+
+class TestDeviceState(OpenpilotTestCase):
+  def test_onroad_from_is_offroad(self):
+    params = Params()
+    params.remove("IsOffroad")
+    assert device_onroad(params)
+    params.put_bool("IsOffroad", True, block=True)
+    assert not device_onroad(params)
+    params.put_bool("IsOffroad", False, block=True)
+    assert device_onroad(params)
+
+  def test_started_counts_as_onroad(self):
+    params = Params()
+    params.put_bool("IsOffroad", True, block=True)
+    assert device_onroad(params, True)
+    assert not device_onroad(params, False)
+    assert not device_onroad(params, None)
+
+  def test_unreadable_state_counts_as_onroad(self):
+    class Broken:
+      def get_bool(self, key):
+        raise OSError("params unreadable")
+    assert device_onroad(Broken())
+
+  def test_check_remote_write_with_device_inputs(self):
+    params = Params()
+    params.put_bool("IsOffroad", False, block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Mads"):
+      check_remote_write(["Mads", "LongitudinalPersonality"], params, schema_rules(), "test")
+    check_remote_write(["LongitudinalPersonality"], params, schema_rules(), "test")
+    params.put_bool("IsOffroad", True, block=True)
+    check_remote_write(["Mads"], params, schema_rules(), "test")
+
+  def test_capabilities_from_car_params(self):
+    # no CarParams: torque_allowed is False, so the torque override values stay parked-only even with override on
+    params = Params()
+    params.put_bool("IsOffroad", False, block=True)
+    params.put_bool("CustomTorqueParams", True, block=True)
+    params.put_bool("TorqueParamsOverrideEnabled", True, block=True)
+    with self.assertRaises(RemoteWriteRefused):
+      check_remote_write(["TorqueParamsOverrideFriction"], params, schema_rules(), "test")
+    inputs = parked_only.DeviceRuleInputs(params)
+    assert inputs.capability("torque_allowed") is False
+
+
+class TestCurrentCarBrand(OpenpilotTestCase):
+  def test_brand_from_this_drives_car_params(self):
+    params = Params()
+    # a previous drive's CarParamsPersistent does not count: CarParams is this drive's
+    params.put("CarParamsPersistent", car.CarParams.new_message(brand="toyota").to_bytes(), block=True)
+    with self.assertRaises(LookupError):
+      parked_only.DeviceRuleInputs(params).current_brand()
+    params.put("CarParams", car.CarParams.new_message(brand="rivian").to_bytes(), block=True)
+    assert parked_only.DeviceRuleInputs(params).current_brand() == "rivian"
+
+
+class TestBackupRestore(OpenpilotTestCase):
+  def _manager(self):
+    manager = BackupManagerSP.__new__(BackupManagerSP)
+    manager.params = Params()
+    return manager
+
+  def _config(self):
+    return {"Mads": _b64("0"), "LongitudinalPersonality": _b64("0"), "NotABackupParam": _b64("1")}
+
+  def test_restore_refused_onroad_writes_nothing(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", False, block=True)
+    with self.assertRaisesRegex(RemoteWriteRefused, "Mads"):
+      manager._apply_config(self._config())
+    assert manager.params.get("Mads") is None
+    assert manager.params.get("LongitudinalPersonality") is None
+
+  def test_restore_refused_when_state_unknown(self):
+    manager = self._manager()
+    manager.params.remove("IsOffroad")
+    with self.assertRaises(RemoteWriteRefused):
+      manager._apply_config(self._config())
+    assert manager.params.get("Mads") is None
+
+  def test_restore_offroad(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    manager._apply_config(self._config())
+    assert manager.params.get("Mads") is False
+    assert manager.params.get("LongitudinalPersonality") == 0
+
+  def test_restore_of_driving_allowed_settings_onroad(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", False, block=True)
+    manager._apply_config({"LongitudinalPersonality": _b64("2")})
+    assert manager.params.get("LongitudinalPersonality") == 2
+
+  def test_restore_stops_when_a_drive_starts(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    real_put = Params.put
+
+    def put_then_start_drive(params, key, value, block=False):
+      real_put(params, key, value, block)
+      real_put(params, "IsOffroad", False, True)
+
+    with mock.patch.object(Params, "put", put_then_start_drive):
+      with self.assertRaisesRegex(RemoteWriteRefused, "saved: LongitudinalPersonality; not saved from Mads on"):
+        manager._apply_config({"LongitudinalPersonality": _b64("2"), "Mads": _b64("0")})
+    assert manager.params.get("LongitudinalPersonality") == 2
+    assert manager.params.get("Mads") is None
+
+  def test_restore_refused_when_a_drive_starts_while_decoding(self):
+    manager = self._manager()
+    manager.params.put_bool("IsOffroad", True, block=True)
+    real_decode = backup_manager.decode_param_from_base64_encoded_string
+
+    def decode_then_start_drive(*args, **kwargs):
+      value = real_decode(*args, **kwargs)
+      manager.params.put_bool("IsOffroad", False, block=True)
+      return value
+
+    with mock.patch.object(backup_manager, "decode_param_from_base64_encoded_string", decode_then_start_drive):
+      with self.assertRaises(RemoteWriteRefused):
+        manager._apply_config({"Mads": _b64("0"), "LongitudinalPersonality": _b64("2")})
+    assert manager.params.get("Mads") is None
+    assert manager.params.get("LongitudinalPersonality") is None

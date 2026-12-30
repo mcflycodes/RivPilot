@@ -9,19 +9,14 @@ import raylib_nb as rl
 from openpilot.common.constants import CV
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
 from openpilot.selfdrive.ui.sunnypilot.onroad.developer_ui import DeveloperUiRenderer, DeveloperUiState, get_bottom_dev_ui_offset
-from openpilot.selfdrive.ui.sunnypilot.onroad.lane_centering_indicator import LaneCenteringIndicator
 from openpilot.selfdrive.ui.sunnypilot.onroad.road_name import RoadNameRenderer
-from openpilot.selfdrive.ui.sunnypilot.onroad.lateral_mode import lateral_mode
 from openpilot.selfdrive.ui.sunnypilot.onroad.rocket_fuel import RocketFuel
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_limit import SpeedLimitRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.smart_cruise_control import SmartCruiseControlRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.turn_signal import TurnSignalController
 from openpilot.selfdrive.ui.sunnypilot.onroad.circular_alerts import CircularAlertsRenderer
 from openpilot.selfdrive.ui.sunnypilot.onroad.speed_renderer import SpeedRenderer
-from openpilot.selfdrive.ui.sunnypilot.onroad.steering_mode_button import SteeringModeButton
-from openpilot.selfdrive.ui.sunnypilot.onroad.model_speed_button import (ModelSpeedButton, MODEL_OFF_COLOR, MODEL_OFF_DIM_COLOR, MODEL_ACTIVE_COLOR,
-                                                                        REFUSED_COLOR, REFUSED_LABEL, model_has_speed, model_map_warning,
-                                                                        model_map_unknown, UNKNOWN_MAP_LABEL)
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.onroad.hud_renderer import HudRenderer, UI_CONFIG, FONT_SIZES, COLORS, CRUISE_DISABLED_CHAR
 from openpilot.system.ui.lib.application import gui_app
@@ -42,11 +37,7 @@ class HudRendererSP(HudRenderer):
     self.turn_signal_controller = TurnSignalController()
     self.circular_alerts_renderer = CircularAlertsRenderer()
     self.speed_renderer = SpeedRenderer()
-    self.lane_centering_indicator = LaneCenteringIndicator()
     self._torque_bar = TorqueBar(scale=3.0, always=True)
-    self.steering_mode_button = SteeringModeButton()
-    self.model_speed_button = ModelSpeedButton()
-    self._set_speed_rect: rl.Rectangle | None = None
 
     self.pcm_cruise_speed: bool = True
     self.show_icbm_status: bool = False
@@ -65,13 +56,12 @@ class HudRendererSP(HudRenderer):
 
     super()._update_state()
     self.road_name_renderer.update()
-    lateral_mode.update()
-    self.speed_limit_renderer.update()
-    self.smart_cruise_control_renderer.update()
+    if not rivian_camera.is_rivian():
+      self.speed_limit_renderer.update()
+      self.smart_cruise_control_renderer.update()
     self.turn_signal_controller.update()
     self.circular_alerts_renderer.update()
     self.speed_renderer.update()
-    self.lane_centering_indicator.update()
 
   def _get_icbm_status(self):
     if not self.pcm_cruise_speed and ui_state.sm['carControl'].enabled:
@@ -94,7 +84,6 @@ class HudRendererSP(HudRenderer):
     y = rect.y + 45
 
     set_speed_rect = rl.Rectangle(x, y, set_speed_width, UI_CONFIG.set_speed_height)
-    self._set_speed_rect = set_speed_rect
     rl.draw_rectangle_rounded(set_speed_rect, 0.35, 10, COLORS.BLACK_TRANSLUCENT)
     rl.draw_rectangle_rounded_lines_ex(set_speed_rect, 0.35, 10, 6, COLORS.BORDER_TRANSLUCENT)
 
@@ -113,29 +102,10 @@ class HudRendererSP(HudRenderer):
         elif ui_state.status == UIStatus.OVERRIDE:
           max_color = COLORS.OVERRIDE
 
-    # "Use Legacy (Chill) Speed Control" on: light blue set speed, over the Speed Limit Assist green (MAX keeps that)
-    if self.model_speed_button.visible() and not self.model_speed_button.model_on:
-      set_speed_color = MODEL_OFF_COLOR if self.is_cruise_set else MODEL_OFF_DIM_COLOR
-    # RivPilot combined speed control: amber while the model has the speed; red and NO MAP while the model asked to
-    # slow or stop and the map gate refused it (the driver makes any real stop)
-    refused = False
-    map_unknown = False
-    if self.is_cruise_set and self.model_speed_button.visible() and self.model_speed_button.model_on:
-      received = ui_state.received_since_started("longitudinalPlanSP")
-      engaged = ui_state.status == UIStatus.ENGAGED
-      if model_map_warning(ui_state.sm, received, engaged):
-        set_speed_color = REFUSED_COLOR
-        refused = True
-      elif model_map_unknown(ui_state.sm, received, engaged):
-        map_unknown = True
-        set_speed_color = MODEL_ACTIVE_COLOR
-      elif model_has_speed(ui_state.sm, received, engaged):
-        set_speed_color = MODEL_ACTIVE_COLOR
-
     max_str_size = 60 if self.show_icbm_status else 40
     max_str_y = 15 if self.show_icbm_status else 27
 
-    max_text = REFUSED_LABEL if refused else UNKNOWN_MAP_LABEL if map_unknown else str(round(self.speed_cluster)) if self.show_icbm_status else tr("MAX")
+    max_text = str(round(self.speed_cluster)) if self.show_icbm_status else tr("MAX")
     max_text_width = measure_text_cached(self._font_semi_bold, max_text, max_str_size).x
     rl.draw_text_ex(
       self._font_semi_bold,
@@ -157,21 +127,11 @@ class HudRendererSP(HudRenderer):
       set_speed_color,
     )
 
-  def user_interacting(self) -> bool:
-    # the road view skips its own tap action (the sidebar) while the steering-mode wheel or the MAX box is pressed
-    return ((self.steering_mode_button.visible() and self.steering_mode_button.is_pressed) or
-            (self.model_speed_button.visible() and self.model_speed_button.is_pressed))
-
   def _draw_current_speed(self, rect: rl.Rectangle) -> None:
     self.speed_renderer.render(rect)
 
   def _render(self, rect: rl.Rectangle) -> None:
-    self._set_speed_rect = None
     super()._render(rect)
-
-    # the MAX box doubles as the "Use Legacy (Chill) Speed Control" switch while it is on screen
-    if self._set_speed_rect is not None and self.model_speed_button.visible():
-      self.model_speed_button.render(self._set_speed_rect)
 
     if ui_state.torque_bar:
       torque_rect = rect
@@ -180,13 +140,12 @@ class HudRendererSP(HudRenderer):
       self._torque_bar.render(torque_rect)
 
     self.developer_ui.render(rect)
-    self.lane_centering_indicator.render(rect)
     self.road_name_renderer.render(rect)
-    self.speed_limit_renderer.render(rect)
-    self.smart_cruise_control_renderer.render(rect)
+    if not rivian_camera.is_rivian():
+      self.speed_limit_renderer.render(rect)
+      self.smart_cruise_control_renderer.render(rect)
+    else:
+      rivian_camera.draw_camera_limit(rect, self._font_bold)
     self.turn_signal_controller.render(rect)
     self.circular_alerts_renderer.render(rect)
     self.rocket_fuel.render(rect, ui_state.sm)
-
-    if self.steering_mode_button.visible():
-      self.steering_mode_button.render(self.steering_mode_button.place(rect))

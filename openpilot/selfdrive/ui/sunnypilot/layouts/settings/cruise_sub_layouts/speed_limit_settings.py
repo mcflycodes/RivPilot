@@ -8,24 +8,24 @@ from collections.abc import Callable
 from enum import IntEnum
 
 import raylib_nb as rl
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.ui.sunnypilot.layouts.settings.cruise_sub_layouts.speed_limit_policy import SpeedLimitPolicyLayout
+from openpilot.selfdrive.ui.sunnypilot import rivian_camera
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import OffsetType as SpeedLimitOffsetType
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.sunnypilot.selfdrive.controls.lib.personality import SPEED_OFFSET_PERCENT, personality_index
 from openpilot.system.ui.sunnypilot.widgets import get_highlighted_description
-from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, option_item_sp, simple_button_item_sp, toggle_item_sp, LineSeparatorSP
+from openpilot.system.ui.sunnypilot.widgets.list_view import multiple_button_item_sp, option_item_sp, simple_button_item_sp, LineSeparatorSP
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.network import NavButton
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
 SPEED_LIMIT_MODE_BUTTONS = [tr("Off"), tr("Info"), tr("Warning"), tr("Assist")]
 SPEED_LIMIT_OFFSET_TYPE_BUTTONS = [tr("None"), tr("Fixed"), tr("%")]
-SET_SPEED_CEILING_BUTTONS = [tr("Always"), tr("Highways"), tr("Never")]
 
 SPEED_LIMIT_MODE_DESCRIPTIONS = [
-  tr("Off: Disables Speed Limit Assist; no speed-limit cap."),
+  tr("Off: Disables the Speed Limit functions."),
   tr("Information: Displays the current road's speed limit."),
   tr("Warning: Provides a warning when exceeding the current road's speed limit."),
   tr("Assist: Adjusts the vehicle's cruise speed based on the current road's speed limit when operating the +/- buttons."),
@@ -58,7 +58,7 @@ class SpeedLimitSettingsLayout(Widget):
 
   def _initialize_items(self):
     self._speed_limit_mode = multiple_button_item_sp(
-      title=lambda: tr("Speed Limit Assist"),
+      title=lambda: tr("Speed Limit"),
       description=self._get_mode_description,
       buttons=SPEED_LIMIT_MODE_BUTTONS,
       param="SpeedLimitMode",
@@ -88,55 +88,24 @@ class SpeedLimitSettingsLayout(Widget):
       label_callback=self._get_offset_label,
     )
 
-    self._personality_offset = toggle_item_sp(
-      title=lambda: tr("Driving Profile Speed Offset"),
-      description=lambda: tr("With percent offsets: Aggressive +15%, Standard +8%, Relaxed 0%. " +
-                             "Off uses your configured offset. Existing speed-limit qualification still applies. " +
-                             "In every offset mode it also scales speed recovery's catch-up by profile; off, all use full catch-up."),
-      param="RivPilotPersonalitySpeedOffset",
-    )
-
-    self._loss_chime = toggle_item_sp(
-      title=lambda: tr("Speed Limit Data Loss Chime"),
-      description=lambda: tr("Play a gentle chime when speed limit data is lost. The holding-speed alert always appears."),
-      param="SpeedLimitAssistLossChime",
-    )
-
-    self._sign_confirmed_raise = toggle_item_sp(
-      title=lambda: tr("Sign-Confirmed Raise"),
-      description=lambda: tr("No effect while Set Speed Ceiling is Always. With Highways or Never: " +
-                             "Assist may exceed your set speed, up to the limit plus offset, once the map limit and a fresh " +
-                             "camera sign read exactly the same value. It holds up to 5 mi (8 km) on the same road while the " +
-                             "camera shows no sign. Back to your set speed on a different reading, a camera fault, a limit or " +
-                             "road change, Resume or disengagement. Change while parked."),
-      param="SpeedLimitSignConfirmedRaise",
-    )
-
-    self._set_speed_ceiling = multiple_button_item_sp(
-      title=lambda: tr("Set Speed Ceiling"),
-      description=lambda: tr("Whether Speed Limit Assist may go above your set speed. Always: never above it (default). " +
-                             "Highways: the set speed caps at limits of 65 mph (105 km/h) and above; below that Assist may go " +
-                             "to the limit plus offset. Never: limit plus offset, whatever the set speed. With Sign-Confirmed Raise on, " +
-                             "going above also needs a sign confirmation: the camera and the map agreed, held up to 5 mi (8 km) " +
-                             "while the camera shows no sign. Change while parked."),
-      buttons=SET_SPEED_CEILING_BUTTONS,
-      param="RivPilotSetSpeedCeiling",
-      button_width=380,
-    )
-
     items = [
       self._speed_limit_mode,
       LineSeparatorSP(40),
       self._source_button,
       LineSeparatorSP(40),
       self._speed_limit_offset_type,
-      self._speed_limit_value_offset,
-      self._personality_offset,
-      self._loss_chime,
-      self._sign_confirmed_raise,
-      self._set_speed_ceiling,
+      self._speed_limit_value_offset
     ]
-    return items
+    self._generic_items = items
+    self._camera_mode = simple_button_item_sp(lambda: tr("Camera limit") + " · " + rivian_camera.label(False),
+                                             callback=lambda: rivian_camera.cycle(False), enabled=ui_state.is_offroad, button_width=1000)
+    self._camera_mode.set_description(rivian_camera.MODE_HELP)
+    self._camera_items = [
+      self._camera_mode,
+      simple_button_item_sp(lambda: tr("Limit offset") + " · " + rivian_camera.label(True),
+                            callback=lambda: rivian_camera.cycle(True), enabled=ui_state.is_offroad, button_width=1000),
+    ]
+    return items + self._camera_items
 
   def _set_current_panel(self, panel: PanelType):
     self._current_panel = panel
@@ -149,14 +118,7 @@ class SpeedLimitSettingsLayout(Widget):
 
   @staticmethod
   def _get_offset_description():
-    description = get_highlighted_description(ui_state.params, "SpeedLimitOffsetType", SPEED_LIMIT_OFFSET_DESCRIPTIONS)
-    if (ui_state.params.get_bool("RivPilotPersonalitySpeedOffset") and
-        ui_state.params.get("SpeedLimitOffsetType", return_default=True) == int(SpeedLimitOffsetType.percentage)):
-      personality = (ui_state.sm["selfdriveState"].personality if ui_state.sm.seen["selfdriveState"]
-                     else ui_state.params.get("LongitudinalPersonality", return_default=True))
-      offset = SPEED_OFFSET_PERCENT.get(personality_index(personality), 0)
-      description += tr(" Active profile offset: ") + f"+{offset}%"
-    return description
+    return get_highlighted_description(ui_state.params, "SpeedLimitOffsetType", SPEED_LIMIT_OFFSET_DESCRIPTIONS)
 
   @staticmethod
   def _get_offset_label(value):
@@ -172,8 +134,16 @@ class SpeedLimitSettingsLayout(Widget):
   def _update_state(self):
     super()._update_state()
 
-    speed_limit_mode_param = ui_state.params.get("SpeedLimitMode", return_default=True)
-    if ui_state.CP is not None and ui_state.CP_SP is not None:
+    camera = rivian_camera.is_rivian()
+    for item in self._generic_items:
+      item.set_visible(not camera)
+    for item in self._camera_items:
+      item.set_visible(camera)
+    if camera:
+      self._current_panel = PanelType.SETTINGS
+      return
+
+    if ui_state.CP is not None and ui_state.CP_SP is not None and is_car_recognized(ui_state.CP.brand):
       brand = ui_state.CP.brand
       has_long = ui_state.has_longitudinal_control
       has_icbm = ui_state.has_icbm
@@ -181,13 +151,14 @@ class SpeedLimitSettingsLayout(Widget):
       """
           Speed Limit Assist is available when:
           - has_long or has_icbm, and
-          - is not a release branch or not a disallowed brand
+          - is not a release branch or not a disallowed brand, and
+          - is not always disallwed
       """
       sla_disallow_in_release = brand == "tesla" and ui_state.is_sp_release
-      # device-patch sla-rivian: match helpers.py; Rivian can select Assist.
-      sla_available = (has_long or has_icbm) and not sla_disallow_in_release
+      sla_always_disallow = brand == "rivian"
+      sla_available = (has_long or has_icbm) and not sla_disallow_in_release and not sla_always_disallow
 
-      if not sla_available and speed_limit_mode_param == int(SpeedLimitMode.assist):
+      if not sla_available and ui_state.params.get("SpeedLimitMode", return_default=True) == int(SpeedLimitMode.assist):
         ui_state.params.put("SpeedLimitMode", int(SpeedLimitMode.warning))
 
     else:
@@ -202,7 +173,6 @@ class SpeedLimitSettingsLayout(Widget):
     else:
       self._speed_limit_mode.action_item.set_enabled_buttons(None)
 
-    self._set_speed_ceiling.action_item.set_enabled(ui_state.is_offroad())  # like sunnylink: only while parked
     offset_type = ui_state.params.get("SpeedLimitOffsetType", return_default=True)
     self._speed_limit_value_offset.set_visible(offset_type != int(SpeedLimitOffsetType.off))
 
@@ -221,6 +191,7 @@ class SpeedLimitSettingsLayout(Widget):
     self._current_panel = PanelType.SETTINGS
     self._scroller.show_event()
     self._speed_limit_mode.show_description(True)
+    self._camera_mode.show_description(True)
 
   def hide_event(self):
     self._current_panel = PanelType.SETTINGS

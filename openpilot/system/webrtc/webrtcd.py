@@ -16,8 +16,6 @@ from typing import Any
 
 from openpilot.system.webrtc.device.bitrate import LivestreamBitrateController
 from openpilot.system.webrtc.device.messaging import CerealIncomingMessageProxy, CerealOutgoingMessageProxy, DynamicPubMaster
-from openpilot.system.webrtc.device.opview import (OpviewOutgoingMessageProxy, avoid_keyframe_request_deadlock,  # noqa: F401
-                                                   cors_origin_allowed, incoming_services, opview_enabled)
 from openpilot.system.webrtc.helpers import StreamRequestBody
 from openpilot.system.webrtc.schema import generate_field
 from openpilot.common.params import Params
@@ -52,11 +50,7 @@ class StreamSession:
 
     self.identifier = str(uuid.uuid4())
     self.params = Params()
-    # opview viewers sit on the local network for the whole drive, so no session cap, and nothing they send is published
-    self.opview = opview_enabled(self.params)
-    self.session_timeout = None if self.opview else SESSION_TIMEOUT_SECONDS
-    bridge_services_in = incoming_services(body.bridge_services_in, self.opview)
-    self.is_body = "testJoystick" in bridge_services_in
+    self.is_body = "testJoystick" in body.bridge_services_in
 
     builder = WebRTCAnswerBuilder(body.sdp, bind_address=_default_route_ip())
 
@@ -74,15 +68,12 @@ class StreamSession:
     # start proxies
     self.raw = body.raw
     self.incoming_bridge: CerealIncomingMessageProxy | None = None
-    self.incoming_bridge_services = bridge_services_in
+    self.incoming_bridge_services = body.bridge_services_in
     self.outgoing_bridge: CerealOutgoingMessageProxy | None = None
-    if len(bridge_services_in) > 0:
+    if len(body.bridge_services_in) > 0:
       self.incoming_bridge = CerealIncomingMessageProxy(self.shared_pub_master)
     if len(body.bridge_services_out) > 0:
-      if self.opview and not self.raw:
-        self.outgoing_bridge = OpviewOutgoingMessageProxy(body.bridge_services_out, self.video_enabled)
-      else:
-        self.outgoing_bridge = CerealOutgoingMessageProxy(body.bridge_services_out, self.video_enabled, self.raw)
+      self.outgoing_bridge = CerealOutgoingMessageProxy(body.bridge_services_out, self.video_enabled, self.raw)
 
     # async tasks helpers
     self.run_task: asyncio.Task | None = None
@@ -160,9 +151,9 @@ class StreamSession:
 
   async def run_normal_session(self):
     try:
-      await asyncio.wait_for(self.stream.wait_for_disconnection(), timeout=self.session_timeout)
+      await asyncio.wait_for(self.stream.wait_for_disconnection(), timeout=SESSION_TIMEOUT_SECONDS)
     except TimeoutError:
-      self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, self.session_timeout)
+      self.logger.warning("Stream session (%s) timed out after %d s", self.identifier, SESSION_TIMEOUT_SECONDS)
       try:
         self.stream.get_messaging_channel().send(json.dumps({"type": "disconnect", "data": "Session timed out"}))
       except Exception:
@@ -228,7 +219,7 @@ class ServerState:
     self.teardown: asyncio.TimerHandle | None = None
 
 
-def schedule_teardown(state: ServerState):
+def schedule_teardown(state: ServerState, delay: float = 5.0):
   if state.teardown is not None:
     state.teardown.cancel()
 
@@ -236,8 +227,8 @@ def schedule_teardown(state: ServerState):
     if not state.streams:
       Params().put_bool("IsLiveStreaming", False)
 
-  # if nothing connects for 5 seconds, tear down livestreaming processes
-  state.teardown = asyncio.get_running_loop().call_later(5.0, clear)
+  # if nothing connects for a while, tear down livestreaming processes
+  state.teardown = asyncio.get_running_loop().call_later(delay, clear)
 
 
 def _json_response(obj: Any, status: int = 200) -> tuple[int, bytes, str]:
@@ -347,23 +338,9 @@ class WebrtcdHandler(BaseHTTPRequestHandler):
     "/notify": ("POST",),
   }
 
-  def _send_cors_headers(self) -> None:
-    origin = self.headers.get("Origin")
-    if not cors_origin_allowed(origin):
-      return
-    self.send_header("Access-Control-Allow-Origin", origin)
-    self.send_header("Vary", "Origin")
-    self.send_header("Access-Control-Allow-Methods", "GET, HEAD, POST, OPTIONS")
-    self.send_header("Access-Control-Allow-Headers", "Content-Type")
-    # Chrome's Private/Local Network Access: an HTTPS page reaching this device on the LAN
-    if self.headers.get("Access-Control-Request-Private-Network") == "true":
-      self.send_header("Access-Control-Allow-Private-Network", "true")
-    self.send_header("Access-Control-Max-Age", "600")
-
   def _send(self, status: int, body: bytes, content_type: str) -> None:
     self.send_response(status)
     self.send_header("Content-Type", content_type)
-    self._send_cors_headers()
     self.send_header("Content-Length", str(len(body)))
     self.end_headers()
     if self.command != "HEAD":
@@ -424,11 +401,7 @@ class WebrtcdHandler(BaseHTTPRequestHandler):
     self._dispatch_request()
 
   def do_OPTIONS(self) -> None:
-    # CORS preflight: the browser asks before POSTing JSON to /stream (opview web client)
-    if urlparse(self.path).path in self._routes:
-      self._send(204, b"", "text/plain; charset=utf-8")
-    else:
-      self._dispatch_request()
+    self._dispatch_request()
 
   def log_message(self, format: str, *args: object) -> None:  # noqa: A002  # stdlib override
     # silence default access logging; errors are logged explicitly in _dispatch_request
@@ -467,6 +440,8 @@ def webrtcd_thread(host: str, port: int):
   loop = asyncio.new_event_loop()
   asyncio.set_event_loop(loop)
   state = ServerState()
+  # athenad asks for a stream right after we're up, but the request can die with its athena session
+  loop.call_soon(schedule_teardown, state, 30.0)
 
   server = WebrtcdHTTPServer((host, port), WebrtcdHandler)
   server.state = state
@@ -498,16 +473,11 @@ def webrtcd_thread(host: str, port: int):
 
 def main():
   parser = argparse.ArgumentParser(description="WebRTC daemon")
-  parser.add_argument("--host", type=str, default=None, help="Host to listen on")
+  parser.add_argument("--host", type=str, default="127.0.0.1", help="Host to listen on")
   parser.add_argument("--port", type=int, default=5001, help="Port to listen on")
   args = parser.parse_args()
 
-  # opview connects from another device on the local network
-  opview = opview_enabled(Params())
-  host = args.host or ("0.0.0.0" if opview else "127.0.0.1")
-  if opview:
-    avoid_keyframe_request_deadlock()
-  webrtcd_thread(host, args.port)
+  webrtcd_thread(args.host, args.port)
 
 
 if __name__=="__main__":
