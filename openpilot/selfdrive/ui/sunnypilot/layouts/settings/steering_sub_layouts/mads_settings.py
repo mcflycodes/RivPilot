@@ -46,7 +46,7 @@ STAGED_STALK_DESC = (
   + "<br>"
   + tr("In cruise only below 4.5 mph, second down keeps the hold and alerts once. Use the accelerator to pull away.")
   + "<br>"
-  + tr("Gear shifts produce no staged stalk alert.")
+  + tr("Gear shifts produce no stalk engagement alert.")
 )
 
 
@@ -70,7 +70,7 @@ class MadsSettingsLayout(Widget):
       param="MadsUnifiedEngagementMode"
     )
     self._staged_stalk_toggle = toggle_item_sp(
-      title=lambda: tr("Rivian Staged Stalk Engagement"),
+      title=lambda: tr("Rivian Stalk Engagement"),
       description=STAGED_STALK_DESC,
       param="RivianStagedStalkEngagement",
     )
@@ -186,7 +186,7 @@ class MadsSettingsLayout(Widget):
 
       staged = self._staged_stalk_enabled()
       self._unified_engagement_toggle.action_item.set_enabled(not staged)
-      self._unified_engagement_toggle.set_description(tr("Overridden by Rivian Staged Stalk Engagement.") if staged else MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC)
+      self._unified_engagement_toggle.set_description(tr("Overridden by Rivian Stalk Engagement.") if staged else MADS_UNIFIED_ENGAGEMENT_MODE_BASE_DESC)
 
       self._steering_mode.action_item.set_enabled(True)
       self._steering_mode.action_item.set_enabled_buttons(None)

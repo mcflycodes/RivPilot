@@ -21,7 +21,7 @@ from openpilot.common.version import get_build_metadata
 from openpilot.common.software_info import put_installed_info
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_migration
+from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, migrate_staged_stalk_default, run_migration
 
 
 def manager_init() -> None:
@@ -67,6 +67,7 @@ def manager_init() -> None:
     default_value = params.get_default_value(k)
     if default_value is not None and params.get(k) is None:
       params.put(k, default_value, block=True)
+  migrate_staged_stalk_default(params)
 
   # Create folders needed for msgq
   try:

@@ -129,6 +129,22 @@ To look at the package first, leave out `publish_release`. The run then keeps it
 `rivpilot-1.0-build-17-<run-id>-<attempt>`. Publish that exact package as a maintainer, below, or dispatch again with
 `publish_release=true`, which builds a new one.
 
+### Prepare WireGuard updates
+
+Before cutting an official release, dispatch **Actions → Bump WireGuard binaries**
+on `main`. Leave the two tag inputs blank for the latest upstream releases, or
+supply explicit tags. The workflow builds and verifies the checksums, licenses,
+and executable format. If the bundle changed, it pushes a
+`chore-wireguard-bump-...` branch and puts a compare link in the run summary.
+If the bundle is current, the run exits without pushing.
+
+Open the PR from that link or run `gh pr create` with your own GitHub account.
+The user-opened PR starts the normal pull request CI using the existing
+repository Actions settings. The coordinator routes the PR through independent
+review and the required CI gates. After it merges, verify `main` is green before
+building the official release. Releases package the reviewed Git blobs. Build
+WireGuard only on a maintainer host or in the manual bump workflow.
+
 ### What publishing does
 
 [publish-release.sh](../tools/rivpilot/publish-release.sh) does the publishing. Before it contacts GitHub, it checks that:

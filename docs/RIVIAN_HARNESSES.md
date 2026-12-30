@@ -1,5 +1,9 @@
 # Rivian Gen 1 harnesses
 
+We **highly recommend the [XNOR Extreme Dev Kit](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit)** for full compatibility with RivPilot on 2022–2024 Gen 1 R1T and R1S. One box provides steering angle control and all the features of XNOR's Longitudinal Upgrade, so it matches the **angle and longitudinal kit** setup below that Rivian stalk engagement and RivPilot speed control need. It connects to a comma four or comma 3X over a single USB-C cable, and stays compatible with torque control. The package includes the car harness, the integrated harness box, a fuse tap for power and an OBD-C extension cable (about 8 ft / 2.5 m).
+
+XNOR sells it as a development and research kit, not certified automotive safety equipment. See the [product page](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit) for its intended use and terms, and XNOR's [Rivian guide](https://wiki.xnor.shop/docs/rivian) and [installation guide](https://wiki.xnor.shop/docs/rivian/installation) for fitting a harness. The [hardware table](../README.md#steering-and-speed-control-setups-detected-automatically) in the README compares the setups.
+
 Supported Gen 1 angle harnesses can steer independently of cruise with sunnypilot MADS enabled. A combined harness requires fresh radar for engagement and positive acceleration. If tracks expire during an engagement, braking remains available until disengagement.
 
 Owners who previously set an angle minimum speed or forced torque should expect a change. Those settings are no longer applied. Angle steering can operate at low speed and standstill. Driver override and EPAS readiness determine automatic torque fallback and recovery.
@@ -41,7 +45,9 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 MADS off contributes zero bits. Torque owners retain sunnypilot’s limited settings. The angle configuration uses neither RivianEnhancedMads nor MadsMinEngageSpeed. The gear-selector filter still rejects a new steering gesture at low speed.
 
-**Rivian Staged Stalk Engagement** is off by default. With the angle harness, RivPilot longitudinal control and MADS enabled, turn it on while parked under **Customize MADS**. It overrides Unified Engagement Mode on the next drive.
+**Rivian Stalk Engagement** is on by default from Build 18. It takes effect with the angle harness, RivPilot longitudinal control and MADS enabled, and overrides Unified Engagement Mode. To turn it off or back on, park and use **Settings → Steering → Customize MADS** on larger screens. The comma four screen has no row for it, so use **Sunnylink → Steering → MADS Settings**. Changes apply on the next drive.
+
+The first start of Build 18 turns stalk engagement on once, even if it was off in Build 17, and it takes effect on the next drive. After that your choice is saved. If you turn it off, it stays off. If you boot Build 17 again and then return to Build 18, it turns on once more.
 
 | Detent | Result |
 | --- | --- |
@@ -52,23 +58,23 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 
 First down requires 0.25 seconds of contiguous neutral after another detent. Second down can re-arm after one checked neutral frame, including a pull through first down. Easing back or releasing from second down keeps steering on. Adding steering to running cruise keeps its set speed. If the ACM takes more than 0.5 seconds to accept second down, RivPilot displays a refusal and cancels any late ACC response while preserving steering already active.
 
-A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. With cruise and steering already on at a stop, a tap keeps the hold. Hold second down until the truck starts to move. The resume request begins after about **0.5 seconds**. In cruise only below the floor, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no staged stalk alert.
+A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. With cruise and steering already on at a stop, a tap keeps the hold. Hold second down until the truck starts to move. The resume request begins after about **0.5 seconds**. In cruise only below the floor, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no stalk engagement alert.
 
 In **Pause** brake mode, engaging cruise within about 60 ms of brake release can rarely leave steering paused. Full up or first down clears the pause. The default **Remain Active** mode is unaffected.
 
 ### Turning RivPilot off with angle steering and MADS
 
-Pull the stalk up to the second detent to turn off both cruise and steering, even during a lane change, brake pause or stop. With staged mode off, the first up detent also cancels while engaged. The display says **RivPilot Off**.
+Pull the stalk up to the second detent to turn off both cruise and steering, even during a lane change, brake pause or stop. With stalk engagement off, the first up detent also cancels while engaged. The display says **RivPilot Off**.
 
-Braking ends cruise in either mode. The configured brake setting applies to steering that was already engaged. Staged mode requires the brake released before a new steering request.
+Braking ends cruise in either mode. The configured brake setting applies to steering that was already engaged. Rivian stalk engagement requires the brake released before a new steering request.
 
-After canceling, leave the stalk centered for **0.75 seconds** before tapping up for steering alone. In staged mode the same pause applies before first down. Another detent restarts the wait, and missing stalk frames interrupt the neutral interval.
+After canceling, leave the stalk centered for **0.75 seconds** before tapping up for steering alone. With stalk engagement on, the same pause applies before first down. Another detent restarts the wait, and missing stalk frames interrupt the neutral interval.
 
 With both off, tap up lightly in Drive at or above 5 mph and release in under one second for steering alone. A full pull up never engages steering. Below 5 mph, pressing down with cruise off leaves steering unchanged.
 
 Shifting out of Drive at a stop silently pauses steering-only assistance. Returning to Drive can resume it once Panda confirms permission and other engagement conditions allow. To keep steering off, click up before shifting. The brake setting still controls what happens when you press the pedal.
 
-The controller stops requesting steering on cancellation. In staged mode Panda grants lateral permission on an admitted first up or second down detent. With staged mode off, ACC engagement or a light up detent without cruise can grant permission. Panda clears unused lateral permission after three disengaged heartbeat checks. RivPilot waits for the up tap to return to neutral so moving through the first up detent cannot engage steering on a full pull.
+The controller stops requesting steering on cancellation. With stalk engagement on, Panda grants lateral permission on an admitted first up or second down detent. With stalk engagement off, ACC engagement or a light up detent without cruise can grant permission. Panda clears unused lateral permission after three disengaged heartbeat checks. RivPilot waits for the up tap to return to neutral so moving through the first up detent cannot engage steering on a full pull.
 
 A refused command indicating lost permission, invalid checked bus or speed disagreement interrupts steering. After physical full-up cancel, Panda still refuses steering immediately. For up to 25 ms the host ignores only steering refusal echoes from frames already in flight. A missing or restarted Panda also ends engagement. Two consecutive new reports denying the permission in use end control with ACC on or off. Pause release requires an engaged MADS heartbeat and fresh permission. Monitoring remains engaged during pauses, including when no actuation is requested.
 
@@ -84,7 +90,7 @@ A missing physical stalk message produces no relay. Only the set-speed and resum
 
 ## Sources and test correspondence
 
-Staged stalk coverage uses simulated Rivian CAN and compiled Panda safety in the staged MADS and Rivian safety tests. Vehicle road validation is pending. Include the staged standstill gestures and brake-release timing in Pause mode in the road checklist.
+The MADS and Rivian safety tests cover stalk engagement using simulated Rivian CAN and compiled Panda safety. The owner has also road-tested stalk engagement on a Gen 1 R1T with the angle harness and longitudinal kit, using a pre-release trial build. It has not been road-validated on other models or setups. Include the standstill gestures and brake-release timing in Pause mode in the road checklist.
 
 * [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc), mcflycodes. Adapted the Rivian harness, stalk, synthetic simulation and safety mode to [sunnypilot opendbc bce48b3348](https://github.com/sunnypilot/opendbc/tree/bce48b3348). The existing DBCs already provide the required harness signals.
 * [AdventurePilot e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/tree/e056f4d3a5/opendbc_repo/opendbc). The split between stock and sunnypilot params and synthetic hardware matrix draw on rawsignal's car/rivian/interface.py and tests/test_harness_configs.py. Button and set-speed scenarios draw on Geomglot's sunnypilot/car/rivian/tests/test_cruise_set_speed.py. Torque timing stays with sunnypilot. No donor engagement policy, recordings or tuning tables were imported.
