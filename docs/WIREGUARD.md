@@ -90,8 +90,9 @@ When the daemon creates a missing directory itself, it requests `0755` subject
 to umask, and it creates the socket with umask `077`. Use root or `sudo` to
 operate root-owned sockets with `wg`.
 
-From a second shell, use `./wg show '<IFNAME>'` as root to check the peer
-handshake and test access to the intended destination. Stop the script with
+From a second shell, send test traffic through the tunnel. A new tunnel has no
+handshake until traffic is sent. Check it as root with `/data/wireguard/wg show '<IFNAME>'`.
+Optional `PersistentKeepalive` can keep a NAT mapping open for a peer behind NAT. Stop the script with
 Ctrl+C and verify the interface goes away. Complete this start and stop test
 before setting up any startup service.
 
