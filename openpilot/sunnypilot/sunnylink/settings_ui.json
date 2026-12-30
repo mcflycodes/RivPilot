@@ -126,7 +126,7 @@
                   "key": "RivianStagedStalkEngagement",
                   "widget": "toggle",
                   "title": "Rivian Staged Stalk Engagement",
-                  "description": "Takes effect on the next drive and overrides Unified Engagement Mode. Click up once (under 1 second) for steering. Full up turns everything off. Center for 0.75 seconds after canceling. Center for 0.25 seconds before first down, then release to select cruise only. Second down selects cruise and steering from about 4.5 mph (2 m/s). Below that, it alerts, keeps the current mode and leaves ACC hold on. Hold an admitted second down for 0.5 seconds to resume.",
+                  "description": "Takes effect on the next drive and overrides Unified Engagement Mode. Click up once (under 1 second) for steering. Full up turns everything off. Center for 0.75 seconds after canceling. Center for 0.25 seconds before first down, then release to select cruise only. Second down adds steering from about 4.5 mph (2 m/s). With steering already on at a stop, tap second down to keep the hold or hold for 0.5 seconds to resume. In cruise only below 4.5 mph, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no staged stalk alert.",
                   "enablement": [
                     {
                       "type": "offroad_only"

@@ -40,9 +40,13 @@ STAGED_STALK_DESC = (
   + "<br>"
   + tr("Center for 0.25 seconds before first down, then release to select cruise only.")
   + "<br>"
-  + tr("Second down selects cruise and steering from 4.5 mph (2 m/s). Hold for 0.5 seconds to resume when admitted.")
+  + tr("Second down adds steering from about 4.5 mph (2 m/s).")
   + "<br>"
-  + tr("Below 4.5 mph, second down alerts, keeps the current mode and leaves ACC hold on.")
+  + tr("With steering already on at a stop, tap second down to keep the hold or hold for 0.5 seconds to resume.")
+  + "<br>"
+  + tr("In cruise only below 4.5 mph, second down keeps the hold and alerts once. Use the accelerator to pull away.")
+  + "<br>"
+  + tr("Gear shifts produce no staged stalk alert.")
 )
 
 

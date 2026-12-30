@@ -52,7 +52,9 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 
 First down requires 0.25 seconds of contiguous neutral after another detent. Second down can re-arm after one checked neutral frame, including a pull through first down. Easing back or releasing from second down keeps steering on. Adding steering to running cruise keeps its set speed. If the ACM takes more than 0.5 seconds to accept second down, RivPilot displays a refusal and cancels any late ACC response while preserving steering already active.
 
-A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. Below that speed it displays a refusal once and keeps the current mode. A tap or hold begun below the floor leaves an existing ACC hold in place. If the pull was admitted while moving, holding for 0.5 seconds can resume an eligible saved speed, including when the truck stops during that pull. You can release the stalk immediately after the hold threshold.
+A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. With cruise and steering already on at a stop, a tap keeps the hold and holding for **0.5 seconds** resumes. You can release the stalk at that threshold. In cruise only below the floor, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no staged stalk alert.
+
+In **Pause** brake mode, engaging cruise within about 60 ms of brake release can rarely leave steering paused. Full up or first down clears the pause. The default **Remain Active** mode is unaffected.
 
 ### Turning RivPilot off with angle steering and MADS
 
@@ -82,7 +84,7 @@ A missing physical stalk message produces no relay. Only the set-speed and resum
 
 ## Sources and test correspondence
 
-Staged stalk coverage uses simulated Rivian CAN and compiled Panda safety in the staged MADS and Rivian safety tests. Vehicle road validation is pending.
+Staged stalk coverage uses simulated Rivian CAN and compiled Panda safety in the staged MADS and Rivian safety tests. Vehicle road validation is pending. Include the staged standstill gestures and brake-release timing in Pause mode in the road checklist.
 
 * [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc), mcflycodes. Adapted the Rivian harness, stalk, synthetic simulation and safety mode to [sunnypilot opendbc bce48b3348](https://github.com/sunnypilot/opendbc/tree/bce48b3348). The existing DBCs already provide the required harness signals.
 * [AdventurePilot e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/tree/e056f4d3a5/opendbc_repo/opendbc). The split between stock and sunnypilot params and synthetic hardware matrix draw on rawsignal's car/rivian/interface.py and tests/test_harness_configs.py. Button and set-speed scenarios draw on Geomglot's sunnypilot/car/rivian/tests/test_cruise_set_speed.py. Torque timing stays with sunnypilot. No donor engagement policy, recordings or tuning tables were imported.

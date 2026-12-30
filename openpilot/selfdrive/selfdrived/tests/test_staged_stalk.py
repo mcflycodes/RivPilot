@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from opendbc.car import structs
+from opendbc.car import DT_CTRL, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian import stalk
 from opendbc.car.rivian.lateral_grant import DOWN_NEUTRAL_REARM_NS, REARM_NEUTRAL_NS, UP_CLICK_WINDOW_NS
@@ -546,8 +546,32 @@ class TestStagedStalk(unittest.TestCase):
           not_ready |= t.car_state.carNotReady
           self.assertEqual(r.mode(), (False, False))
           self.assertFalse(t.acc or r.eac_enabled())
-        expected_alert = fault in ("noEntry", "radar", "acm", "lowSpeed") or request == 4
+        expected_alert = fault in ("noEntry", "radar", "acm", "lowSpeed")
         self.assertEqual(not_ready, expected_alert)
+
+  def test_gear_selection_into_drive_stays_idle_and_quiet(self):
+    for gear in (1, 2, 3):
+      with self.subTest(gear=gear):
+        r = StagedRig()
+        t = r.truck
+        t.speed = 0
+        t.gear = t.gear_request = gear
+        r.step()
+        t.gear_request = 4
+        for drive, speed, request in ((False, 0, 3), (False, 0, 4), (True, 0, 4), (True, 10, 4), (True, 10, 4)):
+          if drive:
+            t.gear = 4
+          t.speed = speed
+          r.step(request)
+          self.assertTrue(t.CS.stalk_gear_operation)
+          self.assertIsNotNone(t.sent_values("VDM_AdasSts", 2))
+          self.assertEqual(r.relay, 0)
+          self.assertEqual(r.mode(), (False, False))
+          self.assertFalse(t.acc or t.car_state.carNotReady or r.events.has(E.controlsMismatch))
+          self.assertNotIn("Car Not Ready", r.alert_reasons)
+          self.assertEqual(t.refused, [])
+        r.step()
+        self.assertFalse(t.CS.stalk_gear_operation)
 
   def test_brake_modes(self):
     for start, mode, stock_cancel in itertools.product((1, 2, 3), range(3), (False, True)):
@@ -611,20 +635,20 @@ class TestStagedStalk(unittest.TestCase):
     self.assertEqual(r.mode(), (True, True))
 
   def test_down_two_below_lateral_floor_preserves_mode_and_hold(self):
-    for start, speed in itertools.product(range(4), (0.0, LATERAL_ENGAGE_MIN_SPEED_MS - 0.01)):
-      with self.subTest(start=start, speed=speed):
+    for start, speed, frames in itertools.product((0, 1, 2), (0.0, LATERAL_ENGAGE_MIN_SPEED_MS - 0.01), (15, 60)):
+      with self.subTest(start=start, speed=speed, frames=frames):
         r = StagedRig()
         t = r.truck
         r.start(start)
         t.speed = speed
         t.acc_hold = t.acc
         t.CS.last_active_set_speed = 29
-        for _ in range(100):
+        for _ in range(101):
           r.step(should_stop=True)
         expected = (start >= 2, start in (1, 3))
         self.assertEqual(r.mode(), expected)
         reasons = []
-        for press in (4,) * 60 + (0,):
+        for press in (4,) * frames + (0,) * 25:
           r.step(press)
           reasons.extend(r.alert_reasons)
           self.assertEqual(r.mode(), expected)
@@ -636,7 +660,11 @@ class TestStagedStalk(unittest.TestCase):
           if t.acc:
             self.assertTrue(t.acc_hold)
             self.assertLess(r.accel, 0)
-        self.assertEqual(reasons.count("Car Not Ready"), 1)
+          if speed == 0:
+            t.speed = max(0.0, t.speed + r.accel * DT_CTRL)
+            self.assertEqual(t.speed, 0)
+        self.assertEqual(reasons.count("Car Not Ready"), int(start == 2))
+        self.assertAlmostEqual(t.car_state.vEgo, speed, places=2)
 
   def test_down_two_at_exact_lateral_floor_requires_fresh_press(self):
     r = StagedRig()
@@ -657,59 +685,83 @@ class TestStagedStalk(unittest.TestCase):
     self.assertEqual(r.mode(), (True, True))
     self.assertTrue(r.mads.active and r.eac_enabled() and t.safety.get_controls_allowed_lateral())
 
-    # A new contact below the floor during the same pull still cannot resume.
+    # Ease out of the second detent while stopping. A return to it in the same pull cannot resume.
+    for i in range(1, 101):
+      t.speed = LATERAL_ENGAGE_MIN_SPEED_MS * (1 - i / 100)
+      r.step(3, should_stop=True)
     t.acc_hold = True
     t.CS.last_active_set_speed = 29
-    t.speed = 0
-    r.step(3, should_stop=True)
     for _ in range(60):
       r.step(4)
       self.assertEqual((r.relay, t.CS.filtered_stalk_request, t.CS._resume_acc_counter), (0, 0, 0))
       self.assertTrue(t.acc_hold and r.mads.active)
     self.assertEqual(t.CS.last_active_set_speed, 29)
 
-  def test_stop_and_go_uses_physical_hold_and_normal_longcontrol(self):
-    for start, release in itertools.product((2, 3), (51, 52)):
-      with self.subTest(start=start, release=release):
+  def test_engaged_standstill_tap_and_hold_resume(self):
+    for release in (16, 51, 52, 60):
+      with self.subTest(release=release):
         r = StagedRig()
         t = r.truck
-        r.start(start)
-        t.CS.last_active_set_speed = 29
-        t.speed = LATERAL_ENGAGE_MIN_SPEED_MS
-        t.acc_hold = True
-        for _ in range(70):
-          r.step(should_stop=True)
-        r.step(4, should_stop=True)  # Panda admits the physical request while moving.
-        self.assertEqual(r.mode(), (True, True))
+        r.start(3)
         t.speed = 0
-        for _ in range(48):
-          r.step(4, should_stop=True)
-          self.assertTrue(t.acc_hold)
-          self.assertEqual(r.relay, 0)
+        t.acc_hold = True
+        t.CS.last_active_set_speed = 29
+        for _ in range(101):
+          r.step(should_stop=True)
+          self.assertTrue(t.car_state.standstill and t.car_state.cruiseState.standstill and t.acc)
+          self.assertEqual(t.car_state.vEgo, 0)
           self.assertLess(r.accel, 0)
-        self.assertEqual(t.CS.last_active_set_speed, 29)
 
-        r.step(4)
-        self.assertEqual(r.relay, 4)
-        self.assertFalse(t.acc_hold)
-        self.assertEqual(t.CS.set_speed, 29)
-        self.assertIsNone(t.CS.last_active_set_speed)
-        self.assertLess(r.accel, 0)
-        if release == 52:
-          r.step(4)
-        for _ in range(18):
-          r.step()
-          self.assertEqual(r.relay, 0)
-          self.assertLess(r.accel, 0)
-        for _ in range(25):
-          r.step()
-          self.assertEqual(r.relay, 0)
-          t.speed += max(r.accel, 0.0) * 0.01
-          self.assertFalse(r.events.has(E.controlsMismatch))
-          self.assertEqual(r.mode(), (True, True))
-        self.assertGreater(r.accel, 0)
-        self.assertGreater(t.speed, 0)
-        self.assertTrue(r.eac_enabled())
+        set_speed = t.CS.set_speed
+        for frame in range(1, release + 45):
+          physical = 4 if frame < release else 0
+          r.step(physical)
+          if frame < 50 or release < 50:
+            self.assertTrue(t.acc_hold and t.car_state.standstill)
+            self.assertEqual(t.speed, 0)
+            self.assertEqual(t.CS.set_speed, set_speed)
+            self.assertEqual(t.CS.last_active_set_speed, 29)
+            self.assertLess(r.accel, 0)
+            self.assertEqual(r.relay, 0)
+          else:
+            self.assertFalse(t.acc_hold)
+            self.assertEqual(t.CS.set_speed, 29)
+            self.assertIsNone(t.CS.last_active_set_speed)
+            if frame == 50:
+              self.assertEqual(r.relay, 4)
+            elif frame >= release:
+              self.assertEqual(r.relay, 0)
+            if frame < 70:
+              self.assertLess(r.accel, 0)
+          if r.relay == 4:
+            self.assertEqual(physical, 4)
+          self.assertTrue(r.enabled and r.mads.active and r.eac_enabled())
+          self.assertFalse(any(be.type == "lkas" for be in t.car_state.buttonEvents))
+          self.assertFalse(r.events.has(E.controlsMismatch) or t.car_state.carNotReady)
+          self.assertEqual(t.refused, [])
+          t.speed = max(0.0, t.speed + r.accel * DT_CTRL)
+        if release > 50:
+          self.assertGreater(t.car_state.vEgo, 0)
+          self.assertGreater(r.accel, 0)
+        else:
+          self.assertEqual(t.car_state.vEgo, 0)
+
+  def test_engaged_down_two_hold_while_rolling_below_lateral_floor(self):
+    r = StagedRig()
+    t = r.truck
+    r.start(3)
+    t.speed = 1.5
+    t.CS.last_active_set_speed = 29
+    for _ in range(101):
+      r.step()
+    for request in (4,) * 50 + (0,):
+      r.step(request)
+      self.assertEqual(r.relay, 0)  # ACM hold is already off while rolling.
+      self.assertTrue(r.mads.active and r.eac_enabled() and r.enabled)
+      self.assertFalse(t.car_state.carNotReady or r.events.has(E.controlsMismatch))
+      self.assertFalse(any(be.type == "lkas" for be in t.car_state.buttonEvents))
+    self.assertEqual(t.CS.set_speed, 29)
+    self.assertIsNone(t.CS.last_active_set_speed)
 
   def test_late_acc_cancel_preserves_steering(self):
     for (start, dropout), delay, held in itertools.product(((0, False), (1, False), (2, False), (2, True)), (51, 60, 100), (False, True)):
