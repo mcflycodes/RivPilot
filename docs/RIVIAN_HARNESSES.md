@@ -1,6 +1,8 @@
 # Rivian Gen 1 harnesses
 
-We **highly recommend the [XNOR harness](https://xnor.shop/products/rivian-generation-1-harness-kit)** (Rivian Gen 1 Harness Kit) for full compatibility with RivPilot. See XNOR's [Rivian guide](https://wiki.xnor.shop/docs/rivian) and [installation guide](https://wiki.xnor.shop/docs/rivian/installation). The features you get depend on the angle and longitudinal hardware described below.
+We **highly recommend the [XNOR Extreme Dev Kit](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit)** for full compatibility with RivPilot on 2022–2024 Gen 1 R1T and R1S. One box provides steering angle control and all the features of XNOR's Longitudinal Upgrade, so it matches the **angle and longitudinal kit** setup below that staged stalk mode and RivPilot speed control need. It connects to a comma four or comma 3X over a single USB-C cable, and stays compatible with torque control. The package includes the car harness, the integrated harness box, a fuse tap for power and an OBD-C extension cable (about 8 ft / 2.5 m).
+
+XNOR sells it as a development and research kit, not certified automotive safety equipment. See the [product page](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit) for its intended use and terms, and XNOR's [Rivian guide](https://wiki.xnor.shop/docs/rivian) and [installation guide](https://wiki.xnor.shop/docs/rivian/installation) for fitting a harness. The [hardware table](../README.md#steering-and-speed-control-setups-detected-automatically) in the README compares the setups.
 
 Supported Gen 1 angle harnesses can steer independently of cruise with sunnypilot MADS enabled. A combined harness requires fresh radar for engagement and positive acceleration. If tracks expire during an engagement, braking remains available until disengagement.
 
@@ -45,7 +47,7 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 
 **Rivian Staged Stalk Engagement** is on by default from Build 18. It takes effect with the angle harness, RivPilot longitudinal control and MADS enabled, and overrides Unified Engagement Mode. To turn it off or back on, park and use **Settings → Steering → Customize MADS** on larger screens. The comma four screen has no row for it, so use **Sunnylink → Steering → MADS Settings**. Changes apply on the next drive.
 
-The first start of Build 18 turns staged mode on once, even if it was off in Build 17, and it takes effect on the next drive. After that your choice is saved. If you turn it off, it stays off.
+The first start of Build 18 turns staged mode on once, even if it was off in Build 17, and it takes effect on the next drive. After that your choice is saved. If you turn it off, it stays off. If you boot Build 17 again and then return to Build 18, staged mode turns on once more.
 
 | Detent | Result |
 | --- | --- |
