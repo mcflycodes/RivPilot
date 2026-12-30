@@ -271,6 +271,13 @@ def publish(plan, notes) -> str:
   return 'Published and verified'
 
 
+def checkout_commit() -> str:
+  result = subprocess.run(['git', 'rev-parse', '-q', '--verify', 'HEAD'], cwd=ROOT, capture_output=True, text=True, timeout=60, check=False)
+  if result.returncode:
+    raise ValueError(f"{ROOT} is not a git checkout: run this from a clean checkout of the build's commit")
+  return result.stdout.strip()
+
+
 def main():
   env = os.environ.get
   parser = argparse.ArgumentParser(prog='publish-release.sh', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -281,14 +288,14 @@ def main():
     raise ValueError('set RIVPILOT_RELEASE_KIND and RIVPILOT_BUILD_NUMBER to name the build, see --help')
   inputs = parse_inputs(env('RIVPILOT_RELEASE_KIND'), env('RIVPILOT_BUILD_NUMBER'), env('RIVPILOT_STAGE_NUMBER'), publish=True,
                         ref=env('GITHUB_REF') or RELEASE_REF)
-  sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
-  if sha != (env('GITHUB_SHA') or sha):
-    raise ValueError(f'this checkout is at {sha}, not at GITHUB_SHA')
   stamp = build_stamp(ROOT, inputs, '1', '1')
   title = format_version(stamp)
 
   with tempfile.TemporaryDirectory() as work:
     package = open_package(args.directory, work, env('GITHUB_RUN_ID', ''))
+    sha = checkout_commit()
+    if sha != (env('GITHUB_SHA') or sha):
+      raise ValueError(f'this checkout is at {sha}, not at GITHUB_SHA')
     if package.source_sha != sha:
       raise ValueError(f'the package is from commit {package.source_sha}, not from this checkout, {sha}')
     if package.stamp != stamp:

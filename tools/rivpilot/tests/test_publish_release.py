@@ -125,6 +125,8 @@ class TestPublishRelease(PackageTestCase):
     self.untouched('the package is 1.0-build-17, not 1.0-build-17-rc1', RIVPILOT_RELEASE_KIND='rc', RIVPILOT_STAGE_NUMBER='1')
     git(self.checkout, 'commit', '-q', '--allow-empty', '-m', 'later')
     self.untouched('the package is from commit')
+    (self.checkout / '.git').rename(self.base / 'git')
+    self.untouched('is not a git checkout')
     self.package()
     (self.checkout / 'CHANGELOG.md').write_text('edited')
     self.untouched('CHANGELOG.md differs')
