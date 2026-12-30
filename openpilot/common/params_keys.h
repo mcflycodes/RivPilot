@@ -149,7 +149,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"RivianAngleHarnessMemory", {PERSISTENT, STRING}},
     {"RivPilotSettingsMigrated", {PERSISTENT, BOOL}},
     {"RivianResumeEnabled", {PERSISTENT, BOOL, "0"}},
-    {"RivianStagedStalkEngagement", {PERSISTENT | BACKUP, BOOL, "0"}},
+    {"RivianStagedStalkEngagement", {PERSISTENT | BACKUP, BOOL, "1"}},
+    {"RivianStagedStalkDefaultMigrated", {PERSISTENT, BOOL}},  // one-time Build 18 switch-on is done
     {"NavDestination", {CLEAR_ON_MANAGER_START | CLEAR_ON_OFFROAD_TRANSITION, JSON}},
     {"NavigationEnabled", {PERSISTENT, BOOL, "0"}},
     {"Offroad_ChestnutModelError", {CLEAR_ON_MANAGER_START, JSON}},
