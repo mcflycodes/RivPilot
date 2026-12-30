@@ -10,9 +10,14 @@ candidates and development builds are GitHub prereleases only.
 
 ## The owner approves every release
 
-Standing rule (Marty, 2026-12-29): before any release is published, Marty reviews and explicitly approves the exact first
-block of `CHANGELOG.md` **and** the rendered GitHub Release body. For Build 17 that includes the rewritten `README.md`.
-Permission to merge pull requests is not permission to publish a release. Only Marty can relax this rule.
+**Standing rule (Marty, 2026-12-29): Marty, the owner, must review and explicitly sign off on the exact first block of
+`CHANGELOG.md` and the exact rendered GitHub Release body before any release is published. For Build 17 that also covers
+the full rewritten `README.md`.**
+
+Permission to merge pull requests, such as `agent-merges`, is not permission to publish. Until Marty has signed off on that
+release's exact texts, nobody creates its tag, creates or publishes a GitHub Release, runs the workflow with
+`publish_release=true`, or updates the `rivpilot-1.0-prebuilt` branch. If either text changes afterwards, it needs a new
+sign-off. Only an explicit instruction from Marty relaxes this rule.
 
 ## Release notes are written for people
 
@@ -46,8 +51,8 @@ RivPilot 1.0 Build 17
 * New Rivian stalk controls, designed to closely match the stock Rivian stalk. They are optional and off by default.
   * Tap up lightly, once: steering assist turns on.
   * Pull all the way up: cruise and steering both turn off.
-  * Pull down one step, then release: cruise only.
-  * Pull all the way down: cruise and steering both turn on.
+  * Pull down one step, then release: cruise only once the truck confirms cruise is on.
+  * Pull all the way down: from about 4.5 mph, cruise and steering turn on if the truck accepts cruise.
 * To turn them on: while parked, open sunnylink, then Steering, then MADS Settings. They start on your next drive.
 * Good to know: these controls are new, so try them on a quiet road first.
 * Blendful lane centering is on by default. JetLink is included and off by default.
@@ -86,7 +91,7 @@ AdventurePilot, BluePilot, EVPilot and ZoomPilot also ship `0`. Turning it on wh
 Before you start:
 
 1. The changes are merged to `sp-1.0` and CI is green on that commit.
-2. Marty has approved the notes and the rendered release body, [as above](#the-owner-approves-every-release).
+2. Marty has signed off on the notes and the rendered release body, [as above](#the-owner-approves-every-release).
 3. The first block of `CHANGELOG.md` is written for this build number. To check it and preview the page:
 
    ```sh
@@ -142,25 +147,42 @@ Running it again on the same files is always safe:
 | A draft for another commit, or edited since | Stops and leaves it alone. |
 | The tag without a release | Stops. Tags are never moved or deleted. |
 
-To remove a draft that is in the way, first make sure it is one: this must print `true`.
+### Removing a draft that is in the way
+
+The script never deletes a draft, so one for another commit, or one edited by hand, has to be removed by a maintainer.
+List the drafts with their ID, tag, commit and title, and make sure the one you pick is abandoned:
 
 ```sh
-gh release view rivpilot-1.0-build-17 --repo mcflycodes/RivPilot --json isDraft --jq .isDraft
-gh release delete rivpilot-1.0-build-17 --repo mcflycodes/RivPilot --yes
+gh api 'repos/mcflycodes/RivPilot/releases?per_page=100' \
+  --jq '.[] | select(.draft == true) | [.id, .tag_name, .target_commitish, .name] | @tsv'
 ```
 
-Never delete a published release, never add `--cleanup-tag`, and never move or delete a tag.
+Then delete that one draft by its ID, not by its tag, which a published release might share. This refuses anything that
+is not a draft:
+
+```sh
+id='<draft_release_id>'
+if [ "$(gh api "repos/mcflycodes/RivPilot/releases/$id" --jq .draft)" = true ]; then
+  gh api -X DELETE "repos/mcflycodes/RivPilot/releases/$id"
+else
+  echo "release $id is not a draft: nothing was deleted" >&2
+fi
+```
+
+Never delete a published release, and never move or delete a tag.
 
 ### If GitHub refuses the publish job
 
-A workflow's own token has no `workflow` permission. GitHub
-[documents](https://docs.github.com/en/rest/releases/releases#create-a-release) that such a token cannot create a release
-on a commit that adds or changes workflow files compared with the default branch, and `sp-1.0` does differ from `main`.
-So the publish job may be refused, usually with a 403 or 404. We have not seen it happen or work yet: no release has been
-published by this job.
+GitHub refuses some writes that involve workflow files unless the token has the `workflow` scope, which a workflow's own
+`GITHUB_TOKEN` cannot get. It is not about which branch the job runs on. GitHub's
+[documentation](https://docs.github.com/en/rest/releases/releases#create-a-release) describes it for a release whose
+commit adds or changes workflow files compared with the default branch, and the workflow files on `sp-1.0` do differ from
+those on `main`. So the publish job may fail, usually with a 403 or 404, and it prints where to read on. This is untested:
+no release has been published by this job yet.
 
 The build is not lost, and a draft the job got as far as making is resumed. From a clean checkout of the same commit, a
-maintainer whose `gh` login has the `workflow` scope publishes the same package. The script repeats every check:
+maintainer whose `gh` login has the `workflow` scope publishes the same package. `publish-release.sh` takes the folder with the
+six files and repeats every check; `--help` lists its settings:
 
 ```sh
 gh run download RUN_ID --repo mcflycodes/RivPilot --name rivpilot-1.0-build-17-RUN_ID-ATTEMPT --dir candidate
@@ -194,7 +216,8 @@ If the release is public but the branch was not updated, re-run the failed job, 
 tools/rivpilot/promote-prebuilt-branch.sh rivpilot-1.0-build-17
 ```
 
-It pushes with `GH_TOKEN` if that is set, otherwise with the credentials Git is set up with (`gh auth setup-git`).
+It downloads the release's files itself; `--artifact-dir DIR` uses a folder that already has all six, if they match the
+release. It pushes with `GH_TOKEN` if that is set, otherwise with the credentials Git is set up with (`gh auth setup-git`).
 Pushing needs write access to the repository. As of 2026-12-30 no ruleset covers this branch, so nothing blocks the
 workflow's token, but nothing protects the branch from deletion or a force-push either. A rule against both would not
 get in the way of this script.
