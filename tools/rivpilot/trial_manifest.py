@@ -28,7 +28,7 @@ import zlib
 
 from openpilot.system.ui.lib.rivpilot_brand import comma_version, format_label, format_version, parse_stamp
 from tools.rivpilot.qcom_pickle_compare import HF_DEFAULTS, STAGING_BLOBS, blob_id, compare_models, compare_tree, staging_tree
-from tools.rivpilot.release_notes import build_stamp, parse_inputs, read_changelog_top_block, validate_human_notes
+from tools.rivpilot.release_notes import build_stamp, parse_inputs, read_human_notes
 
 MANIFEST = 'rivpilot-manifest.json'
 FORMAT = 3
@@ -328,9 +328,7 @@ def openpilot_info(root, stamp):
     return TRIAL_CHANNEL, version, TRIAL_NOTES
   if 'trial' in version.lower():
     raise ValueError(f'A numbered build must not be called a trial: {version}')
-  notes = read_changelog_top_block(root / 'CHANGELOG.md')
-  validate_human_notes(notes, build.number)
-  return CHANNEL, version, notes
+  return CHANNEL, version, read_human_notes(root / 'CHANGELOG.md', build.number)
 
 
 def check_build_info(root, metadata, stamp):

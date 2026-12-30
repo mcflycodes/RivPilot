@@ -7,12 +7,9 @@ before anything is compiled.
 
 validate-inputs: checks the workflow's inputs and, for a numbered build, the notes. Prints the build's names.
 render-github: writes the GitHub Release body.
-check-release: compares a published GitHub Release with what was meant to be published.
 """
 
 import argparse
-import hashlib
-import json
 import os
 import re
 import sys
@@ -46,6 +43,8 @@ FORBIDDEN = {
   'driver monitoring': re.compile(r'driver[- ]monitoring|\bdm patch', re.IGNORECASE),
   'generated GitHub notes': re.compile(r'New Contributors|Full Changelog:', re.IGNORECASE),
   'internal setting name': re.compile(r'IsOffroad|DisableUpdates'),
+  # matched as written: the product name JetLink is fine
+  'internal setting key': re.compile(r'\bJetlinkLink\b'),
   'upstream pull request list': re.compile(r'sunnypilot/sunnypilot/pull/', re.IGNORECASE),
 }
 
@@ -99,6 +98,16 @@ def read_changelog_top_block(changelog_path) -> str:
   return Path(changelog_path).read_bytes().split(b'\n\n', 1)[0].decode('utf-8')
 
 
+def read_human_notes(changelog_path, build_number) -> str:
+  """The top block of CHANGELOG.md, once it is fit to publish. A blank line between two bullets would silently drop the rest."""
+  text = read_changelog_top_block(changelog_path)
+  validate_human_notes(text, build_number)
+  _, _, rest = Path(changelog_path).read_text(encoding='utf-8').partition('\n\n')
+  if rest.lstrip().startswith(('*', '-')):
+    raise ValueError('CHANGELOG.md release notes: blank line inside release notes block splits bullets')
+  return text
+
+
 def forbidden_rules(text) -> list[str]:
   return [name for name, pattern in FORBIDDEN.items() if pattern.search(text)]
 
@@ -113,6 +122,8 @@ def validate_human_notes(text, build_number) -> None:
     problems.append(f'{len(lines)} lines, more than {MAX_LINES}')
   if len(lines) < 2 or not lines[1].startswith('===') or not re.search(rf'\bBuild {build_number}\b', lines[0]):
     problems.append(f'the first line must be a heading that names Build {build_number}, underlined with ===')
+  if not all(BULLET.match(line) for line in lines[2:]):
+    problems.append('every line below the heading must be a bullet, each on one line')
   bullets = [match[2] for match in map(BULLET.match, lines) if match]
   if sum('http' not in bullet and len(re.findall(r"[A-Za-z']{2,}", bullet)) >= 3 for bullet in bullets) < MIN_BULLETS:
     problems.append(f'fewer than {MIN_BULLETS} bullets in plain words')
@@ -141,29 +152,6 @@ def render_github_notes(text, source_sha, archive_name='prebuilt.tar.gz', versio
   return body
 
 
-def check_release(release, stamp, body, directory) -> None:
-  """Compare GitHub's record of a release (REST API) with the build, its notes and its files."""
-  build = parse_stamp(stamp)
-  if build is None or build.kind == 'trial':
-    raise ValueError(f'{stamp!r} is not a build that can be published')
-  expected = {'tag_name': f'rivpilot-{stamp}', 'name': format_version(stamp), 'prerelease': build.kind != 'release', 'draft': False}
-  problems = [f'{key} is {release.get(key)!r}, not {value!r}' for key, value in expected.items() if release.get(key) != value]
-  published = (release.get('body') or '').replace('\r\n', '\n').strip()
-  if published != body.strip() or f'Build {build.number}' not in published:
-    problems.append('the body differs from the rendered notes')
-  assets = {asset['name']: asset for asset in release['assets']}
-  if sorted(asset['name'] for asset in release['assets']) != sorted(ASSETS):
-    problems.append(f'the assets are {sorted(assets)}')
-  for name in assets.keys() & set(ASSETS):
-    digest = assets[name].get('digest')  # GitHub may omit it
-    if digest:
-      with (Path(directory) / name).open('rb') as stream:
-        if digest != f"sha256:{hashlib.file_digest(stream, 'sha256').hexdigest()}":
-          problems.append(f'{name} differs from the verified file')
-  if problems:
-    raise ValueError('published release: ' + '; '.join(problems))
-
-
 def main():
   env = os.environ.get
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -180,10 +168,6 @@ def main():
   render_parser.add_argument('--changelog', type=Path, required=True)
   render_parser.add_argument('--source-sha', required=True)
   render_parser.add_argument('--out', type=Path, required=True)
-  check_parser = operations.add_parser('check-release', parents=[common], help='check a published release')
-  check_parser.add_argument('--release', type=Path, required=True, help="GitHub's REST record of the release")
-  check_parser.add_argument('--notes', type=Path, required=True)
-  check_parser.add_argument('directory', type=Path, help='the verified files')
   args = parser.parse_args()
 
   publish = args.operation != 'validate-inputs' or args.publish == 'true'
@@ -195,23 +179,18 @@ def main():
     if inputs.kind == 'trial':
       artifact = f'rivpilot-{comma_version(str(ROOT))}-arm-trial-{run_id}-{run_attempt}'
     else:
-      validate_human_notes(read_changelog_top_block(args.changelog), inputs.number)
+      read_human_notes(args.changelog, inputs.number)
       artifact = f'rivpilot-{stamp}-{run_id}-{run_attempt}'
     # KEY=value lines for $GITHUB_OUTPUT; every value is built from validated inputs
     print(f'artifact_name={artifact}\nstamp={stamp}\nversion={version}')
     if inputs.kind != 'trial':
       print(f'tag=rivpilot-{stamp}')
-  elif args.operation == 'render-github':
-    text = read_changelog_top_block(args.changelog)
-    validate_human_notes(text, inputs.number)
-    args.out.write_text(render_github_notes(text, args.source_sha, version=version))
   else:
-    check_release(json.loads(args.release.read_text()), stamp, args.notes.read_text(), args.directory)
-    print(f'Published {version}')
+    args.out.write_text(render_github_notes(read_human_notes(args.changelog, inputs.number), args.source_sha, version=version))
 
 
 if __name__ == '__main__':
   try:
     main()
-  except ValueError as e:
+  except (ValueError, OSError) as e:
     sys.exit(f'error: {e}')

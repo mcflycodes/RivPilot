@@ -1,4 +1,3 @@
-import hashlib
 import re
 import tempfile
 import unittest
@@ -81,7 +80,7 @@ class TestHumanNotes(unittest.TestCase):
     text = rn.read_changelog_top_block(rn.ROOT / 'CHANGELOG.md')
     match = re.match(r'RivPilot [0-9.]+ Build ([0-9]+)\n', text)
     assert match, 'CHANGELOG.md must start with the notes of a RivPilot build'
-    rn.validate_human_notes(text, int(match[1]))
+    self.assertEqual(rn.read_human_notes(rn.ROOT / 'CHANGELOG.md', int(match[1])), text)
     rn.render_github_notes(text, SHA)
 
   def test_top_block_is_what_the_device_shows(self):
@@ -122,12 +121,35 @@ class TestHumanNotes(unittest.TestCase):
       'driver monitoring': ('driver-monitoring', 'Driver monitoring', 'DM patch'),
       'generated GitHub notes': ('New Contributors', 'Full Changelog: x'),
       'internal setting name': ('IsOffroad', 'DisableUpdates'),
+      'internal setting key': ('enable JetlinkLink in settings',),
       'upstream pull request list': ('https://github.com/sunnypilot/sunnypilot/pull/1',),
     }
     self.assertEqual(examples.keys(), rn.FORBIDDEN.keys())
     for rule, texts in examples.items():
       for text in texts:
         self.fails(f'{NOTES}\n* {text}', re.escape(rule))
+
+  def test_product_names_are_fine(self):
+    rn.validate_human_notes(NOTES + '\n* JetLink support is included and off by default\n* Open MADS Settings, or Blendful', 17)
+
+  def test_a_blank_line_does_not_cut_the_notes_short(self):
+    with tempfile.TemporaryDirectory() as directory:
+      path = Path(directory) / 'CHANGELOG.md'
+      older = 'sunnypilot Version 2026.002.000 (2026-06-28)\n========================\n* older notes\n'
+      path.write_text(f'{NOTES}\n\n{older}')
+      self.assertEqual(rn.read_human_notes(path, 17), NOTES)
+      more = '\n* one more plain bullet\n* and one after that'
+      for gap in ('\n', '\n\n', '\n  '):
+        path.write_text(f'{NOTES}{gap}{more}\n\n{older}')
+        with self.assertRaisesRegex(ValueError, 'blank line inside release notes block splits bullets|must be a bullet'):
+          rn.read_human_notes(path, 17)
+      path.write_text(f'{NOTES}\n{more.replace("*", "  -")}\n\n{older}')
+      with self.assertRaisesRegex(ValueError, 'blank line inside release notes block splits bullets'):
+        rn.read_human_notes(path, 17)
+
+  def test_every_line_is_a_bullet(self):
+    for text in ('\nRivPilot 1.0 Build 16', '\n================', '\n ', '\n  the rest of a wrapped bullet'):
+      self.fails(NOTES + text, 'must be a bullet')
 
   def test_upstream_pull_request_dump(self):
     dump = ('sunnypilot Version 2026.002.000 (2026-06-28)\n========================\n* What\'s Changed (sunnypilot/sunnypilot)\n' +
@@ -169,26 +191,6 @@ RivPilot 1.0 Build 17 RC1 · Source commit `01234567` · Built for comma four
     for args in ((NOTES + ' p99', SHA), (NOTES, SHA[:8]), (NOTES + 'x' * 5000, SHA)):
       with self.assertRaises(ValueError):
         rn.render_github_notes(*args)
-
-  def test_check_release(self):
-    body = rn.render_github_notes(NOTES, SHA)
-    with tempfile.TemporaryDirectory() as directory:
-      for name in rn.ASSETS:
-        (Path(directory) / name).write_text(name)
-      assets = [{'name': name, 'digest': f'sha256:{hashlib.sha256(name.encode()).hexdigest()}'} for name in rn.ASSETS]
-      good = {'tag_name': 'rivpilot-1.0-build-17', 'name': 'RivPilot 1.0 Build 17', 'prerelease': False, 'draft': False,
-              'body': body.replace('\n', '\r\n'), 'assets': assets}
-      rn.check_release(good, '1.0-build-17', body, directory)
-      rn.check_release({**good, 'assets': [{'name': name} for name in rn.ASSETS]}, '1.0-build-17', body, directory)
-      for change, message in (({'prerelease': True}, 'prerelease'), ({'draft': True}, 'draft'), ({'body': None}, 'body'), ({'name': 'x'}, 'name'),
-                              ({'assets': assets[1:]}, 'assets'), ({'assets': [*assets, {'name': 'extra'}]}, 'assets'),
-                              ({'assets': [{**assets[0], 'digest': 'sha256:0'}, *assets[1:]]}, 'differs from the verified file')):
-        with self.assertRaisesRegex(ValueError, message):
-          rn.check_release({**good, **change}, '1.0-build-17', body, directory)
-      with self.assertRaisesRegex(ValueError, 'prerelease'):
-        rn.check_release({**good, 'tag_name': 'rivpilot-1.0-build-17-rc1', 'name': 'RivPilot 1.0 Build 17 RC1'}, '1.0-build-17-rc1', body, directory)
-      with self.assertRaisesRegex(ValueError, 'cannot be published|can be published'):
-        rn.check_release(good, '1.0-trial-1-1', body, directory)
 
 
 if __name__ == '__main__':

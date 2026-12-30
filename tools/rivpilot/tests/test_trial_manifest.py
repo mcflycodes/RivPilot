@@ -2,7 +2,6 @@ import io
 import json
 import os
 import stat
-import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -12,12 +11,7 @@ from unittest.mock import patch
 
 from openpilot.system.ui.lib.rivpilot_brand import valid_info
 from tools.rivpilot import trial_manifest
-
-NOTES = """RivPilot 1.0 Build 17
-=====================
-* The stalk works like the stock one
-* Lane centering is on by default
-* Try it on a quiet road first"""
+from tools.rivpilot.tests.package import NOTES, PackageTestCase
 
 
 class TestTrialManifest(unittest.TestCase):
@@ -273,54 +267,7 @@ class TestTrialManifest(unittest.TestCase):
       self.assertEqual(trial_manifest.openpilot_info(root, '1.0-trial-1-1')[2], trial_manifest.TRIAL_NOTES)
 
 
-class TestCreateAndVerify(unittest.TestCase):
-  """create and verify on a small git repository. Only the native, firmware and model inspection is replaced."""
-
-  def _git(self, cwd, *args):
-    return subprocess.check_output(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', *args],
-                                   cwd=cwd, text=True, stderr=subprocess.DEVNULL).strip()
-
-  def _source(self, directory):
-    source = Path(directory) / 'source'
-    files = {'openpilot/common/version.h': '#define COMMA_VERSION "1.0"\n', 'CHANGELOG.md': NOTES + '\n\nolder notes\n',
-             'launch_env.sh': 'export AGNOS_VERSION="1"\n',
-             'openpilot/common/hardware/comma/agnos.json': json.dumps([{'name': 'system', 'hash': 'a', 'hash_raw': 'b'}])}
-    for name, text in files.items():
-      (source / name).parent.mkdir(parents=True, exist_ok=True)
-      (source / name).write_text(text)
-    (source / 'panda').mkdir()
-    for repo in (source / 'panda', source):
-      self._git(repo, 'init', '-q')
-      self._git(repo, 'add', '.')
-      self._git(repo, 'commit', '-q', '--allow-empty', '-m', 'x')
-    return source, files
-
-  def _build(self, directory, **inputs):
-    """Package the source as the build script does. Returns the tree and its receipt."""
-    source, files = self._source(directory)
-    tree, output = Path(directory) / 'tree', Path(directory) / 'output'
-    output.mkdir()
-    for name in files:
-      (tree / name).parent.mkdir(parents=True, exist_ok=True)
-      (tree / name).write_bytes((source / name).read_bytes())
-    (tree / 'prebuilt').write_bytes(b'')
-    sha = self._git(source, 'rev-parse', 'HEAD')
-    env = {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_REPOSITORY': 'mcflycodes/RivPilot', 'GITHUB_WORKFLOW_SHA': sha,
-           'RIVPILOT_RELEASE_KIND': '', 'RIVPILOT_BUILD_NUMBER': '', 'RIVPILOT_STAGE_NUMBER': '', **inputs}
-    with patch.dict(os.environ, env), chdir(source):
-      trial_manifest.create(tree, output / 'receipt.json', output)
-    return tree, output / 'receipt.json'
-
-  def setUp(self):
-    published = {'identical': True, 'files': {}, 'staging_commit': 's', 'sunnypilot_master': 'm', 'tinygrad': 't'}
-    replaced = {'SUBMODULES': ('panda',), 'HF_DEFAULTS': {}, 'STAGING_BLOBS': {}}
-    returns = {'inspect_native': None, 'inspect_firmware': {}, 'verify_compiled_models': (True, {}), 'staging_tree': {},
-               'compare_models': published, 'compare_tree': {}}
-    for name, value in replaced.items():
-      self.enterContext(patch.object(trial_manifest, name, value))
-    for name, value in returns.items():
-      self.enterContext(patch.object(trial_manifest, name, return_value=value))
-
+class TestCreateAndVerify(PackageTestCase):
   def test_every_kind_round_trips(self):
     cases = {
       ('release', '17', ''): ('1.0-build-17', 'RivPilot 1.0 Build 17', 'RivPilot 1.0 · Build 17', 'sp-1.0', NOTES),
@@ -330,7 +277,7 @@ class TestCreateAndVerify(unittest.TestCase):
     }
     for (kind, number, stage), (stamp, version, label, channel, notes) in cases.items():
       with self.subTest(stamp=stamp), tempfile.TemporaryDirectory() as directory:
-        tree, receipt = self._build(directory, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
+        tree, receipt = self.build(directory, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
         build = json.loads((tree / 'build.json').read_text())
         self.assertEqual((tree / 'RIVPILOT_BUILD').read_text(), stamp + '\n')
         self.assertEqual((build['channel'], build['openpilot']['version'], build['openpilot']['release_notes']), (channel, version, notes))
@@ -347,7 +294,7 @@ class TestCreateAndVerify(unittest.TestCase):
                                 ('release', '', ''), ('release', '18', ''), ('beta', '17', '')):
       with self.subTest(kind=kind, number=number, stage=stage), tempfile.TemporaryDirectory() as directory:
         with self.assertRaises(ValueError):
-          self._build(directory, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
+          self.build(directory, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
         self.assertFalse((Path(directory) / 'tree/build.json').exists())
 
   def test_verify_rejects_a_renamed_build(self):
@@ -363,7 +310,7 @@ class TestCreateAndVerify(unittest.TestCase):
       trial_manifest.write_json(tree / 'build.json', build)
 
     with tempfile.TemporaryDirectory() as directory:
-      tree, receipt = self._build(directory, RIVPILOT_RELEASE_KIND='release', RIVPILOT_BUILD_NUMBER='17')
+      tree, receipt = self.build(directory, RIVPILOT_RELEASE_KIND='release', RIVPILOT_BUILD_NUMBER='17')
       edit(tree, version='RivPilot 1.0-trial-123-2')
       with self.assertRaisesRegex(ValueError, 'Tree differs'):
         trial_manifest.verify(tree, receipt)
@@ -385,7 +332,7 @@ class TestCreateAndVerify(unittest.TestCase):
       trial_manifest.verify(tree, receipt)
 
     with tempfile.TemporaryDirectory() as directory:
-      tree, receipt = self._build(directory)
+      tree, receipt = self.build(directory)
       trial_manifest.write_json(receipt, {**json.loads(receipt.read_text()), 'run_attempt': '3'})
       with self.assertRaisesRegex(ValueError, 'run and attempt'):
         trial_manifest.verify(tree, receipt)

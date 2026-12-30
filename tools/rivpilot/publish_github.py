@@ -1,0 +1,316 @@
+#!/usr/bin/env python3
+"""Publish a numbered build as a GitHub Release. Usually run through publish-release.sh.
+
+DIRECTORY holds the six files of the build's workflow artifact. They are all verified before GitHub is contacted. The
+release is prepared as a draft, its files are checked again as GitHub stored them, and only then is it made public.
+
+Running it again on the same files is always safe. A draft it left behind is resumed; a release that is already out is
+only checked. It never edits a published release, never moves or deletes a tag, and never deletes a draft.
+
+Outside GitHub Actions, from a clean checkout of the build's commit, with a gh login that has the workflow scope:
+
+  RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=17 tools/rivpilot/publish-release.sh candidate
+
+environment:
+  RIVPILOT_RELEASE_KIND   release, rc or dev
+  RIVPILOT_BUILD_NUMBER   the build number, 1 to 9999
+  RIVPILOT_STAGE_NUMBER   the rc or dev number; leave it unset for a release
+  GITHUB_SHA, GITHUB_REF, GITHUB_RUN_ID   set by GitHub Actions, and then checked too
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+from pathlib import Path
+from typing import NamedTuple
+
+from openpilot.system.ui.lib.rivpilot_brand import format_version
+from tools.rivpilot import trial_manifest
+from tools.rivpilot.release_notes import ASSETS, RELEASE_REF, ROOT, build_stamp, parse_inputs, read_human_notes, render_github_notes
+
+REPO = 'mcflycodes/RivPilot'
+ARCHIVE, CHECKSUM, RECEIPT = 'prebuilt.tar.gz', 'prebuilt.tar.gz.sha256', 'receipt.json'
+# what sha256sum writes for the archive, and nothing else: the file must not vouch for another name or path
+CHECKSUM_LINE = re.compile(r'([0-9a-f]{64}) [ *]?prebuilt\.tar\.gz\n?')
+UPLOAD_TIMEOUT = 900
+RERUN = ("It is safe to re-run publish-release.sh on the same files: it resumes its own draft, and only checks a release that is already " +
+         "out. If GitHub refused the workflow's token, publish as a maintainer: see docs/RELEASING.md.")
+
+
+class GitHubError(RuntimeError):
+  """gh failed, timed out or is missing. After a write, the outcome is unknown until the state is read again."""
+
+
+class File(NamedTuple):
+  path: Path
+  size: int
+  sha256: str
+
+
+class Package(NamedTuple):
+  tree: Path
+  stamp: str
+  source_sha: str
+  files: dict[str, File]
+
+
+class Plan(NamedTuple):
+  tag: str
+  title: str
+  sha: str
+  body: str
+  prerelease: bool
+  files: dict[str, File]
+
+
+def check_files(directory) -> dict[str, File]:
+  """The six files of a build, each a real, non-empty file, with the archive matching its checksum file."""
+  files = {}
+  for name in ASSETS:
+    path = Path(directory) / name
+    try:
+      info = path.lstat()
+    except OSError as e:
+      raise ValueError(f'{name} is missing from {directory}') from e
+    if not stat.S_ISREG(info.st_mode) or not info.st_size:
+      raise ValueError(f'{name} must be a regular, non-empty file')
+    files[name] = File(path, info.st_size, trial_manifest.digest(path))
+  line = CHECKSUM_LINE.fullmatch(files[CHECKSUM].path.read_bytes().decode('utf-8', 'replace'))
+  if not line:
+    raise ValueError(f'{CHECKSUM} must be exactly one line, for {ARCHIVE}')
+  if line[1] != files[ARCHIVE].sha256:
+    raise ValueError(f'{ARCHIVE} does not match {CHECKSUM}')
+  return files
+
+
+def open_package(directory, work, run_id='') -> Package:
+  """Verify the files and unpack the archive below work: archive, manifest and receipt must all agree."""
+  files = check_files(directory)
+  receipt = json.loads(files[RECEIPT].path.read_text())
+  if run_id and receipt['run_id'] != run_id:
+    raise ValueError(f'{RECEIPT} is not from this run')
+  tree = Path(work) / 'tree'
+  trial_manifest.extract(files[ARCHIVE].path, tree)
+  trial_manifest.verify(tree, files[RECEIPT].path)
+  if trial_manifest.digest(tree / trial_manifest.QCOM_REPORT) != files[trial_manifest.QCOM_REPORT].sha256:
+    raise ValueError(f'{trial_manifest.QCOM_REPORT} differs from the one in the package')
+  return Package(tree, (tree / 'RIVPILOT_BUILD').read_text().strip(), receipt['source_sha'], files)
+
+
+def gh(*args, timeout=60, stdout=subprocess.PIPE):
+  try:
+    result = subprocess.run(['gh', *args], stdout=stdout, stderr=subprocess.PIPE, timeout=timeout, check=False)
+  except subprocess.TimeoutExpired as e:
+    raise GitHubError(f"gh {' '.join(args[:2])}: no answer in {timeout} s") from e
+  except OSError as e:
+    raise GitHubError(f'gh cannot run: {e}') from e
+  if result.returncode:
+    raise GitHubError(f"gh {' '.join(args[:2])}: {result.stderr.decode('utf-8', 'replace').strip()}")
+  return result.stdout
+
+
+def api(path):
+  return json.loads(gh('api', f'repos/{REPO}/{path}'))
+
+
+def listing(path) -> list:
+  return [item for page in json.loads(gh('api', f'repos/{REPO}/{path}', '--paginate', '--slurp')) for item in page]
+
+
+def tag_commit(tag) -> str | None:
+  """The commit a tag points at, an annotated tag peeled. None if there is no such tag."""
+  if not any(ref['ref'] == f'refs/tags/{tag}' for ref in listing(f'git/matching-refs/tags/{tag}?per_page=100')):
+    return None
+  return api(f'commits/refs/tags/{tag}')['sha']
+
+
+def asset_matches(asset, file) -> bool:
+  """Whether GitHub finished storing this exact file. Without a recorded digest the stored file is downloaded."""
+  if asset is None or asset['state'] != 'uploaded' or asset['size'] != file.size:
+    return False
+  if asset.get('digest'):
+    return asset['digest'] == f'sha256:{file.sha256}'
+  with tempfile.TemporaryFile() as stream:
+    gh('api', '-H', 'Accept: application/octet-stream', f"repos/{REPO}/releases/assets/{asset['id']}", timeout=UPLOAD_TIMEOUT, stdout=stream)
+    stream.seek(0)
+    return hashlib.file_digest(stream, 'sha256').hexdigest() == file.sha256
+
+
+def wrong_assets(release, files) -> list[str]:
+  """The files a release lacks or stores wrong. A file that does not belong there is an error."""
+  assets = {asset['name']: asset for asset in release['assets']}
+  if extra := sorted(assets.keys() - files.keys()):
+    raise ValueError(f"{release['tag_name']} has files that are not part of this build: {extra}")
+  return [name for name, file in files.items() if not asset_matches(assets.get(name), file)]
+
+
+def find_release(plan) -> dict | None:
+  """The release or draft with this tag. Drafts have no tag yet, so only the full list shows them."""
+  found = [release for release in listing('releases?per_page=100') if plan.tag == release['tag_name'] or plan.title == release['name']]
+  if any(release['tag_name'] != plan.tag for release in found):
+    raise ValueError(f'another release is already called {plan.title}: look at it on GitHub, nothing was changed')
+  if len(found) > 1:
+    raise ValueError(f'{len(found)} releases or drafts use {plan.tag}: remove the wrong drafts on GitHub, nothing was changed')
+  return found[0] if found else None
+
+
+def differences(release, plan) -> list[str]:
+  expected = {'tag_name': plan.tag, 'name': plan.title, 'prerelease': plan.prerelease}
+  problems = [f'{key} is {release[key]!r}, not {value!r}' for key, value in expected.items() if release[key] != value]
+  if (release['body'] or '').replace('\r\n', '\n').strip() != plan.body.strip():
+    problems.append('the notes differ from the rendered notes')
+  return problems
+
+
+def check_draft(release, plan) -> None:
+  problems = [] if release['draft'] else ['it is already published']
+  problems += differences(release, plan)
+  if release['target_commitish'] != plan.sha:
+    problems.append(f"it is for commit {release['target_commitish']}, not {plan.sha}")
+  if problems:
+    raise ValueError(f"the draft of {plan.tag} is not this build's, and was left alone: {'; '.join(problems)}. See docs/RELEASING.md to remove it.")
+
+
+def check_published(release, plan) -> None:
+  problems = differences(release, plan)
+  commit = tag_commit(plan.tag)
+  for _ in range(4):  # the tag of a release that was published a moment ago
+    if commit is not None:
+      break
+    time.sleep(3)
+    commit = tag_commit(plan.tag)
+  if commit != plan.sha:
+    problems.append(f'the tag points at {commit}, not {plan.sha}')
+  if wrong := wrong_assets(release, plan.files):
+    problems.append(f'files that differ from this build: {wrong}')
+  if problems:
+    raise ValueError(f"{plan.tag} is already published and differs from this build: {'; '.join(problems)}. A published release is never " +
+                     'overwritten: look at it on GitHub, and ship a fix under the next number.')
+
+
+def check_branch(plan) -> None:
+  if plan.prerelease:
+    return
+  head = api('branches/sp-1.0')['commit']['sha']
+  if head != plan.sha:
+    raise ValueError(f'sp-1.0 moved to {head}: release that commit instead of {plan.sha}')
+
+
+def create_draft(plan, notes) -> dict:
+  """Create the draft, without files. The answer may get lost, so what GitHub holds afterwards decides."""
+  failure = None
+  try:
+    gh('release', 'create', plan.tag, '--repo', REPO, '--draft', '--target', plan.sha, '--title', plan.title, '--notes-file', str(notes),
+       *(['--prerelease'] if plan.prerelease else []))
+  except GitHubError as e:
+    failure = e
+  for attempt in range(5):
+    if attempt:
+      time.sleep(3)
+    if release := find_release(plan):
+      return release
+  raise failure or GitHubError(f'the draft of {plan.tag} does not show up')
+
+
+def upload(release, plan) -> dict:
+  """Fill the draft with the files it lacks, then check all six as GitHub stored them."""
+  failures = []
+  for name in wrong_assets(release, plan.files):
+    # right before each write: only ever replace a file inside a draft
+    release = api(f"releases/{release['id']}")
+    check_draft(release, plan)
+    replace = ['--clobber'] if any(asset['name'] == name for asset in release['assets']) else []
+    print(f'Uploading {name}', flush=True)
+    try:
+      gh('release', 'upload', plan.tag, str(plan.files[name].path), '--repo', REPO, *replace, timeout=UPLOAD_TIMEOUT)
+    except GitHubError as e:
+      failures.append(str(e))
+      break
+  release = api(f"releases/{release['id']}")
+  if wrong := wrong_assets(release, plan.files):
+    raise GitHubError('; '.join([f'Draft left unpublished, GitHub does not hold these files yet: {wrong}', *failures]))
+  return release
+
+
+def publish(plan, notes) -> str:
+  release, commit = find_release(plan), tag_commit(plan.tag)
+  if release and not release['draft']:
+    check_published(release, plan)
+    return 'Release already published and verified'
+  if commit and not release:
+    raise ValueError(f'the tag {plan.tag} exists without a release. Tags are permanent: use the next number, or find out where it came from.')
+  if commit not in (None, plan.sha):
+    raise ValueError(f'the tag {plan.tag} already points at {commit}, not {plan.sha}')
+  check_branch(plan)
+  if release:
+    check_draft(release, plan)
+    print(f'Resuming the draft of {plan.tag}')
+  else:
+    release = create_draft(plan, notes)
+  release = upload(release, plan)
+
+  check_branch(plan)
+  check_draft(release, plan)
+  failure = None
+  try:
+    gh('api', '-X', 'PATCH', f"repos/{REPO}/releases/{release['id']}", '-F', 'draft=false', '-f', f'make_latest={json.dumps(not plan.prerelease)}')
+  except GitHubError as e:
+    failure = e
+  release = api(f"releases/{release['id']}")
+  if release['draft']:
+    raise GitHubError(f"Draft left unpublished: {failure or 'GitHub kept it a draft'}")
+  check_published(release, plan)
+  return 'Published and verified'
+
+
+def main():
+  env = os.environ.get
+  parser = argparse.ArgumentParser(prog='publish-release.sh', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+  parser.add_argument('directory', type=Path, metavar='DIRECTORY', help="the downloaded artifact of the build's workflow run")
+  args = parser.parse_args()
+
+  if not env('RIVPILOT_RELEASE_KIND'):
+    raise ValueError('set RIVPILOT_RELEASE_KIND and RIVPILOT_BUILD_NUMBER to name the build, see --help')
+  inputs = parse_inputs(env('RIVPILOT_RELEASE_KIND'), env('RIVPILOT_BUILD_NUMBER'), env('RIVPILOT_STAGE_NUMBER'), publish=True,
+                        ref=env('GITHUB_REF') or RELEASE_REF)
+  sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip()
+  if sha != (env('GITHUB_SHA') or sha):
+    raise ValueError(f'this checkout is at {sha}, not at GITHUB_SHA')
+  stamp = build_stamp(ROOT, inputs, '1', '1')
+  title = format_version(stamp)
+
+  with tempfile.TemporaryDirectory() as work:
+    package = open_package(args.directory, work, env('GITHUB_RUN_ID', ''))
+    if package.source_sha != sha:
+      raise ValueError(f'the package is from commit {package.source_sha}, not from this checkout, {sha}')
+    if package.stamp != stamp:
+      raise ValueError(f'the package is {package.stamp}, not {stamp}')
+    if (ROOT / 'CHANGELOG.md').read_bytes() != (package.tree / 'CHANGELOG.md').read_bytes():
+      raise ValueError("the package's CHANGELOG.md differs from this checkout's")
+    body = render_github_notes(read_human_notes(package.tree / 'CHANGELOG.md', inputs.number), sha, version=title)
+    notes = Path(work) / 'notes.md'
+    notes.write_text(body)
+    plan = Plan(f'rivpilot-{stamp}', title, sha, body, inputs.kind != 'release', package.files)
+    print(f'{publish(plan, notes)}: https://github.com/{REPO}/releases/tag/{plan.tag}')
+
+
+def run(entry, hint=''):
+  """Run a command line tool: every expected failure is a message, not a traceback."""
+  try:
+    entry()
+  except GitHubError as e:
+    sys.exit(f'error: {e}\n{hint}'.rstrip())
+  except (ValueError, OSError, KeyError, tarfile.TarError, EOFError, subprocess.SubprocessError) as e:
+    sys.exit(f"error: {e if not isinstance(e, KeyError) else f'missing {e}'}")
+
+
+if __name__ == '__main__':
+  run(main, RERUN)
