@@ -1,5 +1,9 @@
 * text=auto eol=lf
 
+# WireGuard userspace binaries: regular git blobs, never EOL-convert or LFS-filter
+third_party/wireguard/wireguard-go -text
+third_party/wireguard/wg -text
+
 # to move existing files into LFS:
 # git add --renormalize .
 *.onnx filter=lfs diff=lfs merge=lfs -text
