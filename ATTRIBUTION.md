@@ -1,10 +1,11 @@
 # Attribution
 
-RivPilot 1.0 (branch `sp-1.0`) is a trial under development, not a release. It is built from
-the projects below, pinned at the commits listed.
-Every file keeps its own copyright and license notices, and the git history of each project is
-preserved. A pull request that changes a pin, takes a sunnypilot sync or ports code from
-another project updates this file in the same change.
+RivPilot 1.0 (branch `main`) is experimental, supervised driver assistance released on GitHub
+Releases. It is built from the projects below, pinned at the commits listed.
+Every file keeps its own copyright and license notices, and upstream source commits are pinned
+below (earlier branch history remains in release tags and pull request refs). A pull request
+that changes a pin, takes a sunnypilot sync or ports code from another project updates this file
+in the same change.
 
 RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive, comma.ai,
 sunnypilot or AdventurePilot. All trademarks belong to their owners.

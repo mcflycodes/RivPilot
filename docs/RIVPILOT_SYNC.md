@@ -1,14 +1,14 @@
 # Taking a sunnypilot sync
 
-RivPilot 1.0 (`sp-1.0`) follows sunnypilot `master` through reviewed sync pull requests. Never
+RivPilot 1.0 (`main`) follows sunnypilot `master` through reviewed sync pull requests. Never
 merge sunnypilot's build channels (`staging`, `release-*`, `dev`, `master-dev`), AdventurePilot
 history or an unpinned branch tip.
 
 1. **Pick the commit.** Choose one sunnypilot `master` commit, preferably a
    `Sync: commaai/openpilot:master` merge with green upstream CI. Write its full SHA in the PR.
-2. **Merge it on a branch.** From `sp-1.0`, create `sync/sp-<date>`, fetch the commit by SHA
+2. **Merge it on a branch.** From `main`, create `sync/main-<date>`, fetch the commit by SHA
    from `https://github.com/sunnypilot/sunnypilot.git` and `git merge --no-ff <sha>`, so
-   `sp-1.0` stays the first parent and the sunnypilot commit is the second. Resolve conflicts:
+   `main` stays the first parent and the sunnypilot commit is the second. Resolve conflicts:
    keep RivPilot's `README.md` and `ATTRIBUTION.md`; keep the `opendbc` URL and branch in
    `.gitmodules`; in workflows take sunnypilot's change and keep the repository guards.
    `LICENSE` and `LICENSE.md` must match sunnypilot's byte for byte. If `LICENSE.md` changed,
@@ -25,7 +25,7 @@ history or an unpinned branch tip.
    Then push with the hook's upload turned off and the RivPilot URL named explicitly, never a
    remote name, for the parent and for submodule commits alike (a submodule's `origin` may be
    someone else's repository):
-   `GIT_LFS_SKIP_PUSH=1 git push https://mcflycodes@github.com/mcflycodes/RivPilot.git sync/sp-<date>`.
+   `GIT_LFS_SKIP_PUSH=1 git push https://mcflycodes@github.com/mcflycodes/RivPilot.git sync/main-<date>`.
    Without `GIT_LFS_SKIP_PUSH=1` the repository's pre-push hook tries to upload LFS objects to
    sunnypilot's bucket. A RivPilot change that adds its own LFS files needs its own LFS storage first.
 5. **Record it.** Update `ATTRIBUTION.md` (the sunnypilot and openpilot commits, every submodule

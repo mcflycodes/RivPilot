@@ -217,7 +217,9 @@ class TestScreensUseTheName(unittest.TestCase):
         continue
       with self.subTest(key):
         self.assertFalse(alert_residue(alert_text(alert["text"])), f"{key} would show {alert_text(alert['text'])!r}")
-    assert "https://community.sunnypilot.ai/" in alert_text(alerts["Offroad_CarUnrecognized"]["text"])
+    self.assertEqual(alert_text(alerts["Offroad_CarUnrecognized"]["text"]),
+                     "Car not recognized. RivPilot was unable to identify your car. It's either unsupported or its ECUs are not recognized. " +
+                     "Please select your vehicle manually at https://www.sunnylink.ai/. Need help? Visit https://community.sunnypilot.ai/")
     self.assertEqual(alert_text(alerts["Offroad_PandaRecoveryFailed"]["text"]),
                      "Internal panda recovery failed. RivPilot is unavailable. Reboot the device to retry.")
 
