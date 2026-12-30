@@ -153,6 +153,17 @@ def wrong_assets(release, files) -> list[str]:
   return [name for name, file in files.items() if not asset_matches(assets.get(name), file)]
 
 
+def changed_assets(release, verified, files) -> list[str]:
+  """The files that are not the ones already verified, by their metadata alone: nothing is downloaded."""
+  def stored(assets):
+    return {(asset['id'], asset['name'], asset['size'], asset['state']) for asset in assets}
+
+  changed = {name for _, name, *_ in stored(release['assets']) ^ stored(verified['assets'])}
+  digests = {name: f'sha256:{file.sha256}' for name, file in files.items()}
+  changed |= {asset['name'] for asset in release['assets'] if asset.get('digest') and asset['digest'] != digests.get(asset['name'])}
+  return sorted(changed)
+
+
 def find_release(plan) -> dict | None:
   """The release or draft with this tag. Drafts have no tag yet, so only the full list shows them."""
   found = [release for release in listing('releases?per_page=100') if plan.tag == release['tag_name'] or plan.title == release['name']]
@@ -276,7 +287,9 @@ def store(release_id, name, plan, wrong_id) -> None:
 
 
 def upload(release, plan) -> dict:
-  """Fill the draft with the files it lacks, then check all six as GitHub stored them. Stops writing once it is public."""
+  """Fill the draft with the files it lacks, then check all six as GitHub stored them. Stops writing once it is public.
+
+  If the release returned is still a draft, the content of every file in it has been verified."""
   failure = ''
   stored = {asset['name']: asset['id'] for asset in release['assets']}
   for name in wrong_assets(release, plan.files):
@@ -313,8 +326,10 @@ def publish(plan, notes) -> str:
     release = create_draft(plan, notes)
   release = upload(release, plan)
 
-  # The draft is read last, after every other check, and must be right in full. GitHub has no conditional update, so this
-  # leaves only the moment between this read and the PATCH; the check after it would report a change made just then.
+  # The draft is read last, after every other check, and must be right in full. Its files were compared by content above,
+  # which can take minutes, so now they only have to be the same ones. GitHub has no conditional update, so this leaves only
+  # the moment between this read and the PATCH; the check after it would report a change made just then.
+  verified = release
   if release['draft']:
     check_branch(plan)
     check_tag(tag_commit(plan.tag), plan)
@@ -322,8 +337,8 @@ def publish(plan, notes) -> str:
   if not release['draft']:
     return published(release, plan)
   check_draft(release, plan)
-  if wrong := wrong_assets(release, plan.files):
-    raise ValueError(f'Draft left unpublished, its files changed: {wrong}')
+  if changed := changed_assets(release, verified, plan.files):
+    raise ValueError(f'Draft left unpublished, its files changed: {changed}')
   failure = None
   try:
     gh('api', '-X', 'PATCH', f"repos/{REPO}/releases/{release['id']}", '-F', 'draft=false', '-f', f'make_latest={json.dumps(not plan.prerelease)}')

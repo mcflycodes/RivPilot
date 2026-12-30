@@ -171,6 +171,76 @@ class TestPublishRelease(PackageTestCase):
         self.assertEqual([json.dumps(github.releases)], after)  # left as it was found
         self.assertTrue(github.releases[0]['draft'])
 
+  def on_download(self, action):
+    """Without a digest, the files are compared by downloading them. Do this during each download."""
+    self.github.digests = False
+    answer = self.github._answer
+
+    def with_action(args, stdout):
+      if 'Accept: application/octet-stream' in args:
+        action()
+      return answer(args, stdout)
+
+    self.github._answer = with_action
+
+  def test_notes_edited_during_a_download_are_not_published(self):
+    for number in range(1, len(ASSETS) + 1):
+      with self.subTest(download=number):
+        github, downloads = self.package(), []
+
+        def edit(github=github, downloads=downloads, number=number):
+          downloads.append(1)
+          if len(downloads) == number:
+            github.releases[0]['body'] = 'edited'
+
+        self.on_download(edit)
+        self.refused('notes differ')
+        release, = github.releases
+        self.assertEqual((release['draft'], release['body'], len(downloads)), (True, 'edited', len(ASSETS)))
+        self.assertEqual(github.steps(), ['release create', *(f'upload {name}' for name in ASSETS)])
+        self.assertEqual(github.tags, {})
+
+  def test_nothing_is_downloaded_after_the_last_check_of_the_branch(self):
+    downloads = {'before': 0, 'after': 0, 'public': 0}
+    phase = ['before']
+
+    def count():
+      if self.github.releases[0]['draft']:
+        downloads[phase[0]] += 1
+        if phase[0] == 'after':
+          self.github.releases[0]['body'] = 'edited'  # what a slow download there would let through
+      else:
+        downloads['public'] += 1  # reading back what was published
+
+    self.on_download(count)
+    self.before_publishing(lambda: phase.__setitem__(0, 'after'))
+    self.assertIn('Published and verified', self.publish())
+    self.assertEqual(downloads, {'before': len(ASSETS), 'after': 0, 'public': len(ASSETS)})
+    self.assertEqual(phase, ['after'])
+    self.assertEqual(self.github.releases[0]['body'].replace('\r\n', '\n'), self.body())
+
+  def test_files_without_a_digest_must_be_the_verified_ones(self):
+    def assets():
+      return self.github.releases[0]['assets']
+
+    for change in (lambda: assets()[-1].update(id=999), lambda: assets()[-1].update(size=1), lambda: assets()[-1].update(state='starter'),
+                   lambda: assets()[-1].update(digest='sha256:' + '0' * 64)):
+      with self.subTest():
+        self.package().digests = False
+        self.before_publishing(change)
+        self.refused("files changed: \\['receipt.json'\\]")
+        self.assertNotIn('publish', self.github.steps())
+        self.assertTrue(self.github.releases[0]['draft'])
+    for digests in (True, False):
+      self.package().digests = digests
+      self.before_publishing(lambda: self.github.add_asset(self.github.releases[0], 'notes.txt', b'x'))
+      self.refused("files changed: \\['notes.txt'\\]")
+    # a digest that GitHub fills in late is no change
+    self.package().digests = False
+    self.before_publishing(lambda: [asset.update(digest='sha256:' + hashlib.sha256((self.directory / asset['name']).read_bytes()).hexdigest())
+                                    for asset in assets()])
+    self.assertIn('Published and verified', self.publish())
+
   def test_a_release_that_goes_public_meanwhile_is_only_checked(self):
     def go_public(**change):
       self.github.releases[0].update(draft=False, **change)
