@@ -1,7 +1,7 @@
 name: Build Prebuilt (ARM)
 
 # RivPilot 1.0 comma four builds: an unnumbered trial artifact, or a numbered dev, rc or release build that can also be
-# published as a GitHub Release. Never pushes to a branch. See docs/RELEASING.md and docs/RIVPILOT_1_0_TRIAL.md.
+# published as a GitHub Release. An official release then also goes on the rivpilot-1.0-prebuilt branch. See docs/RELEASING.md and docs/RIVPILOT_1_0_TRIAL.md.
 on:
   workflow_dispatch:
     inputs:
@@ -26,7 +26,7 @@ on:
         default: ''
         type: string
       publish_release:
-        description: "Publish a GitHub Release from the verified artifact. release kind must run from sp-1.0. Never allowed for trial."
+        description: "Publish a GitHub Release from the verified artifact; a release also updates rivpilot-1.0-prebuilt. release must run from sp-1.0. Never for trial."
         required: false
         default: false
         type: boolean
@@ -87,7 +87,7 @@ jobs:
     needs: build
     if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     permissions:
       contents: write
     concurrency:
@@ -106,3 +106,25 @@ jobs:
       env:
         GH_TOKEN: ${{ github.token }}
       run: tools/rivpilot/publish-release.sh "$RUNNER_TEMP/publish-in"
+
+  # Official releases only: devices that cloned this branch update from it.
+  promote-branch:
+    name: Update rivpilot-1.0-prebuilt
+    needs: publish
+    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind == 'release' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    concurrency:
+      group: rivpilot-1.0-prebuilt-promote
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: false
+        persist-credentials: false
+    - name: Put the published release on the branch
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: tools/rivpilot/promote-prebuilt-branch.sh "rivpilot-1.0-build-$RIVPILOT_BUILD_NUMBER"

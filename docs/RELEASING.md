@@ -4,7 +4,15 @@ This is the release policy for the RivPilot 1.0 line, branch `sp-1.0`. The promo
 (Builds 1 to 11, the `rivpilot` branch that devices tracked) is history: RivPilot 1.0 does not use it, and nothing
 described here changes `main`, `rivpilot`, `rivpilot-staging` or `rivpilot-builds`.
 
-A release is a tag and a GitHub Release with the package a comma four runs. Publishing one installs nothing.
+An official release is two things with the same content: a tag with a GitHub Release, which never changes, and a new
+commit on the [`rivpilot-1.0-prebuilt`](#the-rivpilot-10-prebuilt-branch) branch, which devices update from. Release
+candidates and development builds are GitHub prereleases only.
+
+## The owner approves every release
+
+Standing rule (Marty, 2026-12-29): before any release is published, Marty reviews and explicitly approves the exact first
+block of `CHANGELOG.md` **and** the rendered GitHub Release body. For Build 17 that includes the rewritten `README.md`.
+Permission to merge pull requests is not permission to publish a release. Only Marty can relax this rule.
 
 ## Release notes are written for people
 
@@ -22,11 +30,13 @@ Standing rule (Marty, 2026-12-29): anyone should be able to read the notes and u
 There is one source: **the first block of [CHANGELOG.md](../CHANGELOG.md)**, up to the first blank line. The device
 shows that block, `build.json` carries it, and
 [release_notes.py](../tools/rivpilot/release_notes.py) renders the GitHub Release body from it, adding only a standard
-download footer. A blank line inside the block cuts the notes short on the device, and each bullet must stay on one line.
+download footer. A blank line inside the block would cut the notes short, so the check refuses one, and each bullet must
+stay on one line.
 
 The code enforces the rule for every numbered build, before anything is compiled, and CI checks the current block:
 at most 3,500 characters and 35 lines, a heading that names `Build N`, at least three plain bullets, at most two
-links, no upstream pull request list, and none of the terms above.
+links, no upstream pull request list, no internal setting names such as `JetlinkLink` (the product name JetLink is
+fine), and none of the terms above.
 
 A short example:
 
@@ -76,7 +86,8 @@ AdventurePilot, BluePilot, EVPilot and ZoomPilot also ship `0`. Turning it on wh
 Before you start:
 
 1. The changes are merged to `sp-1.0` and CI is green on that commit.
-2. The first block of `CHANGELOG.md` is written for this build number and reviewed. To check it and preview the page:
+2. Marty has approved the notes and the rendered release body, [as above](#the-owner-approves-every-release).
+3. The first block of `CHANGELOG.md` is written for this build number. To check it and preview the page:
 
    ```sh
    export PYTHONPATH=$PWD RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=17
@@ -107,34 +118,98 @@ To look at the package first, leave out `publish_release`. The run then keeps it
 `rivpilot-1.0-build-17-<run-id>-<attempt>`. Publish that exact package as a maintainer, below, or dispatch again with
 `publish_release=true`, which builds a new one.
 
-[publish-release.sh](../tools/rivpilot/publish-release.sh) does the publishing. It stops unless:
+### What publishing does
 
-- the receipt names this exact commit, and in the workflow this run;
-- the sha256 matches, and the archive unpacks and verifies against its manifest;
-- the package has the stamp and the notes this checkout expects, and the notes pass the rule above;
-- for a `release`, `sp-1.0` still points at this commit;
-- neither the tag nor a release with its name exists.
+[publish-release.sh](../tools/rivpilot/publish-release.sh) does the publishing. Before it contacts GitHub, it checks that:
 
-It then creates the tag and release with the six files, and reads the release back to compare its name, prerelease
-flag, notes and file digests.
+- all six files are there, and `prebuilt.tar.gz.sha256` names `prebuilt.tar.gz` and nothing else, with its real digest;
+- the archive unpacks and verifies against its manifest and receipt, and the receipt names this exact commit, and in the
+  workflow this run;
+- the package has the stamp and the notes this checkout expects, and the notes pass the rule above.
+
+It then prepares the release as a **draft**, uploads the six files, and compares the size and digest of each as GitHub
+stored it. Only when all six are right does it make the release public, which also creates the tag. For a `release`,
+`sp-1.0` must point at this commit before the draft is made and again right before it goes public.
+
+Running it again on the same files is always safe:
+
+| What is on GitHub | What it does |
+|---|---|
+| Nothing | Publishes. |
+| Its own draft, left by an interrupted run | Uploads only the files that are missing or wrong, then publishes. |
+| The release, already public and identical | Changes nothing and reports success. |
+| The release, but different in any way | Stops. A published release is never overwritten. |
+| A draft for another commit, or edited since | Stops and leaves it alone. |
+| The tag without a release | Stops. Tags are never moved or deleted. |
+
+To remove a draft that is in the way, first make sure it is one: this must print `true`.
+
+```sh
+gh release view rivpilot-1.0-build-17 --repo mcflycodes/RivPilot --json isDraft --jq .isDraft
+gh release delete rivpilot-1.0-build-17 --repo mcflycodes/RivPilot --yes
+```
+
+Never delete a published release, never add `--cleanup-tag`, and never move or delete a tag.
 
 ### If GitHub refuses the publish job
 
-GitHub [does not let a workflow's own token](https://docs.github.com/en/rest/releases/releases#create-a-release) create
-a release on a commit whose workflow files differ from the default branch. `sp-1.0` differs from `main`, so while
-`main` is the default branch expect the last step to be refused, with a 403 or 404. The build is not lost. From a clean
-checkout of the same commit, a maintainer whose `gh` login has the `workflow` scope publishes the same package with the same checks:
+A workflow's own token has no `workflow` permission. GitHub
+[documents](https://docs.github.com/en/rest/releases/releases#create-a-release) that such a token cannot create a release
+on a commit that adds or changes workflow files compared with the default branch, and `sp-1.0` does differ from `main`.
+So the publish job may be refused, usually with a 403 or 404. We have not seen it happen or work yet: no release has been
+published by this job.
+
+The build is not lost, and a draft the job got as far as making is resumed. From a clean checkout of the same commit, a
+maintainer whose `gh` login has the `workflow` scope publishes the same package. The script repeats every check:
 
 ```sh
 gh run download RUN_ID --repo mcflycodes/RivPilot --name rivpilot-1.0-build-17-RUN_ID-ATTEMPT --dir candidate
 RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=17 tools/rivpilot/publish-release.sh candidate
+tools/rivpilot/promote-prebuilt-branch.sh rivpilot-1.0-build-17
 ```
+
+The last line is needed because the workflow updates the branch only after its own publish job succeeds. For an `rc` or
+`dev` build, set `RIVPILOT_STAGE_NUMBER` too and leave the last line out.
+
+## The `rivpilot-1.0-prebuilt` branch
+
+This branch holds the files of the latest official release, byte for byte as in `prebuilt.tar.gz`, with Git metadata
+around them. A comma four that has the branch cloned gets later releases through its built-in updater. The updater
+follows the branch that is checked out; the `channel` in `build.json` is only shown, so that file is the same in both
+places. How to install from the branch is in [INSTALLING.md](INSTALLING.md).
+
+After an official release is public, the workflow's `promote-branch` job runs
+[promote-prebuilt-branch.sh](../tools/rivpilot/promote-prebuilt-branch.sh). It downloads the published files and verifies
+them again, checks that the tag points at the commit they were built from, commits them on top of the branch, exports
+that commit and runs the full package check on the export, and only then pushes.
+
+- Only an approved `Build N` release goes on it, never an `rc`, `dev` or `trial` build.
+- Each release is one commit on top of the last. It is never force-pushed, and it only goes forward: an older build is
+  refused, because every device would follow it back. A bad release is fixed by the next build number.
+- Running it again for the release the branch already holds pushes nothing.
+
+If the release is public but the branch was not updated, re-run the failed job, or run it from a Linux machine:
+
+```sh
+tools/rivpilot/promote-prebuilt-branch.sh rivpilot-1.0-build-17
+```
+
+It pushes with `GH_TOKEN` if that is set, otherwise with the credentials Git is set up with (`gh auth setup-git`).
+Pushing needs write access to the repository. As of 2026-12-30 no ruleset covers this branch, so nothing blocks the
+workflow's token, but nothing protects the branch from deletion or a force-push either. A rule against both would not
+get in the way of this script.
 
 ## Installing
 
-`prebuilt.tar.gz` is a complete, already built tree for the comma four, without Git metadata. It needs AGNOS
-`20.8-sunnypilot.1`. Installing it is a separate, deliberate procedure: parked and offroad, with a backup and a way
-back. [RIVPILOT_1_0_TRIAL.md](RIVPILOT_1_0_TRIAL.md#os-and-updates) covers the OS, the updater and the panda firmware.
+[INSTALLING.md](INSTALLING.md) is the guide for drivers. Installing is a separate, deliberate step: parked and offroad,
+with a backup and a way back. Releases need AGNOS `20.8-sunnypilot.1`;
+[RIVPILOT_1_0_TRIAL.md](RIVPILOT_1_0_TRIAL.md#os-and-updates) covers the OS and the panda firmware.
 
-There is no over-the-air path to these releases. This flow does not update the `rivpilot` branch, and the updater
-needs a Git checkout: on this tree its first Git command fails and it installs nothing, even with updates allowed.
+A package unpacked from `prebuilt.tar.gz` has no Git metadata, so it never updates itself: the updater's first Git
+command fails and it installs nothing, even with updates allowed. Clone the branch to get updates.
+
+## Checking Builds 15 and 16
+
+Those releases carry a trial stamp under a build number, which the current check refuses on purpose. Verify them with
+`tools/rivpilot/trial_manifest.py` from a checkout of their own commits: `3ec47578c5528241ed032c23090c5567022339f8` for
+Build 15 and `65ee32e4804e68c9a94fd2d1ac387e85ad230e97` for Build 16.
