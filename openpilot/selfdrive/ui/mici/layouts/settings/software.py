@@ -4,6 +4,7 @@ import raylib_nb as rl
 from enum import IntEnum
 from collections.abc import Callable
 
+from openpilot.common.software_info import current_description
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import EngagedConfirmationButton
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
@@ -12,7 +13,8 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, MousePos
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.system.ui.widgets.scroller import NavScroller
+from openpilot.system.ui.widgets.html_render import LIST_INDENT_PX, ElementType, HtmlRenderer
+from openpilot.system.ui.widgets.scroller import NavRawScrollPanel, NavScroller
 
 UPDATER_TIMEOUT = 10.0  # seconds to wait for updater to respond
 
@@ -39,7 +41,7 @@ class SoftwareInfoLayoutMici(InfoLayoutMici):
   def _update_state(self):
     super()._update_state()
 
-    desc = _split_description(ui_state.params.get("UpdaterCurrentDescription") or "")
+    desc = _split_description(current_description(ui_state.params.get("UpdaterCurrentDescription"), ui_state.params.get("Version")))
     if desc is not None:
       version, branch, commit, date = desc
       self.subtext1.set_text(f"{version} ({date})")
@@ -47,6 +49,34 @@ class SoftwareInfoLayoutMici(InfoLayoutMici):
     else:
       self.subtext1.set_text(ui_state.params.get("Version") or "N/A")
       self.subtext2.set_text(ui_state.params.get("GitBranch") or "N/A")
+
+
+class ReleaseNotesPage(NavRawScrollPanel):
+  """What is new in the installed build, to scroll through."""
+
+  def __init__(self, release_notes: str):
+    super().__init__()
+    self._content = HtmlRenderer(text="", text_size={ElementType.P: 32})
+    self._content.styles[ElementType.H1]["size"] = 42
+    self._content.parse_html_content(release_notes)
+
+  def _render(self, rect: rl.Rectangle):
+    # the renderer wraps nested bullets as wide as the others: leave room for their indent
+    width = rect.width - LIST_INDENT_PX
+    height = self._content.get_total_height(int(width))
+    offset = round(self._scroll_panel.update(rect, height))
+    self._content.render(rl.Rectangle(rect.x, rect.y + offset, width, height))
+
+
+class ReleaseNotesButton(BigButton):
+  def __init__(self):
+    super().__init__("release notes", "", gui_app.texture("icons_mici/setup/green_info.png", 64, 64))
+    self.set_visible(lambda: bool(ui_state.params.get("UpdaterCurrentReleaseNotes")))
+    self.set_click_callback(self._on_click)
+
+  def _on_click(self):
+    release_notes = ui_state.params.get("UpdaterCurrentReleaseNotes") or b""
+    gui_app.push_widget(ReleaseNotesPage(release_notes.decode("utf-8", "replace")))
 
 
 class CheckUpdateButton(BigButton):
@@ -260,6 +290,7 @@ class SoftwareLayoutMici(NavScroller):
     check_update_btn = CheckUpdateButton()
     self._scroller.add_widgets([
       SoftwareInfoLayoutMici(),
+      ReleaseNotesButton(),
       check_update_btn,
       InstallUpdateButton(),
       TargetBranchButton(check_update_btn),

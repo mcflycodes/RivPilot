@@ -18,6 +18,7 @@ from openpilot.selfdrive.ui.mici.widgets.button import GreyBigButton, BigPillBut
 from openpilot.selfdrive.ui.mici.widgets.dialog import BigConfirmationDialog
 from openpilot.selfdrive.ui.mici.widgets.qr import QR
 from openpilot.common.hardware import HARDWARE
+from openpilot.common.software_info import with_product
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import UnifiedLabel
 from openpilot.system.ui.widgets.scroller import NavScroller
@@ -381,7 +382,7 @@ class MiciOffroadAlerts(NavScroller):
       if update_available:
         # format: "version / branch / commit / date"
         parts = (pending_params["UpdaterNewDescription"] or "").split(" / ")
-        version = f"RivPilot {parts[0]} ({parts[3]}) is ready to install. " if len(parts) > 3 else ""
+        version = f"{with_product(parts[0])} ({parts[3]}) is ready to install. " if len(parts) > 3 else ""
         update_alert_data.text = f"Update available. {version}Tap to update. See mcflycodes/RivPilot on GitHub for release notes."
         update_alert_data.visible = True
         active_count += 1

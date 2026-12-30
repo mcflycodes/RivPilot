@@ -18,6 +18,7 @@ from functools import cache, lru_cache
 import json
 import os
 import re
+from typing import NamedTuple
 
 from openpilot.common.basedir import BASEDIR
 
@@ -29,7 +30,9 @@ _WORD = re.compile(r"(?<![A-Za-z0-9_./@:-])sunnypilot(?![A-Za-z0-9_]|[./][A-Za-z
 _ALERT_WORD = re.compile(r"(?<![A-Za-z0-9_./@:-])(?:sunnypilot|openpilot)(?![A-Za-z0-9_]|[./][A-Za-z0-9])", re.IGNORECASE)
 # a URL is never changed, query string included
 _URL = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*://|www\.)\S+")
-_LABEL = re.compile(PRODUCT + r" [0-9]+(?:\.[0-9]+)* · (?:Build [1-9][0-9]{0,3}|trial build)")
+_LABEL = re.compile(PRODUCT + r" [0-9]+(?:\.[0-9]+)* · (?:Build [1-9][0-9]{0,3}(?: (?:RC|dev)[1-9][0-9]{0,2})?|trial build)")
+_TRIAL_STAMP = re.compile(r"([0-9]+(?:\.[0-9]+)*)-trial-[1-9][0-9]*-[1-9][0-9]*")
+_NUMBERED_STAMP = re.compile(r"([0-9]+(?:\.[0-9]+)*)-build-([1-9][0-9]{0,3})(?:-(rc|dev)([1-9][0-9]{0,2}))?")
 
 # Source strings shown exactly as written, in every language: they describe sunnypilot's own service and sponsor program.
 KEEP = frozenset({
@@ -118,14 +121,57 @@ def comma_version(path: str = BASEDIR) -> str:
     return f.read().split('"')[1]
 
 
-def format_label(comma: str, build_number: int | None) -> str:
-  """'RivPilot 1.0 · Build 13'. Build numbers restart with each openpilot release: they identify nothing on their own."""
-  return f"{PRODUCT} {comma} · " + (f"Build {build_number}" if build_number is not None else "trial build")
+class Stamp(NamedTuple):
+  """What a build stamp says. kind is 'release', 'rc', 'dev' or 'trial'; a trial has no number, only rc and dev have a stage."""
+  comma: str
+  kind: str
+  number: int | None
+  stage_number: int | None
+
+  @property
+  def stage(self) -> str | None:
+    """The stage as shown: 'RC1', 'dev1' or None."""
+    return None if self.stage_number is None else f"{'RC' if self.kind == 'rc' else self.kind}{self.stage_number}"
+
+
+def format_stamp(comma: str, kind: str, number: int, stage_number: int | None = None) -> str:
+  """The stamp of a numbered build: '1.0-build-17', '1.0-build-17-rc1' or '1.0-build-17-dev1'."""
+  return f"{comma}-build-{number}" + (f"-{kind}{stage_number}" if stage_number is not None else "")
+
+
+def parse_stamp(stamp) -> Stamp | None:
+  """Read a stamp, numbered or '<comma>-trial-<run>-<attempt>'. None if it is neither."""
+  if not isinstance(stamp, str):
+    return None
+  if match := _TRIAL_STAMP.fullmatch(stamp):
+    return Stamp(match[1], "trial", None, None)
+  if match := _NUMBERED_STAMP.fullmatch(stamp):
+    return Stamp(match[1], match[3] or "release", int(match[2]), int(match[4]) if match[4] else None)
+  return None
+
+
+def format_label(comma: str, build_number: int | None, stage: str | None = None) -> str:
+  """'RivPilot 1.0 · Build 13', with the stage ('RC1', 'dev1') of a build that is not a release. Build numbers restart with
+  each openpilot release: they identify nothing on their own."""
+  if build_number is None:
+    return f"{PRODUCT} {comma} · trial build"
+  return f"{PRODUCT} {comma} · Build {build_number}" + (f" {stage}" if stage else "")
+
+
+def format_version(stamp: str) -> str:
+  """The full version of a stamped build (the Version param and the GitHub Release title): 'RivPilot 1.0 Build 17 RC1'.
+  A trial shows its stamp."""
+  build = parse_stamp(stamp)
+  if build is None:
+    raise ValueError(f"not a RivPilot build stamp: {stamp!r}")
+  if build.kind == "trial":
+    return f"{PRODUCT} {stamp}"
+  return format_label(build.comma, build.number, build.stage).replace(" · ", " ")
 
 
 @cache
 def build_info(path: str = BASEDIR) -> dict:
-  """build.json's 'rivpilot' block (stamp, openpilot_version, build_number, label), or {} outside a built tree."""
+  """build.json's 'rivpilot' block (kind, stamp, openpilot_version, build_number, label), or {} outside a built tree."""
   try:
     with open(os.path.join(path, BUILD_METADATA)) as f:
       info = json.load(f).get("rivpilot", {})
@@ -135,8 +181,8 @@ def build_info(path: str = BASEDIR) -> dict:
 
 
 def valid_info(info) -> bool:
-  """The block trial_manifest.py writes: a label in the exact '<openpilot version> · Build N' or trial form, matching its
-  own version and number."""
+  """The block trial_manifest.py writes: a label in one of the exact forms of format_label, matching its own version, number
+  and stamp. Builds up to 16 have no 'kind' and pair a build number with a trial stamp; they stay valid."""
   if not isinstance(info, dict):
     return False
   comma, number, label = info.get("openpilot_version"), info.get("build_number"), info.get("label")
@@ -144,7 +190,11 @@ def valid_info(info) -> bool:
     return False
   if number is not None and (type(number) is not int or not 1 <= number <= 9999):
     return False
-  return label == format_label(comma, number)
+  build = parse_stamp(info.get("stamp"))
+  if "kind" not in info and (build is None or build.kind == "trial"):
+    return label == format_label(comma, number)
+  return build is not None and info.get("kind", build.kind) == build.kind and (comma, number) == (build.comma, build.number) and \
+    label == format_label(comma, number, build.stage)
 
 
 def version_label(version: str | None = None, path: str = BASEDIR) -> str:
@@ -161,6 +211,6 @@ def version_label(version: str | None = None, path: str = BASEDIR) -> str:
 
 
 def build_stamp(path: str = BASEDIR) -> str:
-  """The unique build stamp (RIVPILOT_BUILD, e.g. '1.0-trial-<run>-<attempt>'), or '' outside a built tree."""
+  """The build stamp (RIVPILOT_BUILD, e.g. '1.0-build-17' or '1.0-trial-<run>-<attempt>'), or '' outside a built tree."""
   stamp = build_info(path).get("stamp")
   return stamp if isinstance(stamp, str) else ""

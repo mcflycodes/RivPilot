@@ -5,9 +5,13 @@ import stat
 import tarfile
 import tempfile
 import unittest
+from contextlib import chdir
 from pathlib import Path
+from unittest.mock import patch
 
+from openpilot.system.ui.lib.rivpilot_brand import valid_info
 from tools.rivpilot import trial_manifest
+from tools.rivpilot.tests.package import NOTES, PackageTestCase
 
 
 class TestTrialManifest(unittest.TestCase):
@@ -201,49 +205,137 @@ class TestTrialManifest(unittest.TestCase):
       self.assertEqual((identity['version'], identity['system_sha256'], identity['system_raw_sha256']),
                        ('20.8-sunnypilot.1', 'a' * 64, 'b' * 64))
 
-  def test_build_stamp_shape(self):
-    self.assertTrue(trial_manifest.STAMP.fullmatch('1.0-trial-12345-1'))
-    self.assertFalse(trial_manifest.STAMP.fullmatch('1.0-trial-0-1'))
-    self.assertFalse(trial_manifest.STAMP.fullmatch('1.0-trial-12-1-extra'))
-
-  def test_build_number_input(self):
-    for value, expected in (('', None), (None, None), ('  ', None), ('1', 1), ('13', 13), (' 13 ', 13), ('9999', 9999)):
-      self.assertEqual(trial_manifest.build_number(value), expected, value)
-    for value in ('0', '013', '-1', '1.5', 'abc', '10000', '13; rm -rf /'):
-      with self.assertRaises(ValueError, msg=value):
-        trial_manifest.build_number(value)
-
   def _version_tree(self, directory, comma):
     root = Path(directory)
     (root / 'openpilot/common').mkdir(parents=True)
     (root / 'openpilot/common/version.h').write_text(f'#define COMMA_VERSION "{comma}"\n')
+    (root / 'CHANGELOG.md').write_text(NOTES + '\n\nsunnypilot Version 2026.002.000\n')
     return root
 
-  def test_label_takes_the_trees_openpilot_version(self):
+  def test_info_takes_the_trees_openpilot_version(self):
     with tempfile.TemporaryDirectory() as directory:
       root = self._version_tree(directory, '1.1')
-      self.assertEqual(trial_manifest.rivpilot_info(root, '1.0-trial-7-2', 1),
-                       {'stamp': '1.0-trial-7-2', 'openpilot_version': '1.1', 'build_number': 1, 'label': 'RivPilot 1.1 · Build 1'})
-      self.assertEqual(trial_manifest.rivpilot_info(root, '1.0-trial-7-2', None)['label'], 'RivPilot 1.1 · trial build')
+      self.assertEqual(trial_manifest.rivpilot_info(root, '1.1-build-1'),
+                       {'kind': 'release', 'stamp': '1.1-build-1', 'openpilot_version': '1.1', 'build_number': 1, 'label': 'RivPilot 1.1 · Build 1'})
+      self.assertEqual(trial_manifest.rivpilot_info(root, '1.1-trial-7-2'),
+                       {'kind': 'trial', 'stamp': '1.1-trial-7-2', 'openpilot_version': '1.1', 'build_number': None, 'label': 'RivPilot 1.1 · trial build'})
+      for stamp in ('1.0-build-1', '1.0-trial-7-2', '1.1-build-0', '1.1', None):
+        with self.assertRaises(ValueError, msg=stamp):
+          trial_manifest.rivpilot_info(root, stamp)
 
-  def test_build_numbers_are_neither_unique_nor_ordered(self):
-    # the same number on two runs, and a lower number after a higher one, both verify: the stamp identifies the build
+  def test_build_json_must_match_the_stamp(self):
     with tempfile.TemporaryDirectory() as directory:
       root = self._version_tree(directory, '1.0')
-      for stamp, number in (('1.0-trial-20-1', 13), ('1.0-trial-21-1', 13), ('1.0-trial-22-1', 2), ('1.0-trial-23-1', None)):
-        trial_manifest.check_rivpilot_info(root, {'rivpilot': trial_manifest.rivpilot_info(root, stamp, number)}, stamp)
 
-  def test_label_must_match_the_build(self):
+      def metadata(stamp):
+        channel, version, notes = trial_manifest.openpilot_info(root, stamp)
+        return {'channel': channel, 'openpilot': {'version': version, 'release_notes': notes}, 'rivpilot': trial_manifest.rivpilot_info(root, stamp)}
+
+      for stamp in ('1.0-build-17', '1.0-build-17-rc1', '1.0-build-17-dev1', '1.0-trial-20-1'):
+        trial_manifest.check_build_info(root, metadata(stamp), stamp)
+
+      stamp = '1.0-build-17-rc1'
+      good = metadata(stamp)
+      block = good['rivpilot']
+      bad = [{**good, 'rivpilot': info} for info in (
+        None, {}, {**block, 'kind': 'release'}, {**block, 'stamp': '1.0-build-17'}, {**block, 'openpilot_version': '1.1'},
+        {**block, 'label': 'RivPilot 1.0 · Build 17'}, {**block, 'build_number': '17'}, {**block, 'build_number': 17.0},
+        {**block, 'extra': 1}, {k: v for k, v in block.items() if k != 'kind'})]
+      bad += [{**good, 'channel': 'rivpilot-1.0-trial'}]
+      bad += [{**good, 'openpilot': {**good['openpilot'], key: value}} for key, value in (
+        ('version', 'RivPilot 1.0-trial-20-1'), ('version', 'RivPilot 1.0 Build 17'), ('release_notes', trial_manifest.TRIAL_NOTES))]
+      # the exact mix that shipped as Build 16: a trial stamp and version under a numbered label
+      bad += [{**metadata('1.0-trial-20-1'), 'rivpilot': {**block, 'kind': 'trial', 'stamp': '1.0-trial-20-1', 'label': 'RivPilot 1.0 · Build 17'}}]
+      for data in bad:
+        with self.assertRaises(ValueError, msg=data):
+          trial_manifest.check_build_info(root, data, stamp)
+
+      # true is not 1
+      stamp = '1.0-build-1'
+      with patch.object(trial_manifest, 'openpilot_info', return_value=('sp-1.0', 'RivPilot 1.0 Build 1', '')):
+        good = metadata(stamp)
+        trial_manifest.check_build_info(root, good, stamp)
+        good['rivpilot']['build_number'] = True
+        with self.assertRaises(ValueError):
+          trial_manifest.check_build_info(root, good, stamp)
+
+  def test_numbered_build_needs_its_own_notes(self):
     with tempfile.TemporaryDirectory() as directory:
       root = self._version_tree(directory, '1.0')
-      good = trial_manifest.rivpilot_info(root, '1.0-trial-20-1', 13)
-      bad = [{}, {**good, 'stamp': '1.0-trial-21-1'}, {**good, 'openpilot_version': '1.1'}, {**good, 'label': 'RivPilot 1.0 · Build 14'},
-             {**good, 'build_number': '13'}, {**good, 'build_number': True}, {**good, 'build_number': 0}, {**good, 'extra': 1}]
-      for info in bad:
-        with self.assertRaises(ValueError, msg=info):
-          trial_manifest.check_rivpilot_info(root, {'rivpilot': info}, '1.0-trial-20-1')
-      with self.assertRaises(ValueError):
-        trial_manifest.check_rivpilot_info(root, {}, '1.0-trial-20-1')
+      with self.assertRaisesRegex(ValueError, 'Build 18'):
+        trial_manifest.openpilot_info(root, '1.0-build-18')
+      self.assertEqual(trial_manifest.openpilot_info(root, '1.0-trial-1-1')[2], trial_manifest.TRIAL_NOTES)
+
+
+class TestCreateAndVerify(PackageTestCase):
+  def test_every_kind_round_trips(self):
+    cases = {
+      ('release', '17', ''): ('1.0-build-17', 'RivPilot 1.0 Build 17', 'RivPilot 1.0 · Build 17', 'sp-1.0', NOTES),
+      ('rc', '17', '1'): ('1.0-build-17-rc1', 'RivPilot 1.0 Build 17 RC1', 'RivPilot 1.0 · Build 17 RC1', 'sp-1.0', NOTES),
+      ('dev', '17', '1'): ('1.0-build-17-dev1', 'RivPilot 1.0 Build 17 dev1', 'RivPilot 1.0 · Build 17 dev1', 'sp-1.0', NOTES),
+      ('', '', ''): ('1.0-trial-123-2', 'RivPilot 1.0-trial-123-2', 'RivPilot 1.0 · trial build', 'rivpilot-1.0-trial', trial_manifest.TRIAL_NOTES),
+    }
+    for (kind, number, stage), (stamp, version, label, channel, notes) in cases.items():
+      with self.subTest(stamp=stamp), tempfile.TemporaryDirectory() as directory:
+        tree, receipt = self.build(directory, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
+        build = json.loads((tree / 'build.json').read_text())
+        self.assertEqual((tree / 'RIVPILOT_BUILD').read_text(), stamp + '\n')
+        self.assertEqual((build['channel'], build['openpilot']['version'], build['openpilot']['release_notes']), (channel, version, notes))
+        self.assertEqual((build['rivpilot']['kind'], build['rivpilot']['stamp'], build['rivpilot']['label']), (kind or 'trial', stamp, label))
+        self.assertTrue(valid_info(build['rivpilot']))
+        self.assertEqual((tree / 'prebuilt').stat().st_size, 0)
+        self.assertEqual(json.loads(receipt.read_text())['run_id'], '123')
+        # the publish job verifies from a plain checkout: no git, no submodules
+        with patch.object(trial_manifest, 'git', side_effect=AssertionError), chdir(directory):
+          trial_manifest.verify(tree, receipt)
+
+  def test_create_refuses_bad_inputs_before_stamping(self):
+    for kind, number, stage in (('trial', '16', ''), ('', '16', ''), ('trial', '', '1'), ('rc', '17', ''), ('dev', '17', ''), ('release', '17', '1'),
+                                ('release', '', ''), ('release', '18', ''), ('beta', '17', '')):
+      with self.subTest(kind=kind, number=number, stage=stage), tempfile.TemporaryDirectory() as directory:
+        with self.assertRaises(ValueError):
+          self.build(directory, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
+        self.assertFalse((Path(directory) / 'tree/build.json').exists())
+
+  def test_verify_rejects_a_renamed_build(self):
+    """Even with a manifest and receipt made to match the altered files, the names must agree with the stamp."""
+    def reseal(tree, receipt, **changes):
+      path = tree / trial_manifest.MANIFEST
+      trial_manifest.write_json(path, {**json.loads(path.read_text()), 'files': trial_manifest.entries(tree), **changes})
+      trial_manifest.write_json(receipt, {**json.loads(receipt.read_text()), 'manifest_sha256': trial_manifest.digest(path)})
+
+    def edit(tree, **changes):
+      build = json.loads((tree / 'build.json').read_text())
+      build['openpilot'].update(changes)
+      trial_manifest.write_json(tree / 'build.json', build)
+
+    with tempfile.TemporaryDirectory() as directory:
+      tree, receipt = self.build(directory, RIVPILOT_RELEASE_KIND='release', RIVPILOT_BUILD_NUMBER='17')
+      edit(tree, version='RivPilot 1.0-trial-123-2')
+      with self.assertRaisesRegex(ValueError, 'Tree differs'):
+        trial_manifest.verify(tree, receipt)
+      reseal(tree, receipt)
+      with self.assertRaisesRegex(ValueError, 'channel, version or release notes'):
+        trial_manifest.verify(tree, receipt)
+      edit(tree, version='RivPilot 1.0 Build 17', release_notes='other')
+      reseal(tree, receipt)
+      with self.assertRaisesRegex(ValueError, 'channel, version or release notes'):
+        trial_manifest.verify(tree, receipt)
+      edit(tree, release_notes=NOTES)
+      reseal(tree, receipt, version='RivPilot 1.0 Build 18')
+      with self.assertRaisesRegex(ValueError, 'Manifest channel or version'):
+        trial_manifest.verify(tree, receipt)
+      reseal(tree, receipt, version='RivPilot 1.0 Build 17', build='1.0-build-18')
+      with self.assertRaisesRegex(ValueError, 'RIVPILOT_BUILD'):
+        trial_manifest.verify(tree, receipt)
+      reseal(tree, receipt, build='1.0-build-17')
+      trial_manifest.verify(tree, receipt)
+
+    with tempfile.TemporaryDirectory() as directory:
+      tree, receipt = self.build(directory)
+      trial_manifest.write_json(receipt, {**json.loads(receipt.read_text()), 'run_attempt': '3'})
+      with self.assertRaisesRegex(ValueError, 'run and attempt'):
+        trial_manifest.verify(tree, receipt)
 
 
 if __name__ == '__main__':
