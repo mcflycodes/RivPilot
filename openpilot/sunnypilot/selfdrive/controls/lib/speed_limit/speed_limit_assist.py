@@ -5,7 +5,6 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import time
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import supported, finite  # device-patch sla-safety
 
 from openpilot.cereal import custom
 from opendbc.car.structs import car
@@ -36,7 +35,7 @@ PRE_ACTIVE_GUARD_PERIOD = {
 }
 SPEED_LIMIT_CHANGED_HOLD_PERIOD = 1  # secs. Time to wait after speed limit change before switching to preActive.
 
-LIMIT_MIN_ACC = -1.2  # m/s^2 Maximum deceleration allowed for limit controllers to provide.
+LIMIT_MIN_ACC = -1.5  # m/s^2 Maximum deceleration allowed for limit controllers to provide.
 LIMIT_MAX_ACC = 1.0   # m/s^2 Maximum acceleration allowed for limit controllers to provide while active.
 LIMIT_MIN_SPEED = 8.33  # m/s, Minimum speed limit to provide as solution on limit controllers.
 LIMIT_SPEED_OFFSET_TH = -1.  # m/s Maximum offset between speed limit and current speed for adapting state.
@@ -54,16 +53,16 @@ class SpeedLimitAssist:
   a_ego: float
   v_offset: float
 
-  def __init__(self, CP: car.CarParams, CP_SP: custom.CarParamsSP, params=None):
-    self.params = Params() if params is None else params  # device-patch sla-shadow: read-only settings for the isolated observer
+  def __init__(self, CP: car.CarParams, CP_SP: custom.CarParamsSP):
+    self.params = Params()
     self.CP = CP
     self.CP_SP = CP_SP
     self.frame = -1
     self.long_engaged_timer = 0
     self.pre_active_timer = 0
     self.is_metric = self.params.get_bool("IsMetric")
-    set_speed_limit_assist_availability(self.CP, self.CP_SP, self.params)
-    self.enabled = self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
+    allowed = set_speed_limit_assist_availability(self.CP, self.CP_SP, self.params)
+    self.enabled = allowed and self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
     self.long_enabled = False
     self.long_enabled_prev = False
     self.is_enabled = False
@@ -83,14 +82,12 @@ class SpeedLimitAssist:
     self._speed_limit = 0.
     self._speed_limit_final_last = 0.
     self.speed_limit_prev = 0.
-    self.speed_limit_valid_prev = 0.  # device-patch sla-rearm: the last limit that was held when seen (0 is "none")
     self.speed_limit_final_last_conv = 0
     self.prev_speed_limit_final_last_conv = 0
     self._distance = 0.
     self.state = SpeedLimitAssistState.disabled
     self._state_prev = SpeedLimitAssistState.disabled
     self.pcm_op_long = CP.openpilotLongitudinalControl and CP.pcmCruise
-    self.rivpilot_supported = supported(CP, CP_SP)  # device-patch sla-safety
 
     self._plus_hold = 0.
     self._minus_hold = 0.
@@ -112,17 +109,12 @@ class SpeedLimitAssist:
     return self._has_speed_limit and bool(self._speed_limit != self.speed_limit_prev)
 
   @property
-  def new_speed_limit(self) -> bool:  # device-patch sla-rearm: a limit held now that differs from the last one held
-    return self.rivpilot_supported and bool(self._speed_limit > 0.) and bool(self._speed_limit != self.speed_limit_valid_prev)
-
-  @property
   def v_cruise_cluster_changed(self) -> bool:
-    # device-patch sla-engagement: the boundary classifies engagement and delayed Resume.
-    return not getattr(self, "rivpilot_ignore_selection_change", False) and bool(self.v_cruise_cluster_conv != self.prev_v_cruise_cluster_conv)
+    return bool(self.v_cruise_cluster_conv != self.prev_v_cruise_cluster_conv)
 
   @property
   def target_set_speed_confirmed(self) -> bool:
-    return self.rivpilot_supported or self.v_cruise_cluster_conv == self.target_set_speed_conv  # device-patch sla-auto-confirm
+    return bool(self.v_cruise_cluster_conv == self.target_set_speed_conv)
 
   @property
   def v_cruise_cluster_below_confirm_speed_threshold(self) -> bool:
@@ -144,17 +136,15 @@ class SpeedLimitAssist:
     # Fallback
     return V_CRUISE_UNSET
 
+  # TODO-SP: SLA's own output_a_target for planner
   def get_a_target_from_control(self) -> float:
-    if (self.rivpilot_supported and self.state == SpeedLimitAssistState.adapting
-        and self._speed_limit_final_last > 0. and self._distance > 0.):
-      return max(LIMIT_MIN_ACC, min(LIMIT_MAX_ACC, self.get_adapting_state_target_acceleration()))
     return self.a_ego
 
   def update_params(self) -> None:
     if self.frame % int(PARAMS_UPDATE_PERIOD / DT_MDL) == 0:
       self.is_metric = self.params.get_bool("IsMetric")
-      set_speed_limit_assist_availability(self.CP, self.CP_SP, self.params)
-      self.enabled = self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
+      allowed = set_speed_limit_assist_availability(self.CP, self.CP_SP, self.params)
+      self.enabled = allowed and self.params.get("SpeedLimitMode", return_default=True) == Mode.assist
 
   def update_buttons(self, release_toggle: int) -> None:
     released = self._release_toggle_prev ^ release_toggle
@@ -185,8 +175,7 @@ class SpeedLimitAssist:
 
   def update_calculations(self, v_cruise_cluster: float) -> None:
     speed_conv = CV.MS_TO_KPH if self.is_metric else CV.MS_TO_MPH
-    self.v_cruise_cluster = max(0., finite(v_cruise_cluster))  # device-patch sla-safety
-    self._speed_limit_final_last = max(0., finite(self._speed_limit_final_last))
+    self.v_cruise_cluster = v_cruise_cluster
 
     # Update current velocity offset (error)
     self.v_offset = self._speed_limit_final_last - self.v_ego
@@ -202,9 +191,7 @@ class SpeedLimitAssist:
     self.target_set_speed_conv = pcm_long_required_max_set_speed_conv if self.pcm_op_long else self.speed_limit_final_last_conv
 
   @property
-  def apply_confirm_speed_threshold(self) -> bool:  # device-patch sla-all-speeds: never ask
-    if self.rivpilot_supported:  # device-patch sla-safety: preserve upstream confirmation elsewhere
-      return False
+  def apply_confirm_speed_threshold(self) -> bool:
     # below CST: always require user confirmation
     if self.v_cruise_cluster_below_confirm_speed_threshold:
       return True
@@ -278,9 +265,7 @@ class SpeedLimitAssist:
 
         # PENDING
         elif self.state == SpeedLimitAssistState.pending:
-          if self.v_cruise_cluster_changed:  # device-patch sla-manual: the driver's set speed wins over automatic activation
-            self.state = SpeedLimitAssistState.inactive
-          elif self.target_set_speed_confirmed:
+          if self.target_set_speed_confirmed:
             self._update_confirmed_state()
           elif self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
@@ -295,19 +280,14 @@ class SpeedLimitAssist:
             self.state = SpeedLimitAssistState.inactive
 
         # INACTIVE
-        elif self.state == SpeedLimitAssistState.inactive:  # device-patch sla-rearm (was: pass)
-          # a lost or returning limit is not a new one: the driver's set speed stands, and a set speed changed on this
-          # very frame wins over the re-arm (device-patch sla-manual)
-          if self.new_speed_limit and not self.v_cruise_cluster_changed:
-            self._update_confirmed_state()
+        elif self.state == SpeedLimitAssistState.inactive:
+          pass
 
     # DISABLED
     elif self.state == SpeedLimitAssistState.disabled:
       if self.long_enabled and self.enabled:
-        # A qualified Rivian cap applies on the first engagement/Resume frame.
-        if self.rivpilot_supported:
-          self._update_confirmed_state()
-        elif not self.long_enabled_prev or self.v_cruise_cluster_changed:
+        # start or reset preActive timer if initially enabled or manual set speed change detected
+        if not self.long_enabled_prev or self.v_cruise_cluster_changed:
           self.long_engaged_timer = int(DISABLED_GUARD_PERIOD / DT_MDL)
 
         elif self.long_engaged_timer <= 0:
@@ -353,9 +333,7 @@ class SpeedLimitAssist:
 
         # INACTIVE
         elif self.state == SpeedLimitAssistState.inactive:
-          if self.v_cruise_cluster_changed:  # device-patch sla-manual: the driver's set speed wins over automatic activation
-            pass
-          elif self.speed_limit_changed:
+          if self.speed_limit_changed:
             self.state = SpeedLimitAssistState.preActive
             self.pre_active_timer = int(PRE_ACTIVE_GUARD_PERIOD[self.pcm_op_long] / DT_MDL)
           elif self._update_non_pcm_long_confirmed_state():
@@ -425,8 +403,6 @@ class SpeedLimitAssist:
 
     # Update change tracking variables
     self.speed_limit_prev = self._speed_limit
-    if self._speed_limit > 0.:
-      self.speed_limit_valid_prev = self._speed_limit  # device-patch sla-rearm
     self.v_cruise_cluster_prev = self.v_cruise_cluster
     self.long_enabled_prev = self.long_enabled
     self.prev_target_set_speed_conv = self.target_set_speed_conv

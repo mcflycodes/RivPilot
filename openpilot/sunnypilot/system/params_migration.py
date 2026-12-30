@@ -5,12 +5,15 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 import json
+import os
+from pathlib import Path
 
 from openpilot.common.swaglog import cloudlog
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import CAR_LIST_JSON_OUT
 
 ONROAD_BRIGHTNESS_MIGRATION_VERSION: str = "1.0"
 ONROAD_BRIGHTNESS_TIMER_MIGRATION_VERSION: str = "1.0"
+TORQUE_CONTROL_TUNE_MIGRATION_VERSION: str = "1.0"
 
 # index → seconds mapping for OnroadScreenOffTimer (SSoT)
 ONROAD_BRIGHTNESS_TIMER_VALUES = {0: 3, 1: 5, 2: 7, 3: 10, 4: 15, 5: 30, **{i: (i - 5) * 60 for i in range(6, 16)}}
@@ -39,11 +42,11 @@ def _resolve_brand(_params) -> str:
 
 def _migrate_car_platform_bundle(_params):
   bundle = _params.get("CarPlatformBundle")
-  if bundle is None:
+  if not isinstance(bundle, dict):
     return
 
   old_platform = bundle.get("platform")
-  if not old_platform:
+  if not isinstance(old_platform, str) or not old_platform:
     return
 
   from opendbc.car.fingerprints import MIGRATION  # lazy: avoids heavy import at module level
@@ -84,24 +87,6 @@ def _migrate_tesla_mads_screen_button(_params):
     cloudlog.exception(f"Error migrating TeslaMadsScreenButton: {e}")
 
 
-def _migrate_rivian_enhanced_mads(_params):
-  # RivianEnhancedMads defaults to Off for fresh installs, but AdventurePilot always ran the enhanced
-  # Rivian MADS before the setting existed. Seed existing Rivian installs with On to keep that.
-  # A fresh install has no known brand yet, so it is skipped and keeps the default; manager_init then
-  # writes that default, so this never seeds after the first boot.
-  try:
-    if _params.get("RivianEnhancedMads") is not None:
-      return
-
-    if _resolve_brand(_params) != "rivian":
-      return
-
-    _params.put_bool("RivianEnhancedMads", True, block=True)
-    cloudlog.info("params_migration: seeded RivianEnhancedMads with On to preserve existing behavior")
-  except Exception as e:
-    cloudlog.exception(f"Error migrating RivianEnhancedMads: {e}")
-
-
 def _migrate_model_bundle_slots(_params):
   # Pre-split, a chestnut user's big-model selection lived in the single
   # ActiveBundle. Seed both slots; validation drops whichever does not match
@@ -119,6 +104,19 @@ def _migrate_model_bundle_slots(_params):
     cloudlog.info("params_migration: seeded ModelManager_ActiveBundleChestnut from ModelManager_ActiveBundle")
   except Exception as e:
     cloudlog.exception(f"Error migrating model bundle slots: {e}")
+
+
+def _migrate_torque_control_tune(_params):
+  # 0.0 was seeded as the default on every device. Only EnforceTorqueControl users could pick a version, so their 0.0 may be a choice
+  if _params.get("TorqueControlTuneMigrated") == TORQUE_CONTROL_TUNE_MIGRATION_VERSION:
+    return
+  try:
+    if _params.get("TorqueControlTune") == 0.0 and not _params.get_bool("EnforceTorqueControl"):
+      _params.remove("TorqueControlTune")
+      cloudlog.info("params_migration: TorqueControlTune 0.0 cleared, default is now v1")
+    _params.put("TorqueControlTuneMigrated", TORQUE_CONTROL_TUNE_MIGRATION_VERSION, block=True)
+  except Exception as e:
+    cloudlog.exception(f"Error migrating TorqueControlTune: {e}")
 
 
 def run_migration(_params):
@@ -158,8 +156,161 @@ def run_migration(_params):
   # seed TeslaMadsScreenButton for existing Tesla installs
   _migrate_tesla_mads_screen_button(_params)
 
-  # seed RivianEnhancedMads for existing Rivian installs
-  _migrate_rivian_enhanced_mads(_params)
-
   # seed the chestnut model slot from the pre-split single slot
   _migrate_model_bundle_slots(_params)
+  try:
+    if _resolve_brand(_params) == "rivian":
+      _validate_rivian_models(_params)
+  except Exception:
+    cloudlog.exception("Rivian model validation failed")
+
+  _migrate_torque_control_tune(_params)
+
+
+# Explicit allowlist. Never copy the params directory, identity, credentials or navigation data.
+_LEGACY_SETTINGS = """
+CurveSpeedControl JetlinkChargePhone JetlinkLink JetlinkProgress JetlinkSpec
+LaneCenteringDeadband LaneCenteringDisplay LaneCenteringE2EAuthority LaneCenteringEnabled LaneCenteringGain
+LaneCenteringOffset LaneCenteringSingleLine LaneCenteringSingleLineEdgeDist LaneCenteringSingleLineLaneDist
+LegacySpeedControl MadsMinEngageSpeed Offroad_ControlMapUnknown Offroad_JetlinkUnavailable OpviewEnabled
+RivPilotCombinedSpeed RivPilotDefaultsVersion RivPilotSetSpeedCeiling RivPilotSpeedRecovery RivianAggressiveTune
+RivianAngleSaturated RivianAngleSteerMinSpeed RivianAngleSteerPhase RivianEnableAngleSteering RivianEnhancedMads
+RivianForceTorqueSteer RivianForceTorqueSteerReq RivianOfftrackCompensationEnabled RivianOfftrackCompensationGain
+SPFollowingTimeOffset SPStopDistance SPStopDistancePersonality ScreenSaverCustomText ScreenSaverLogo ScreenSaverText
+SpeedLimitAssistLossChime SpeedLimitSignConfirmedRaise SpeedLimitMode SpeedLimitOffsetType SpeedLimitValueOffset
+RivPilotPersonalitySpeedOffset SpeedLimitPolicy SmartCruiseControlMap SmartCruiseControlVision
+Mads MadsSteeringMode MadsMainCruiseAllowed MadsUnifiedEngagementMode SunnylinkEnabled RivianResumeEnabled
+TorqueControlTune OnroadScreenOffBrightness OnroadScreenOffTimer LongitudinalPersonality
+ModelManager_ActiveBundle ModelManager_ActiveBundleChestnut ModelManager_ActiveBundleUSBGPU
+""".split()
+
+
+def _publish(path: Path, data: dict, *, first=False):
+  tmp = path.with_suffix(".tmp")
+  tmp.unlink(missing_ok=True)
+  try:
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+      json.dump(data, file)
+      file.flush()
+      os.fsync(file.fileno())
+    if first:
+      os.link(tmp, path)
+    else:
+      os.replace(tmp, path)
+  finally:
+    tmp.unlink(missing_ok=True)
+  fd = os.open(path.parent, os.O_DIRECTORY)
+  try:
+    os.fsync(fd)
+  finally:
+    os.close(fd)
+
+
+def _read_snapshot(path: Path) -> dict:
+  try:
+    data = json.loads(path.read_bytes())
+    if not isinstance(data, dict):
+      raise ValueError
+    values = data.get("values", {}) if path.suffix == ".state" else data
+    if not isinstance(values, dict):
+      raise ValueError
+    for value in values.values():
+      bytes.fromhex(value)
+    return data
+  except FileNotFoundError:
+    return {}
+  except (TypeError, ValueError, RecursionError):
+    path.rename(path.with_suffix(path.suffix + ".corrupt"))
+    return {}
+
+
+def _snapshot(params, active: Path, state: Path, deferred: bool) -> dict[str, bytes]:
+  # The first archive is for recovery only. A rollback can remove the params marker.
+  backup = active.with_suffix(".rivpilot-v1.json")
+  original = _read_snapshot(backup)
+  live = {key: path.read_bytes().hex() for key in _LEGACY_SETTINGS
+          if (path := active / key).is_file() and not path.is_symlink()}
+  if not backup.exists():
+    _publish(backup, live, first=True)
+    original = live
+
+  previous = _read_snapshot(state)
+  if previous.get("status") in ("deferred", "in progress"):
+    # Only unknown keys can disappear during cleanup. Live settings (including
+    # deletions) win even if the owner edited them after an interrupted boot.
+    known = {key.decode() for key in params.all_keys()}
+    for key, value in previous.get("values", original).items():
+      if key not in known and key in _LEGACY_SETTINGS:
+        live.setdefault(key, value)
+  _publish(state, {"status": "deferred" if deferred else "in progress", "values": live})
+  return {key: bytes.fromhex(value).strip() for key, value in live.items()}
+
+
+def migrate_rivpilot(params):
+  """Run before clear_all deletes unknown keys. Leave cleanup itself to Params."""
+  if params.get_bool("RivPilotSettingsMigrated"):
+    return
+  active = Path(params.get_param_path())
+  state = active.with_suffix(".rivpilot-v1.state")
+  brand = _resolve_brand(params)
+  if brand != "rivian":
+    # Missing fingerprint: preserve legacy settings before cleanup, defer vehicle-specific writes.
+    if not brand and any((active / key).exists() for key in ("RivPilotDefaultsVersion", "RivianEnhancedMads", "JetlinkLink")):
+      _snapshot(params, active, state, deferred=True)
+    return
+
+  old = _snapshot(params, active, state, deferred=False)
+
+  def number(key, valid, default):
+    try:
+      value = int(old[key])
+    except (KeyError, ValueError):
+      return default
+    return value if value in valid and str(value).encode() == old[key] else default
+
+  percentage = old.get("SpeedLimitOffsetType") == b"2"
+  # Publish percentage mode last so a partial migration cannot activate a fixed value or profile.
+  settings = {
+    "SpeedLimitMode": number("SpeedLimitMode", (0, 1, 3), 1),
+    "SpeedLimitValueOffset": number("SpeedLimitValueOffset", range(-30, 31), 0) if percentage else 0,
+    "RivPilotPersonalitySpeedOffset": percentage and old.get("RivPilotPersonalitySpeedOffset") == b"1",
+    "SpeedLimitOffsetType": 2,
+    "SpeedLimitPolicy": 0,
+    "SmartCruiseControlMap": False,
+    "SmartCruiseControlVision": False,
+    "MadsSteeringMode": number("MadsSteeringMode", range(3), 0),
+    "LongitudinalPersonality": number("LongitudinalPersonality", range(3), 1),
+  }
+  for key in ("Mads", "MadsMainCruiseAllowed", "MadsUnifiedEngagementMode", "SunnylinkEnabled", "RivianResumeEnabled"):
+    if key in old:
+      settings[key] = old[key] == b"1" if old[key] in (b"0", b"1") else params.get_default_value(key)
+  for key, value in settings.items():
+    params.put(key, value, block=True)
+    if params.get(key) != value:
+      cloudlog.error(f"RivPilot migration failed to persist {key}")
+      return
+  _publish(state, {"status": "complete"})
+  params.put_bool("RivPilotSettingsMigrated", True, block=True)
+  if not params.get_bool("RivPilotSettingsMigrated"):
+    cloudlog.error("Could not persist RivPilot migration marker")
+
+
+def _validate_rivian_models(params):
+  # Manager can launch modeld before the offroad catalog refresh. Check local files first.
+  from openpilot.selfdrive.modeld.helpers import chestnut_present
+  from openpilot.sunnypilot.models.fetcher import get_cached_bundles
+  from openpilot.sunnypilot.models.helpers import ACTIVE_BUNDLE_KEYS, _bundle_needs_reset, get_selected_bundle
+
+  for source, key in ACTIVE_BUNDLE_KEYS.items():
+    try:
+      if (source == "chestnut" and not chestnut_present()) or params.get(key) is None:
+        continue
+      bundle = get_selected_bundle(params, source)
+      if (bundle is not None and bundle.runner == "tinygrad" and bundle.models and
+          all(Path(m.artifact.fileName).name == m.artifact.fileName and m.artifact.fileName and
+              m.artifact.downloadUri.sha256 for m in bundle.models) and
+          not _bundle_needs_reset(bundle, get_cached_bundles(params, source) or None)):
+        continue
+    except Exception:
+      cloudlog.exception(f"Failed to validate {key}, reverting to default")
+    params.remove(key)

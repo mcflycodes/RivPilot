@@ -9,6 +9,7 @@ from openpilot.cereal import custom
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.common import Mode as SpeedLimitMode
 
 
@@ -29,7 +30,7 @@ def set_speed_limit_assist_availability(CP: car.CarParams, CP_SP: custom.CarPara
 
   is_release = params.get_bool("IsReleaseSpBranch")
   disallow_in_release = CP.brand == "tesla" and is_release
-  always_disallow = False  # device-patch sla-rivian (was CP.brand == "rivian")
+  always_disallow = CP.brand == "rivian"
   allowed = True
 
   if disallow_in_release or always_disallow:
@@ -38,7 +39,8 @@ def set_speed_limit_assist_availability(CP: car.CarParams, CP_SP: custom.CarPara
   if not CP.openpilotLongitudinalControl and CP_SP.pcmCruiseSpeed:
     allowed = False
 
-  if not allowed:
+  # Preserve the mode for an unrecognized car and for Rivian's camera speed ceiling.
+  if not allowed and not always_disallow and is_car_recognized(CP.brand):
     if params.get("SpeedLimitMode", return_default=True) == SpeedLimitMode.assist:
       params.put("SpeedLimitMode", int(SpeedLimitMode.warning), block=True)
 

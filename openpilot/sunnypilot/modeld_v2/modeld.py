@@ -6,7 +6,7 @@ This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from functools import partial
 import gc
 import os
@@ -28,6 +28,7 @@ from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
 from openpilot.common.swaglog import cloudlog
+from openpilot import jetlink_adapter
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -35,8 +36,7 @@ from openpilot.common.realtime import config_realtime_process, DT_MDL
 from openpilot.common.transformations.camera import DEVICE_CAMERAS
 from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
-from openpilot.selfdrive.controls.lib.lane_change_override import bsm_data_valid
-from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_lat_smooth_seconds
+from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, lateral_timing
 from openpilot.selfdrive.modeld.modeld import ChestnutGpuState
 
 from openpilot.sunnypilot.modeld_v2.fill_model_msg import fill_model_msg, fill_pose_msg, PublishState, get_curvature_from_output
@@ -53,7 +53,6 @@ from openpilot.sunnypilot.modeld_v2.frame_fusion import fused_with_warp
 from openpilot.sunnypilot.modeld_v2.model_adapters import get_model_adapter
 from openpilot.sunnypilot.models.helpers import get_active_bundle
 from openpilot.sunnypilot.selfdrive.controls.lib.relc import RoadEdgeLaneChangeController
-from openpilot.sunnypilot import jetlink_adapter
 
 PROCESS_NAME = "openpilot.selfdrive.modeld.modeld_tinygrad"
 BIG_MODEL_TIMEOUT = 60
@@ -89,6 +88,7 @@ class FrameMeta:
 
 
 class ModelState(ModelStateBase):
+  frame_drop_ratio: float
   inputs: dict[str, np.ndarray]
   prev_desire: np.ndarray
 
@@ -150,6 +150,13 @@ class ModelState(ModelStateBase):
     self.run(dummy_frames, transforms, dummy_inputs)
     self.adapter.reset_warmup_buffers()
     self.prev_desire[:] = 0
+
+  def clear_turn_desire(self) -> None:
+    for name, queue in self.adapter.input_queues.items():
+      if 'desire' in name and queue.shape[-1] == self.constants.DESIRE_LEN:
+        # written through the host mapping: a tensor op here compiles a kernel mid-drive, ~0.5 s on the first turn
+        history = np.frombuffer(queue.uop.buffer.as_memoryview(allow_zero_copy=True), dtype=queue.dtype.fmt).reshape(queue.shape)
+        history[..., [log.Desire.turnLeft, log.Desire.turnRight]] = 0
 
   @property
   def mlsim(self) -> bool:
@@ -227,9 +234,6 @@ class ModelState(ModelStateBase):
       if 'planplus' in outputs and 'plan' in outputs:
         outputs['plan'] = outputs['plan'] + outputs['planplus']
 
-    # the .numpy() above waited for the GPU: the next_* outputs are complete and may become the next run's inputs
-    self.adapter.swap_states()
-
     if 'desired_curvature' in outputs and 'prev_desired_curv' in self.numpy_inputs:
       buf = self.numpy_inputs['prev_desired_curv']
       buf[0, :-1] = buf[0, 1:]
@@ -239,8 +243,7 @@ class ModelState(ModelStateBase):
 
   def get_action_from_model(self, model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
                             lat_action_t: float, long_action_t: float, v_ego: float,
-                            blendful: Callable[[float], float] | None = None,
-                            lat_smooth_seconds: float | None = None) -> log.ModelDataV2.Action:
+                            lat_smoothing: float, blendful: Callable[[float], float] | None = None) -> log.ModelDataV2.Action:
     if 'action' not in model_output:
       plan = model_output['plan'][0]
       desired_accel = get_accel_from_plan(plan[:, Plan.VELOCITY][:, 0], plan[:, Plan.ACCELERATION][:, 0], self.constants.T_IDXS,
@@ -260,12 +263,23 @@ class ModelState(ModelStateBase):
 
     if self.generation is not None and self.generation >= 10: # smooth curvature for post FOF models
       if v_ego > self.MIN_LAT_CONTROL_SPEED:
-        lat_smooth = self.LAT_SMOOTH_SECONDS if lat_smooth_seconds is None else lat_smooth_seconds
-        desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_smooth)
+        desired_curvature = smooth_value(desired_curvature, prev_action.desiredCurvature, lat_smoothing)
       else:
         desired_curvature = prev_action.desiredCurvature
 
     return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature), desiredAcceleration=float(desired_accel), shouldStop=bool(stop))
+
+
+def clear_finished_turn(turn_clear_pending: bool, turn_frames: int, desire_state: Sequence[float],
+                        model: ModelState, small_model: ModelState | None) -> bool:
+  # A re-pulse sent late in a turn outlives it and reads as another turn coming.
+  if turn_frames > 0:
+    return False
+  if turn_clear_pending and desire_state[log.Desire.turnLeft] + desire_state[log.Desire.turnRight] < 0.1:
+    for turn_model in filter(None, (model, small_model)):
+      turn_model.clear_turn_desire()
+    return False
+  return turn_clear_pending
 
 
 def main(demo=False):
@@ -274,13 +288,10 @@ def main(demo=False):
   cloudlog.bind(daemon=PROCESS_NAME)
   setproctitle(PROCESS_NAME)
 
-  # The cable reads before a chestnut enumerates, but with Jetlink on the cable
-  # is usually the phone: jetlink mirrors the phone's pick into the chestnut
-  # bundle, so a bare cable would send modeld after a chestnut that isn't
-  # there, and HOOKS.prepare() stands down for it. A chestnut that enumerates
-  # still counts
-  CHESTNUT = (_find_driving_pkl(get_active_bundle(chestnut=True)) is not None and
-              (chestnut_present() or (cable_connected() and not jetlink_adapter.link_on())))
+  HOOKS = jetlink_adapter.hooks()
+  # The USB cable alone may be a Jetlink host. A detected Chestnut still takes precedence.
+  CHESTNUT = _find_driving_pkl(get_active_bundle(chestnut=True)) is not None and \
+    (chestnut_present() or (cable_connected() and not jetlink_adapter.link_on()))
   if CHESTNUT:
     from tinygrad.runtime.ops_amd import AMDDevice
     AMDDevice.wait_timeout_ms = 3000
@@ -288,7 +299,6 @@ def main(demo=False):
   params = Params()
   params.put_bool("ChestnutLoading", CHESTNUT)
   params.remove("ChestnutActive")
-  HOOKS = jetlink_adapter.hooks()
 
   gc.disable()
 
@@ -347,26 +357,21 @@ def main(demo=False):
   small_model = ModelState(cam_w=cam_w, cam_h=cam_h, chestnut=False) if model is None or CHESTNUT else None
   if model is None:
     model = small_model
-
-  # before going realtime: the GPU thread it starts would inherit SCHED_FIFO 54 on core 7
-  if HOOKS.prepare(CHESTNUT):
-    # the joining model drives as small_model until the big model is ready
-    assert small_model is not None
-    model = HOOKS.attach(model, small_model, vipc_client_main.width, vipc_client_main.height)
-  config_realtime_process(7, 54)
-
   params.put_bool("ChestnutLoading", False)
   assert model is not None
   cloudlog.warning(f"models loaded in {time.monotonic() - st:.1f}s, modeld starting")
 
+  local_model = model  # Only the local runners own turn-desire queues.
+  # Start Jetlink's GPU thread before it could inherit SCHED_FIFO on core 7.
+  if HOOKS.prepare(CHESTNUT):
+    model = HOOKS.attach(model, small_model, cam_w, cam_h)
   config_realtime_process(7, 54)
 
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry", "modelDataV2SP"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay", "carStateSP"],
-                  ignore_alive=["carStateSP"], ignore_valid=["carStateSP"], ignore_avg_freq=["carStateSP"])
+                  "carControl", "controlsState", "lateralDelay"])
 
   publish_state = PublishState()
   chestnut_state = ChestnutGpuState(pm, model.chestnut) if CHESTNUT else None
@@ -394,17 +399,17 @@ def main(demo=False):
   cloudlog.info("modeld got CarParams: %s", CP.brand)
 
   # TODO Move smooth seconds to action function
-  long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
 
-  DH = DesireHelper(CP.brand)
-  desire_frames = [q.shape[0] for m in (model, small_model) if m is not None for name, q in m.adapter.input_queues.items() if 'desire' in name]
+  DH = DesireHelper()
+  desire_frames = [q.shape[0] for m in (local_model, small_model) if m is not None for name, q in m.adapter.input_queues.items() if 'desire' in name]
   if desire_frames:
     DH.turn_repulse = min(desire_frames) - 2
   meta_constants = load_meta_constants()
   RELC = RoadEdgeLaneChangeController()
   blendful = Blendful()
   blendful_enabled = False
+  turn_clear_pending = False
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -449,13 +454,10 @@ def main(demo=False):
       model.PLANPLUS_CONTROL = params.get("PlanplusControl", return_default=True)
       camera_offset_helper.load_offset(params)
       blendful_enabled = params.get_bool("Blendful")
-    # the car's speed-scheduled crawl smoothing (CP.lateralSmoothSeconds), as stock modeld and controlsd use;
-    # the model's own `lat` override still applies when it is larger. Only post-FOF models smooth (generation >= 10).
-    lat_smooth_seconds = model.LAT_SMOOTH_SECONDS
-    generation = getattr(model, 'generation', None)
-    if generation is not None and generation >= 10:
-      lat_smooth_seconds = max(lat_smooth_seconds, get_lat_smooth_seconds(v_ego, CP.lateralSmoothSeconds))
-    lat_delay = model.lat_delay + lat_smooth_seconds
+    # The joined model uses stock timing and has no sunnypilot bundle generation.
+    jetlink_big = model.chestnut and not CHESTNUT
+    post_fof = jetlink_big or (model.generation is not None and model.generation >= 10)
+    lat_delay, lat_smoothing = lateral_timing(CP.brand, v_ego, model.lat_delay, model.LAT_SMOOTH_SECONDS, post_fof=post_fof)
     if sm.updated["extrinsicsCalibration"] and sm.seen['narrowRoadCameraState'] and sm.seen['deviceState']:
       device_from_calib_euler = np.array(sm["extrinsicsCalibration"].rpyCalib, dtype=np.float32)
       dc = DEVICE_CAMERAS[(str(sm['deviceState'].deviceType), str(sm['narrowRoadCameraState'].sensor))]
@@ -482,7 +484,7 @@ def main(demo=False):
     run_count = run_count + 1
 
     frame_drop_ratio = frames_dropped / (1 + frames_dropped)
-    model.frame_drop_ratio = frame_drop_ratio   # before model.run()
+    model.frame_drop_ratio = frame_drop_ratio  # Jetlink hands back when the host lags.
 
     bufs = {name: buf_extra if 'big' in name else buf_main for name in model.vision_input_names}
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
@@ -491,18 +493,18 @@ def main(demo=False):
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
     lat_action_t = lat_delay + frame_delay + action_delay
+    long_delay = CP.longitudinalActuatorDelay + model.LONG_SMOOTH_SECONDS
     long_action_t = long_delay + frame_delay + action_delay
 
     inputs:dict[str, np.ndarray] = {
+      # The big model always needs action_t, even when the local model ignores it.
+      'action_t': np.array([lat_action_t, long_action_t], dtype=np.float32),
       model.desire_key: vec_desire,
       'traffic_convention': traffic_convention,
     }
 
     if 'lateral_control_params' in model.numpy_inputs:
       inputs['lateral_control_params'] = np.array([v_ego, lat_delay], dtype=np.float32)
-
-    # a joining large model always needs action_t, even when the small model does not read it
-    inputs['action_t'] = np.array([lat_action_t, long_action_t], dtype=np.float32)
 
     if 'speed_limit' in model.numpy_inputs:
       inputs['speed_limit'] = np.zeros(1, dtype=np.float32)
@@ -518,15 +520,15 @@ def main(demo=False):
       cloudlog.exception("big model failed, fall back to small")
       params.put_bool("ChestnutActive", False)
       assert small_model is not None
-      model = small_model
+      local_model = model = small_model
       if chestnut_state is not None:
         chestnut_state.big = False
       run_count = 0
       model_output = None
     mt2 = time.perf_counter()
     model_execution_time = mt2 - mt1
-    if HOOKS.handed_over(model):                # after model.run()
-      run_count = 0
+    if HOOKS.handed_over(model):
+      run_count = 0  # Restart the drop filter's warmup on a swap or hand-back.
 
     if model_output is not None:
       modelv2_send = messaging.new_message('modelV2')
@@ -537,9 +539,8 @@ def main(demo=False):
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       blendful_active = desire == log.Desire.none and DH.lane_change_state == log.LaneChangeState.off
-      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
-                                           partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled),
-                                           lat_smooth_seconds=lat_smooth_seconds)
+      action = model.get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smoothing,
+                                           partial(blendful.update, model_output, v_ego, blendful_active, enabled=blendful_enabled))
       prev_action = action
       fill_model_msg(drivingdata_send, modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
@@ -551,7 +552,9 @@ def main(demo=False):
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge, bsm_valid=bsm_data_valid(sm))
+      turn_clear_pending = turn_clear_pending or DH.turn_frames > 0
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
+      turn_clear_pending = clear_finished_turn(turn_clear_pending, DH.turn_frames, desire_state, local_model, small_model)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
       mdv2sp_send.valid = modelv2_send.valid

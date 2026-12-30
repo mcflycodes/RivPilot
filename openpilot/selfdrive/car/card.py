@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import os
 import time
-from typing import TYPE_CHECKING, cast
 import threading
 
 import openpilot.cereal.messaging as messaging
@@ -9,9 +8,6 @@ import openpilot.cereal.messaging as messaging
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 
-from openpilot.sunnypilot.selfdrive.car.rivian_tsr import RivianTSR, publish_shadow
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.speed_limit_resolver import effective_offset_value
-from openpilot.sunnypilot.selfdrive.controls.lib.speed_limit.assist_safety import supported as defaults_supported
 from openpilot.common.params import Params
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog, ForwardingHandler
@@ -24,7 +20,8 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.selfdrive.car.helpers import convert_carControlSP, convert_to_capnp
+from openpilot.selfdrive.car.rivian_ext import RivianHarness, check_angle_memory
+from openpilot.selfdrive.car.helpers import convert_to_capnp
 
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience, set_car_specific_params
 from openpilot.sunnypilot.selfdrive.car import interfaces as sunnypilot_interfaces
@@ -66,10 +63,6 @@ def can_comm_callbacks(logcan: messaging.SubSocket, sendcan: messaging.PubSocket
   return can_recv, can_send
 
 
-if TYPE_CHECKING:
-  from opendbc.car.rivian.carstate import CarState as RivianCarState
-
-
 class Car:
   CI: CarInterfaceBase
   RI: RadarInterfaceBase
@@ -79,7 +72,7 @@ class Car:
 
   def __init__(self, CI=None, RI=None) -> None:
     self.can_sock = messaging.sub_sock('can', timeout=20)
-    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents', 'vehicleParameters'] + ['carControlSP', 'longitudinalPlanSP'])
+    self.sm = messaging.SubMaster(['pandaStates', 'carControl', 'onroadEvents'] + ['carControlSP', 'longitudinalPlanSP'])
     self.pm = messaging.PubMaster(['sendcan', 'carState', 'carParams', 'carOutput', 'radarTracks'] + ['carParamsSP', 'carStateSP'])
 
     self.can_rcv_cum_timeout_counter = 0
@@ -131,6 +124,8 @@ class Car:
       self.CI, self.CP, self.CP_SP = CI, CI.CP, CI.CP_SP
       self.RI = RI
 
+    check_angle_memory(self.CP, self.params)
+    self.late_marker_seen = False
     self.CP.alternativeExperience = 0
     # mads
     set_alternative_experience(self.CP, self.CP_SP, self.params)
@@ -189,37 +184,11 @@ class Car:
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
 
-    self.rivian_tsr = RivianTSR() if defaults_supported(self.CP, self.CP_SP) else None
-    self.rivian_tsr_offset = (0, 0, None)
-    self.last_rivian_tsr_error = -float('inf')
-    self._read_rivian_tsr_params()
+    self.rivian = RivianHarness.create(self.CI, self.params)
+    self.stream_stopped = False
 
     # card is driven by can recv, expected at 100Hz
     self.rk = Ratekeeper(100, print_delay_threshold=None)
-
-  def update_engagement_feedback(self, CS: car.CarState) -> None:
-    # Discard delayed feedback from an earlier frame if this frame is a gear
-    # operation. Gear selection must not display an ADAS no-entry alert.
-    gear_operation = getattr(self.CI.CS, 'stalk_gear_operation', False)
-    # An ACC engage press the car port hid from the stock cruise ECU because openpilot couldn't engage (see
-    # openpilot_engageable). Surface it as an enable attempt so selfdrived shows the usual noEntry alert with the
-    # reason. selfdrived drops it if there is no NO_ENTRY event by then, so it can never engage openpilot.
-    if getattr(self.CI.CC, 'engage_request_blocked', False):
-      self.CI.CC.engage_request_blocked = False
-      CS.buttonEnable = not gear_operation
-
-    # An ACC engage press openpilot passed on but the stock cruise ECU declined (Rivian ACM not ready yet, or below
-    # its minimum speed without a lead). Surface it the same way with a NO_ENTRY reason, so the driver sees why.
-    refused = getattr(self.CI.CC, 'engage_request_refused', None)
-    if refused is not None:
-      self.CI.CC.engage_request_refused = None
-      if gear_operation:
-        return
-      CS.buttonEnable = True
-      if refused == 'notReady':
-        CS.carNotReady = True
-      else:
-        CS.blockPcmEnable = True
 
   def state_update(self) -> tuple[car.CarState, custom.CarStateSP, structs.RadarDataT | None]:
     """carState update loop, driven by can"""
@@ -228,16 +197,14 @@ class Car:
     can_list = can_capnp_to_list(can_strs)
 
     # Update carState from CAN
-    # A hold-release gesture must not become a speed choice in Rivian's PCM set-speed decoder.
-    if self.CP.brand == "rivian":
-      # Rivian-only extension to the generic CarStateBase. Used solely to
-      # preserve a disable gesture, never to authorize a new MADS engagement.
-      cast('RivianCarState', self.CI.CS).mads_enabled = bool(self.sm['carControlSP'].mads.enabled)
-      combined = self.sm['longitudinalPlanSP'].combinedSpeed
-      self.CI.CS.combined_hold = bool(combined.enabled and (combined.holdStop or combined.go))
+    if self.rivian is not None and self.rivian.release.receive(non_blocking=True):
+      self.rivian.CS.transport_lost = True
     CS, CS_SP = self.CI.update(can_list)
-
-    self.update_engagement_feedback(CS)
+    if self.CP.brand == "rivian" and not self.late_marker_seen and getattr(self.CI, "unexpected_angle", False):
+      check_angle_memory(self.CP, self.params, late_marker=True)
+      self.late_marker_seen = True
+    if self.rivian is not None:
+      self.rivian.update_state(CS)
     CS_SP = convert_to_capnp(CS_SP)
 
     # Update radar tracks from CAN
@@ -264,62 +231,7 @@ class Car:
     CS.vCruise = float(self.v_cruise_helper.v_cruise_kph)
     CS.vCruiseCluster = float(self.v_cruise_helper.v_cruise_cluster_kph)
 
-    self._update_rivian_tsr(CS, CS_SP, can_list)
-
     return CS, CS_SP, RD
-
-  def _read_rivian_tsr_params(self):
-    if self.rivian_tsr is not None:
-      offset_type = self.params.get('SpeedLimitOffsetType', return_default=True)
-      stored_offset = self.params.get('SpeedLimitValueOffset', return_default=True)
-      # selfdrived persists distance-button changes. Card has no selfdriveState
-      # subscription; cache the enabled profile with the other offset settings.
-      personality = None
-      try:
-        if self.params.get_bool('RivPilotPersonalitySpeedOffset'):
-          personality = self.params.get('LongitudinalPersonality', return_default=True)
-      except Exception:
-        # A profile lookup failure uses the stored offset, not a camera fault.
-        try:
-          from openpilot.sunnypilot.exception_guard import log_exception
-          log_exception(self, 'Rivian personality lookup failed')
-        except Exception:
-          pass  # Even a broken logger import must leave card running.
-      self.rivian_tsr_offset = (offset_type, stored_offset, personality)
-
-  def _update_rivian_tsr(self, CS, CS_SP, can_list):
-    if self.rivian_tsr is None:
-      return
-    offset_type, stored_offset, personality = self.rivian_tsr_offset
-    try:
-      offset = float(effective_offset_value(offset_type, stored_offset, personality is not None, personality))
-    except Exception:
-      try:
-        from openpilot.sunnypilot.exception_guard import log_exception
-        log_exception(self, 'Rivian speed offset calculation failed')
-      except Exception:
-        pass  # Even a broken logger import must leave card running.
-      offset = stored_offset  # Offset failures must not reset or fault the camera observer.
-    now = time.monotonic()
-    try:
-      camera_limit = self.rivian_tsr.update(can_list, now)
-      resolver = self.sm['longitudinalPlanSP'].speedLimit.resolver
-      map_limit = resolver.speedLimit if (self.sm.alive['longitudinalPlanSP'] and self.sm.valid['longitudinalPlanSP']
-                                         and resolver.speedLimitValid) else 0.
-      publish_shadow(CS_SP, camera_limit, CS.vCruiseCluster / 3.6, map_limit, offset_type, offset, self.is_metric,
-                     fault=self.rivian_tsr.fault, faults=self.rivian_tsr.faults, session=self.rivian_tsr.session)
-    except Exception:
-      # Reset state without reconstructing the DBC parser on the control thread.
-      self.rivian_tsr.reset()
-      CS_SP.rivianCameraLimitValid = False
-      CS_SP.rivianCameraFault = True
-      CS_SP.rivianCameraFaultCount = self.rivian_tsr.faults & 0xFFFFFFFF
-      CS_SP.rivianCameraSession = self.rivian_tsr.session & 0xFFFFFFFF
-      CS_SP.rivianCameraLimit = CS_SP.rivianCameraShadowCap = CS_SP.rivianCameraMapDisagreement = 0.
-      CS_SP.rivianCameraMapValid = False
-      if now - self.last_rivian_tsr_error >= 10.:
-        self.last_rivian_tsr_error = now
-        cloudlog.exception('Rivian camera display observer failed closed')
 
   def state_publish(self, CS: car.CarState, CS_SP: custom.CarStateSP, RD: structs.RadarDataT | None):
     """carState and carParams publish loop"""
@@ -375,20 +287,20 @@ class Car:
       self.params.put_bool("ControlsReady", True)
 
     if self.sm.all_alive(['carControl']):
-      # feed vehicleParameters to carcontrollers that build their own angle command (Rivian)
-      if (update_live_params := getattr(self.CI.CC, 'update_live_params', None)) is not None and self.sm.all_checks(['vehicleParameters']):
-        lp = self.sm['vehicleParameters']
-        update_live_params(lp.roll, lp.angleOffsetDeg)
-
+      self.stream_stopped = False
       # send car controls over can
       now_nanos = self.can_log_mono_time if REPLAY else int(time.monotonic() * 1e9)
-      # tell the car port whether selfdrived would refuse an engagement (any NO_ENTRY event), so ports whose stock
-      # cruise ECU faults when it enters ACC without openpilot following (e.g. Rivian ACM) can keep it out of ACC
-      self.CI.CC.openpilot_engageable = not any(e.noEntry for e in self.sm['onroadEvents'])
-      self.last_actuators_output, can_sends = self.CI.apply(CC, convert_carControlSP(CC_SP), now_nanos)
+      if self.rivian is not None:
+        self.rivian.update_controls(self.sm['onroadEvents'])
+      self.last_actuators_output, can_sends = self.CI.apply(CC, CC_SP, now_nanos)
       self.pm.send('sendcan', can_list_to_can_capnp(can_sends, msgtype='sendcan', valid=CS.canValid))
 
       self.CC_prev = CC
+    elif self.rivian is not None:
+      self.rivian.CS.transport_lost = True
+      if not self.stream_stopped:
+        self.pm.send("sendcan", can_list_to_can_capnp([], msgtype="sendcan", valid=False))
+        self.stream_stopped = True
 
   def step(self):
     CS, CS_SP, RD = self.state_update()
@@ -411,7 +323,8 @@ class Car:
 
       # sunnypilot
       self.v_cruise_helper.read_custom_set_speed_params()
-      self._read_rivian_tsr_params()
+      if self.rivian is not None:
+        self.rivian.read_params()
 
       time.sleep(0.1)
 
@@ -421,21 +334,18 @@ class Car:
     try:
       t.start()
       while True:
-        t_step = time.monotonic()
         self.step()
-        step_ms = (time.monotonic() - t_step) * 1000.
-        if step_ms > 40.:
-          cloudlog.event("card slow step", step_ms=step_ms, error=True)
         self.rk.monitor_time()
     finally:
       e.set()
+      if self.rivian is not None and not self.stream_stopped:
+        # Explicit end of stream. A silent crash is separately bounded by pandad.
+        self.pm.send('sendcan', can_list_to_can_capnp([], msgtype='sendcan', valid=False))
       t.join()
 
 
 def main():
-  # card shares core 4 with selfdrived and controlsd. One notch higher lets it preempt a slow step in either, so the
-  # car keeps getting its commands on time (Rivian's VDM latches an ACC fault after ~80ms without ACM_longitudinalRequest)
-  config_realtime_process(4, Priority.CTRL_HIGH + 1)
+  config_realtime_process(4, Priority.CTRL_HIGH)
   car = Car()
   car.card_thread()
 

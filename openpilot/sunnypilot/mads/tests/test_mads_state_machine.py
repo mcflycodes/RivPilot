@@ -42,6 +42,8 @@ class MockMADS:
 
 class TestMADSStateMachine(OpenpilotTestCase):
   def setup_method(self):
+    # make_event replaces the real lkasEnable mapping. Restore it for subsequent MADS tests.
+    self.addCleanup(EVENTS_SP.__setitem__, 0, EVENTS_SP[0])
     mocker = self._fixture("mocker")
     self.mads = MockMADS(mocker)
     self.state_machine = StateMachine(self.mads)

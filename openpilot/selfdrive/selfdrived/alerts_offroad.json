@@ -1,7 +1,7 @@
 {
-  "Offroad_ControlMapUnknown": {
-    "text": "Control map UNKNOWN. Combined speed will rely on the driving model where map evidence is unavailable. Maps download automatically while parked on unmetered internet.",
-    "severity": 0
+  "Offroad_PandaRecoveryFailed": {
+    "text": "Internal panda recovery failed. openpilot is unavailable. Reboot the device to retry.",
+    "severity": 1
   },
   "Offroad_TemperatureTooHigh": {
     "text": "Device overheated. The system is cooling down before starting. Current internal component temperature: %1.",
@@ -28,6 +28,10 @@
     "text": "Chestnut model error. Restart the car to retry.",
     "severity": 0
   },
+  "Offroad_JetlinkUnavailable": {
+    "text": "Jetlink unavailable: %1",
+    "severity": 0
+  },
   "Offroad_ChestnutNotDetected": {
     "text": "Chestnut not detected. Check USB and 12V connections, then restart the car.",
     "severity": 0
@@ -46,10 +50,6 @@
   },
   "Offroad_ChestnutUsbSlow": {
     "text": "Chestnut USB link is slow. Check the USB cable. The current speed is %1.",
-    "severity": 0
-  },
-  "Offroad_JetlinkUnavailable": {
-    "text": "Jetlink unavailable: %1",
     "severity": 0
   },
   "Offroad_UnregisteredHardware": {

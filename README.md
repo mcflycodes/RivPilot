@@ -1,200 +1,229 @@
 # RivPilot
 
-Experimental driver assistance for Gen 1 Rivian R1T and R1S vehicles with a comma four,
-built on AdventurePilot.
+Supervised driver assistance for Rivian R1T and R1S, built on [sunnypilot](https://github.com/sunnypilot/sunnypilot) 1.0 (which carries [openpilot](https://github.com/commaai/openpilot) 1.0), with a dedicated Rivian layer. Maintained by Marty Cannon at [`mcflycodes/RivPilot`](https://github.com/mcflycodes/RivPilot). Focused on **Gen 1 Rivians with a comma four**.
 
-**Safety: RivPilot is not a self-driving system. You are responsible for the vehicle
-at all times. Keep your eyes on the road and your hands ready to take control.
-Expect errors, unexpected acceleration or braking, and missed hazards. Read the
-[disclaimer](DISCLAIMER.md) before installing or using it.**
+**Safety: RivPilot is not a self-driving system. You are responsible for the vehicle at all
+times. Keep your eyes on the road and your hands ready to take control. Expect errors,
+unexpected acceleration or braking, and missed hazards.**
 
-## What it is, and what it is not
+RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive, comma.ai,
+sunnypilot or AdventurePilot. All trademarks belong to their owners.
 
-RivPilot is one person's fork aimed at more predictable driving on a Gen 1 Rivian. The
-lineage is [comma.ai openpilot](https://github.com/commaai/openpilot) →
-[sunnypilot](https://github.com/sunnypilot/sunnypilot) →
-[AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot) → RivPilot.
-Upstream functionality and limitations remain unless a change is listed below.
+---
 
-It is experimental software, not a supported product. It has been driven on one truck.
-No support or response time is promised. Issues are welcome and pull requests are considered.
+## What is RivPilot, in plain terms?
 
-## Vehicles and hardware
+RivPilot takes sunnypilot 1.0 — which already brings openpilot 1.0's driving models, MADS (separate steering and cruise control), model selection, Blendful lane centering, and Chestnut support — and adapts it specifically to how a Gen 1 Rivian behaves on the road.
 
-The target is a Gen 1 Rivian R1T or R1S with a comma four and the xnor Extreme Dev Kit
-harness that AdventurePilot uses. All development and road use so far has been on one Gen 1
-R1T with a comma four. **The R1S is untested in this fork**, as is the comma 3X user interface
-on the road, and other harnesses, vehicle firmware, devices,
-generations and vehicles. This is not a claim of general compatibility or road safety. Confirm
-hardware and vehicle support with AdventurePilot before installing.
+Stock openpilot lists Rivian as a supported car. RivPilot exists for Rivian owners who want more control over how the truck steers, engages, follows, and reads speed limits, plus optional external-model experiments.
 
-## Features
+- **Base:** openpilot → sunnypilot → RivPilot. RivPilot is a sibling of [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot), not a downstream fork of it — Rivian 1.0 builds on sunnypilot 1.0 directly and ports selected AdventurePilot ideas with credit (see [ATTRIBUTION.md](ATTRIBUTION.md)).
+- **Scope:** comma four first. Larger-screen layouts exist for inherited sunnypilot settings, but RivPilot's releases and testing target **comma four**.
+- **Where builds come from:** RivPilot 1.0 is developed on the repository's **`main`** branch and released on **[GitHub Releases](https://github.com/mcflycodes/RivPilot/releases)** (with official releases also promoted to the `rivpilot-1.0-prebuilt` update branch). The legacy `rivpilot` OTA branch is older Build 11 lineage — see [Decisions to weigh before installing](#decisions-to-weigh-before-installing-rivpilot) so you get the build you intend.
 
-| Area | Available now | Still planned or unverified |
-|---|---|---|
-| Speed Limit Assist | Rivian enablement (Assist mode **default ON** for Rivian); automatic changes both ways; fresh-limit safeguards; from Build 11, the truck's camera sign reading outranks the map limit while it is valid, with the map as fallback (not yet driven); tested with a configurable +15% offset; the set speed is the ceiling unless the Build 11 set speed ceiling setting allows more (**default Always**); opt-in sign-confirmed raise on exact camera and map agreement (**default OFF**; from Build 11 it also needs that ceiling on Highways or Never) | Broad road validation; reliable interpretation of every posted limit |
-| Driving profile speed offset | Percentage offset follows the driving profile (Aggressive +15%, Standard +8%, Relaxed 0%); in every offset mode it also scales speed recovery's catch-up by profile; **default ON**; toggle on the comma 3X, and from Build 10 also on the comma four and in sunnylink | Broad road validation |
-| Clear-road speed recovery | Bounded catch-up toward the set speed in Autospeed when the model is nearly neutral on a clear road (**default ON**) | Broad road validation |
-| Lane changes | Rivian lane changes need the signal and a nudge in every mode except Off; steering pauses on a blind spot or driver hand-back and resumes when the driver's path matches RivPilot's | Broad road validation |
-| comma four set-speed display | The set-speed box keeps the driver's selection; a line under it shows a different planner target and why; from Build 10, a speed-limit sign in the top right shows the limit RivPilot is using (or a valid camera reading when there is none), a target badge when the limit holds the speed below the selection or a confirmed sign raises it, and a camera tag when a valid camera reading disagrees | On-device check of the speed-limit sign |
-| Combined speed control | Experimental, **default OFF**; the settings screens lock it while driving. Cruise holds the set speed; the model gets the speed for a stop, a slowdown the map does not contradict, a standstill or a collision warning; amber set-speed box while the model has it, red `NO MAP` for model stops without map confirmation; offline replay evidence only | Road validation; driver attention required at every intersection |
-| Map lookup | Automatic parked download of a regional OpenStreetMap control map; offline stop-sign and signal lookup that corroborates the model's stops in combined speed control | Road validation of the gate |
-| Drive archive | Local log and video synchronization and indexing tools; offline drive-report tool | Drive scorecard for speed tracking, stops, slowdowns and takeovers |
-| Detector benchmark | Offline evaluation and guarded parked benchmark tooling | Real-world accuracy and device performance sufficient for driving use |
-| Releases | Source CI, hosted ARM prebuilts, reviewed promotion and rollback; numbered releases (`RivPilot Build N`) | Validation of any release beyond one truck |
+## What sets RivPilot apart?
 
-[The settings reference](docs/SETTINGS.md) lists every RivPilot setting: what it does, whether
-it is on by default, where to change it, whether the settings screens lock it while driving and
-when a change takes effect.
-+15% is a tested offset configuration, **not a hard-coded default or permission to exceed a
-legal limit**. Feature guides: [Speed Limit Assist](docs/SPEED_LIMIT_ASSIST.md),
-[driving profile speed offsets](docs/PERSONALITY_SPEED_OFFSET.md),
-[combined speed control](docs/COMBINED_SPEED.md), [lane changes](docs/LANE_CHANGE.md) and
-[automatic control maps](tools/rivpilot/osm/PROVISIONING.md).
+What you actually notice on the road, compared with running stock openpilot 1.0 or stock sunnypilot on a Gen 1 Rivian:
 
-**If you installed Builds 4 to 9:** those builds turned combined speed control on once, at
-their first eligible startup on a Rivian, even though it was described as off by default.
-Later builds no longer do this, and they do not change a stored setting either way. If you
-did not choose combined speed control, check Settings while parked and turn it off.
+### 1. Rivian stalk and engagement behavior built around Rivian's hardware
+- **Staged stalk mode (new in Build 17, off by default):** an optional engagement mode intended to **closely mimic the stock Rivian stalk**, so you use familiar stalk pulls instead of learning a new button routine. See the gesture guide below.
+- **MADS steering/cruise separation tuned for Gen 1 angle steering:** MADS is on by default and works with Rivian's Unified Engagement Mode (default on) or staged stalk mode. You can steer without cruise, run cruise without steering, or run both — and press the brake without necessarily losing steering (see brake behavior below).
+- **Angle-harness handling and limits made for Rivian:** angle steering works down to low speed, with Rivian-specific calibration, automatic harness detection, and low-speed steering smoothing.
 
-## Validation status
+### 2. Optional Blendful lane centering — on by default for compatible models
+- **Blendful (Alpha)** adds a gentle, lane-line-confidence-weighted nudge toward lane center on top of your driving model's path, helping reduce off-center lane positioning.
+- It turns itself down when you're signaling a lane change, turning, or when the model appears to be steering around something — it is a nudge, **not** a separate lane-centering controller.
+- It is **on by default**, and your own saved on/off choice is always respected.
+- **Model requirement:** Blendful runs on the tinygrad custom-model path (for a compatible custom model you select) and on JetLink's big-model path. It does **not** run on the built-in stock Default model runner. Find it under **Settings → Models → Blendful (Alpha)**.
 
-"Driven" means used on public roads on the maintainer's one Gen 1 R1T with this fork, as
-described in the [changelog](CHANGELOG.md) and docs. It is not broad validation, and it says
-nothing about another truck, harness, firmware or road. Passing tests is not evidence that a
-mode is safe. Changes merged to `main` after the latest release have not been driven until a
-release that contains them has been.
+### 3. Rivian-specific following, stop gap, and camera speed-limit tuning
+- **Following gap by driving profile:** tune how closely RivPilot follows in Relaxed, Standard, and Aggressive modes (defaults adjust the stock comfort gap by `0%`, `-5%`, and `-10%`). On comma four these are right in **Settings → Driving** while parked.
+- **Stop distance setting:** choose your preferred stop distance behind a lead vehicle (default `6.0 m`; shorter choices apply at lower set speeds).
+- **Camera speed-limit display or Assist:** RivPilot can show the speed limit read by the truck's camera, or optionally cap cruise speed to that limit plus an offset.
+  - **Default is Information only** — it displays the limit and never changes your speed unless you choose Assist while parked.
+  - **Assist mode** caps cruise to the recognized camera sign plus an offset (fixed percentage or per-profile defaults: Relaxed `0%`, Standard `+8%`, Aggressive `+15%`). It never raises your chosen set speed.
+  - **Read this caveat before using Assist:** camera limits come **only from the truck's camera sign reader**, not map data. The camera can read a side/ramp sign differently from the truck's map-fused cluster display, and a confirmed limit stays remembered until another sign is confirmed. Assist can therefore hold an outdated lower limit on a faster road. If you use Assist, watch the HUD limit and be ready to override. (See [Decisions to weigh before installing](#decisions-to-weigh-before-installing-rivpilot).)
 
-| Feature or mode | Default | Status |
-|---|---|---|
-| Speed Limit Assist (map limit, Assist mode) | On for Rivian | Driven on one Gen 1 R1T |
-| Camera sign reading ahead of the map limit (Build 11) | Always, on Rivian in Assist mode | Not yet driven; offline replay and synthetic tests only |
-| Set speed ceiling (Build 11) | Always | Not yet driven; synthetic tests only |
-| Driving profile speed offset (Build 8) | On | Driven on one Gen 1 R1T; limited road use so far; the Build 10 comma four and sunnylink toggles have not been used on the road |
-| Clear-road speed recovery (Autospeed) | On | Driven on one Gen 1 R1T; the Build 8 near-target easing has had limited road use so far |
-| Lane-change pause | Always (Rivian lane changes) | Driven on one Gen 1 R1T; the Build 10 pause reason text has not been driven |
-| Lane-change driver-path release and quiet prompt (Build 8) | Always (Rivian lane changes) | Driven on one Gen 1 R1T; limited road use so far |
-| comma four set-speed display and target line (Build 8) | Always | Driven on one Gen 1 R1T (display only); limited road use so far; the Build 10 limit wording has not been driven |
-| comma four top-right speed-limit sign (Build 10) | Always | Not yet driven; offline renders and synthetic tests only |
-| Sign-confirmed raise | Off; from Build 11 no effect while the set speed ceiling is Always | Offline replay and synthetic tests only; not road validated |
-| Combined speed control | Off | Offline replay only; not road validated |
-| Map lookup gate (used only by combined speed control) | Off with combined speed | Offline replay only |
-| Driving settings locked against remote changes while driving (Build 11) | Always | Host tests only; not tried on a device |
-| Detector benchmark | Tooling | Offline and parked only |
-| comma 3X user interface (settings screens and driving display) | | Not used on the road with RivPilot |
-| Gen 1 R1S, other harnesses, firmware, devices or vehicles | | Untested |
+### 4. Smoother stops, turns, and startup behavior on Rivian
+These are built into Rivian's integration and work automatically when you have the matching hardware (no extra switches to hunt for, beyond normal engagement prerequisites):
+- **Steadier brake-hold at a standstill** on the angle + longitudinal setup: keeps the truck braked behind a stopped lead instead of creeping on a momentary model prediction, then releases cleanly on resume.
+- **Better stopped-lead radar continuity:** keeps short-range radar information for continuity while filtering out guardrail-like false leads, and holds a confirmed lead briefly across track-slot changes.
+- **High-angle steering assist past 90° of wheel angle:** on angle steering with MADS, when the wheel goes past 90° in a sharp turn the angle channel pauses and bounded torque assist can help while moving (yielding to your hands), returning smoothly as the wheel comes back toward center. At a standstill it requests no torque during this pause.
+- **Your settings survive a rough startup:** if the car isn't cleanly recognized on startup, alpha longitudinal, cruise step settings, and speed-limit mode are kept instead of being silently reset.
 
-## Installing
+### 5. JetLink v0.11.2 integrated for external driving models (experimental, off by default)
+- **What it is:** JetLink lets an external computer you supply — such as a Mac, Linux PC, or Jetson over USB 3 (Android phone USB also supported), or an iPhone/iPad in iPhone/iPad mode — run a larger driving model while your comma handles vehicle controls. Without JetLink (or with it switched off), the comma's local model drives.
+- **JetLink vs Chestnut:** JetLink uses external compute *you* bring (for example a laptop to test big models without buying hardware). **Chestnut** is comma's dedicated GPU accessory with its own hardware path — Chestnut capability is inherited from sunnypilot, and Chestnut big-model weights are not bundled inside RivPilot's download archive. Both use the same comma USB port and cannot be used at the same time.
+- **Off by default:** the public default is Off, so out-of-the-box driving is local. Modes are Off, USB (external computer), or iPhone/iPad USB. Turn it on only while parked/offroad.
+- **Where to enable:** on larger screens under **Settings → Device → Jetlink (Experimental)**; on comma four use **Sunnylink → Device → Jetlink (Experimental)** (the comma four screen has no native JetLink row). Match your external host app/server to **JetLink v0.11.2**.
+- **Power and cable:** use a direct USB 3 cable for external hosts. In USB and iPhone modes JetLink stops drawing power over the USB-C data port, so **your comma must stay powered by its normal vehicle power connection**.
+- **If the link drops while big model is driving:** RivPilot hands control back to the local model and warns **TAKE CONTROL** for about 5 seconds — it does not automatically disengage from that warning alone, **and the local model's history is reset on handback**. Treat that warning as a real takeover request.
 
-Install only a published release, and read its notes first: releases are listed on
-[GitHub Releases](https://github.com/mcflycodes/RivPilot/releases) as `RivPilot Build N`.
-Installation replaces software that controls vehicle behavior. Keep the vehicle stationary
-and in Park throughout installation, updates and configuration. Back up anything you need
-using the supported device workflow, and understand the upstream recovery procedure first.
+---
 
-In the comma device's custom software installer, enter:
+## New in Build 17: Staged stalk mode — what each gesture does
 
-```text
-installer.comma.ai/mcflycodes/rivpilot
-```
+Staged stalk mode is designed to feel close to the **stock Rivian stalk**. It is **off by default** and applies on your **next drive** after you change the setting while parked.
 
-It installs the `rivpilot` release channel, the generated branch that holds promoted
-prebuilt releases. It is not source `main`. `rivpilot-staging` holds release candidates;
-do not install it for ordinary use. No account or credential is needed.
+**Requirements:** Gen 1 Rivian with **angle steering** and the **longitudinal (radar) kit**, with MADS enabled and **RivPilot speed control** (`alpha longitudinal` in **Settings → Developer**) turned on. When staged mode is enabled it replaces Unified Engagement Mode on your next drive. If you leave it off, the stalk behaves as it did in Build 16.
 
-To return upstream, use the device's supported uninstall and reinstall flow while parked,
-then follow [AdventurePilot's current installation instructions](https://github.com/AdventurePilotDev/AdventurePilot)
-and choose its compatible release for your hardware. Changing only a branch name does not
-switch the updater's repository. If the device cannot boot, use comma's supported recovery
-documentation. Do not improvise a recovery while driving.
+| What you do with the stalk | What the truck does |
+|---|---|
+| **Flick up lightly once, release within ~1 second** (from about 5 mph up, brake released) | Turns **steering** on. If cruise is already on, steering is added and your set speed stays as it was. Flicking again leaves steering on. |
+| **Pull all the way up** (to the full/second detent) | Turns **both cruise and steering off**, cleanly, even at a stop. |
+| **Pull down one step, then release** | Selects **cruise only** when the truck accepts cruise — if steering was on, it turns off and you steer manually. If cruise refuses, existing steering stays on. |
+| **Pull all the way down** (to the second detent, about 4.5 mph or above from off) | Turns on **cruise and steering** if the truck accepts cruise. Below ~4.5 mph from off it does nothing. If cruise is already on, your set speed does not change. |
+| **Pull all the way down and hold (~0.5 s)** | When starting cruise or pulling away from a stop, recalls an earlier saved set speed (if one is saved). |
+| **Press the brake** | Always cancels **cruise**. Steering follows your brake setting (default **Remain Active** keeps angle steering on). |
 
-## Updates and releases
+**Starting again from a stop or at crawl speed:**
+- **Cruise + steering on at a stop:** a brief **full** pull-down (second detent) keeps the brake hold. **Hold the full pull-down until the truck moves** to pull away (the resume request becomes eligible after ~0.5 s and the car still has to be willing to move). Holding the full pull-down can also recall a saved set speed as the truck pulls away. A one-step pull-down instead selects cruise only and turns steering off.
+- **Cruise-only at low speed (below ~4.5 mph):** a **full** pull-down keeps the hold and may show one *Car Not Ready* notice — use the **accelerator** to pull away.
+- **From off below ~4.5 mph:** a full pull-down does nothing.
+- **The truck's normal cruise rules still apply:** stock ACC can refuse a fresh cruise start below ~20 mph with no lead vehicle ahead. When you deliberately drop to cruise-only, RivPilot reminds you to steer manually and does **not** automatically re-add steering.
 
-`main` holds source; pull requests and pushes to `main` run CI. The maintainer selects a
-source commit with successful CI on `main` and builds it into `rivpilot-staging`. Promotion
-needs approval in the GitHub `release` environment, verifies provenance and file hashes, and
-moves `rivpilot` to exactly the staged commit without rebuilding. It then records a release
-tag and notes. Devices tracking `rivpilot` can install whatever is published there, so a
-promotion is a deployment. Rollback uses the same approval to restore an earlier release.
-See [releasing and upstream merges](docs/RELEASING.md).
+**Tips for getting used to it:**
+- Let the stalk return to center between separate moves (pause briefly between taps; leave it centered for about **0.75 s** after a full pull-up cancel).
+- Because it is new, **try it first on a quiet road** where you have room to react.
 
-## How RivPilot is built
+**How to turn staged stalk mode on (parked / offroad only, applies next drive):**
+- **On a larger comma screen:** **Settings → Steering → Customize MADS → Rivian Staged Stalk Engagement**.
+- **On comma four:** there is no native on-screen row. Use **Sunnylink → Steering → MADS Settings → Rivian Staged Stalk Engagement** while parked (Sunnylink is off by default — enable and pair it in **Settings → Sunnylink** first).
+- While in MADS settings you can also choose what the brake pedal does to steering: **Remain Active** (default on angle), **Pause**, or **Disengage**. Staged steering pulls require the brake released.
 
-RivPilot has one maintainer and is written with AI coding agents (Claude and Codex) under the
-maintainer's direction. Every change is reviewed by an independent agent from a different
-vendor and must pass the gate suite before it merges; release and install decisions are the
-maintainer's. Details: [how this fork is built](CONTRIBUTING.md#how-this-fork-is-built).
+---
 
-## Building and testing from source
+## Hardware and vehicle decisions: what works on your Rivian?
 
-Use a Linux development host with Git and uv. The host gates do not require a native
-openpilot build. From a checkout with full Git history:
+### Vehicle and harness compatibility
+- **Primary target:** **2022–2024 Gen 1 R1T and R1S** with **comma four** and the **Rivian A** harness connector. That covers the standard harness kit parts (harness box, comma power, OBD-C cables, mount).
+- **2025 models:** inherited car-port definitions also list **2025 R1T and R1S** with the **Rivian B** connector, and RivPilot includes basic Gen 2 detection. **Do not treat that listing as road-validated RivPilot 1.0 support for 2025 trucks.** Gen 2 hardware behaves differently (including passive behavior on some angle-marker configurations). Gen 1 2022–2024 is what RivPilot 1.0 is built and tested for.
+- **Comma 3 / comma 3X:** larger-screen menus in the source support them, but RivPilot's 1.0 prebuilt releases are built and validated for **comma four**. Don't assume the archive runs unchanged on older comma hardware.
 
-```bash
-git submodule update --init --depth 1 openpilot/sunnypilot/neural_network_data
-# Add this once if the checkout has no upstream remote:
-git remote add upstream https://github.com/AdventurePilotDev/AdventurePilot.git
-git fetch --no-tags upstream dev-a-src
-uv sync --frozen --no-default-groups --extra testing
-uv run --no-sync --with pytest==9.2.0 --with pycryptodome python tools/rivpilot/gates.py
-tools/rivpilot/test-tools.sh
-tools/rivpilot/check-spelling.sh
-```
+### Steering and speed-control setups (detected automatically)
+RivPilot detects your harness type and options from CAN automatically (`angle` vs `torque`, longitudinal kit presence, R1T vs R1S geometry on angle R1T). **You do not manually select a wheelbase or toggle torque vs angle in settings.**
 
-The tool suites run separately to isolate native schema loaders. The local model-weight
-case skips explicitly when weights are absent; no private drive data is needed. The
-[test suite guide](tools/rivpilot/tests/README.md) explains the gates and test names.
-For a native development build, initialize the remaining upstream submodules and use
-[the upstream development tools](tools/README.md). The release build runs on hosted ARM
-inside the pinned AGNOS image; [its workflow](.github/workflows/build-prebuilt-arm.yaml)
-is the reproducible build recipe. Host tests do not prove a device build or road behavior.
+| Hardware on your truck | Steering | Speed control (throttle/brake) | Good to know before choosing |
+|---|---|---|---|
+| **Torque harness** | Truck's native torque steering | Stock truck ACC normally; limited alpha longitudinal can be opted into on supported setups (**Settings → Developer → alpha longitudinal**, parked; off/unset by default) | Simplest hardware path. Torque steering has limited torque authority; limited torque uses brake-to-disengage behavior. |
+| **Angle harness** | Angle steering (strong low-speed steering, independent steering/cruise via MADS) | Stock truck ACC | Enables MADS steering/cruise separation and angle steering benefits. Without the longitudinal kit you do not get RivPilot throttle/brake control. |
+| **Angle harness + longitudinal (radar) kit** | Angle steering with MADS | RivPilot speed control when alpha longitudinal is enabled | Required for **staged stalk mode** and full RivPilot longitudinal control. **Depends on live radar:** fresh radar is required to engage and to apply positive acceleration; if radar data is lost while engaged, braking remains available until you disengage. |
 
-## Repository layout and documentation
+---
 
-- `openpilot/`, `opendbc_repo/` and other upstream components: vehicle and device software.
-- `tools/rivpilot/`: gates, archive, OSM, detector and release verification tools
-  ([guide](tools/rivpilot/README.md)).
-- `.github/workflows/`: CI, security analysis and manual release workflows.
-- [`docs/SETTINGS.md`](docs/SETTINGS.md): every RivPilot setting, its default and where to change it.
-- [`docs/SPEED_LIMIT_ASSIST.md`](docs/SPEED_LIMIT_ASSIST.md): Speed Limit Assist behavior and evidence.
-- [`docs/COMBINED_SPEED.md`](docs/COMBINED_SPEED.md): combined speed control design, map gate and replay evidence.
-- [`docs/LANE_CHANGE.md`](docs/LANE_CHANGE.md): Rivian lane changes, the pause and hand-back.
-- [`docs/RELEASING.md`](docs/RELEASING.md): build, promotion, rollback and upstream merge procedure.
-- [`CHANGELOG.md`](CHANGELOG.md): release notes by build.
+## Decisions to weigh before installing RivPilot
 
-Read [CONTRIBUTING.md](CONTRIBUTING.md), the [code of conduct](CODE_OF_CONDUCT.md) and the
-[security reporting policy](SECURITY.md) before contributing. Never publish credentials,
-identifying vehicle details or private driving data.
+Be clear on these tradeoffs — they matter more than feature lists.
 
-## License, attributions and disclaimer
+1. **Which release channel am I actually installing?**
+   - RivPilot 1.0 builds (Build 17+) are **GitHub Releases** published from **`main`** (Build 15 and Build 16 were built on the former `sp-1.0` branch, now merged into `main`) with attached `prebuilt.tar.gz` archives and checksums.
+   - The legacy `rivpilot` OTA branch is **Build 11** (an older AGNOS `20.6` lineage), separate from `main`. Classic two-part `installer.comma.ai/<owner>/<branch>` URLs target `<owner>/openpilot.git` and are **not** the install path for RivPilot 1.0 releases. Follow [Installing and updating](#installing-and-updating) below so you get the build you intend.
+2. **OS version (AGNOS) and Panda firmware tradeoffs.**
+   - RivPilot 1.0 expects **AGNOS `20.8-sunnypilot.1`** (sunnypilot's system image), not Build 11's AGNOS `20.6`. Moving between RivPilot 1.0 and Build 11 or another branch can involve an OS image change. The manual install guide requires matching AGNOS before swapping trees and stops on a mismatch.
+   - The bundled internal **Panda firmware is debug-signed** (with matching debug-capable bootstub) so Rivian openpilot alpha longitudinal control is permitted; on stock release-signed firmware that Rivian longitudinal flag is refused. **Rivian safety limits still apply:** message allowlists, relay checks, and acceleration limits remain enforced.
+   - The internal Panda is reflashed automatically when its firmware differs. The external Rivian longitudinal kit's firmware is separate and left owner-managed.
+   - **Rollback is not a one-click settings toggle** on prebuilt archives. Moving between releases or back to another fork may mean restoring the prior OS image, Panda firmware, and a saved settings backup. Back up before changing builds and know your rollback path first.
+3. **Default model vs models you download.**
+   - Out of the box on a fresh install the local model is the built-in **Default model (Scarab)** — no download needed.
+   - You can pick compatible models from the catalog while parked in **Settings → Models → Select model** (catalog access requires network availability; invalid/missing downloads fall back to the packaged model).
+   - Model choice changes real driving feel — including corners and pull-away acceleration. Larger or external models are not automatically better on every road.
+4. **Where settings live on comma four (some are only in Sunnylink).**
+   - On comma four's own screen you get **Driving** (speed limits, limit offset, following/stop gap), **Models** (including model selection and Blendful), **Developer** (alpha longitudinal), **Software**, and **Sunnylink**.
+   - Several steering/MADS and JetLink toggles do **not** have a native comma four menu row — including **staged stalk**, **MADS brake mode**, **Lane Turn Desire**, and **JetLink**. On comma four those live in **Sunnylink** (while parked), which is off by default until you enable and pair it.
+5. **Known driving limitations — plan to stay engaged:**
+   - Braking can still be **late or gentle at red lights with no lead vehicle**, and **late or harder than expected approaching slowing queues**.
+   - Tight corners, complex intersections, poor lane markings, rain, glare, and stopped vehicles all remain situations where you must be ready to steer and brake.
+   - Speed-limit recognition on comma can disagree with the truck's cluster (which fuses map data). In default **Information** mode that's informational only; in **Assist** mode it can affect your cruise target.
+   - Lane changes, turn desire options, and similar automations are **off by default** and require your verification of surrounding traffic. Driver monitoring and attentive supervision are required at all times.
 
-Every component retains its existing license. See [openpilot's MIT license](LICENSE),
-[sunnypilot's custom license](LICENSE.md) and component license files. The custom
-license requires written permission for commercial, for-profit or closed-source use.
+## Installing and updating
+
+> **Parked and offroad only.** Never install, uninstall, or switch branches while driving. Do this with the truck parked, ignition off / offroad, on stable power (and enough 12 V charge for the full procedure). Back up your settings and know your rollback plan before you start.
+
+There are two ways to get a RivPilot 1.0 release from [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases). **For most people we recommend the prebuilt branch install**, because it also supports built-in automatic updates.
+
+### Option 1 — Prebuilt branch install (supports automatic updates)
+- **Starting with Build 17**, official RivPilot 1.0 releases are published to the **`rivpilot-1.0-prebuilt`** branch as well as to GitHub Releases (earlier Build 15 and Build 16 releases are archive-only on GitHub Releases). The branch contains the **exact same verified files** as that release's `prebuilt.tar.gz` archive (plus `.git` history from Git so the normal updater works).
+- **Before using this method:** you need an existing install at `/data/openpilot` already running AGNOS `20.8-sunnypilot.1` (for example Build 15 or Build 16) plus SSH access (SSH keys configured in **Settings → Developer**). Older Build 11 installs on AGNOS `20.6` need an OS update path outside this guide first.
+- **What you get:** install the branch once on a parked comma four, and from then on **Settings → Software** can download and apply future promoted releases over the air while offroad (updates are allowed by default).
+- **Only official releases are promoted to this branch.** Development builds and release candidates (`dev1`, `RC1`, etc.) are published only as separate GitHub pre-releases/tags and are **not** pushed to `rivpilot-1.0-prebuilt`.
+- Full step-by-step parked install, verification, and rollback commands are in **[docs/INSTALLING.md](docs/INSTALLING.md)**.
+
+### Option 2 — Download `prebuilt.tar.gz` from GitHub Releases (manual install)
+- Every release attaches `prebuilt.tar.gz`, `prebuilt.tar.gz.sha256`, and `receipt.json` (plus model/verification metadata files).
+- Before using the archive, verify the download on a Linux computer from the directory containing both files:
+
+  ```sh
+  sha256sum -c prebuilt.tar.gz.sha256
+  ```
+
+- **Important:** a manually unpacked archive is a **git-less tree** (no `.git` directory). It runs normally (the `prebuilt` marker skips compilation), **but the built-in updater cannot fetch branch updates without Git** and will log updater errors if left trying to update it. Choose the branch install above if you want built-in updates. Future builds installed by archive require manually installing the new release archive (see [docs/INSTALLING.md](docs/INSTALLING.md)).
+
+### Updating and rolling back
+- **On a branch install (`rivpilot-1.0-prebuilt`):** the built-in updater checks that branch while offroad and stages updates for restart. Switching to a staged update happens on a parked restart, and new versions appear on this branch only after an official release is published — never for unreviewed test builds.
+- **Switching OS / firmware / branches:** moving between AGNOS versions (for example Build 11's AGNOS `20.6` vs RivPilot 1.0's AGNOS `20.8-sunnypilot.1`) carries real risk if interrupted. The install guide covers same-AGNOS installs only and stops on a mismatch.
+- **Rollback:** keep your pre-install settings backup and rollback tree. Rolling back on prebuilt installs is a parked same-AGNOS tree restore procedure, not a one-click settings button — full steps in [docs/INSTALLING.md](docs/INSTALLING.md).
+
+For a custom parked screen saver, copy a PNG to `/data/media/0/branding/logo.png`.
+White or gray pictures work best because the screen saver tints them.
+It will appear the next time the screen saver starts. Remove the file to restore the RivPilot text.
+
+**Links worth keeping handy:**
+- [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases) — published builds and release notes
+- [docs/INSTALLING.md](docs/INSTALLING.md) — step-by-step parked install, verification, update and rollback procedure
+- [GitHub Issues](https://github.com/mcflycodes/RivPilot/issues) — bug reports (GitHub Discussions is not enabled)
+- [ATTRIBUTION.md](ATTRIBUTION.md): what RivPilot is built from, at which commits, under which licenses.
+- [docs/RIVIAN_HARNESSES.md](docs/RIVIAN_HARNESSES.md) — detailed harness, MADS, and staged stalk behavior
+- [docs/RIVIAN_SPEED_LIMITS.md](docs/RIVIAN_SPEED_LIMITS.md) — camera speed-limit modes and Assist rules
+- [docs/CARS.md](docs/CARS.md), [docs/SAFETY.md](docs/SAFETY.md), [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
+- [docs/RIVPILOT_SYNC.md](docs/RIVPILOT_SYNC.md): how RivPilot takes a new sunnypilot master.
+- [docs/RELEASING.md](docs/RELEASING.md) — release naming and maintainer release procedure
+
+## License and acknowledgments
+
+Every component keeps its own license: [openpilot's MIT license](LICENSE),
+[sunnypilot's custom license](LICENSE.md) and the license files of each submodule. The custom
+license requires explicit written permission for commercial, for-profit or closed-source use.
 
 This software is licensed under a custom license requiring permission for use.
 
 This project uses software from Haibin Wen and SUNNYPILOT LLC and is licensed under a custom license requiring permission for use.
 
-RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive,
-comma.ai, sunnypilot or AdventurePilot. All trademarks belong to their owners.
-The software is provided without warranty under its licenses; use is at your own risk.
-Read [DISCLAIMER.md](DISCLAIMER.md) for the complete project disclaimer.
+### Upstream licensing notice
 
-### Upstream indemnification and alpha-quality notice
+Reproduced verbatim from sunnypilot's `README.md` at
+[`273a337e40`](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md):
 
-The following text is reproduced verbatim from AdventurePilot's `README.md` at
-[`9cc2eac2f`](https://github.com/AdventurePilotDev/AdventurePilot/blob/9cc2eac2f/README.md),
-which attributes it to comma.ai's original openpilot notice. It is retained here for
-RivPilot; the named indemnified parties and wording are unchanged.
-
-> Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
+> sunnypilot is released under the [MIT License](LICENSE). This repository includes original work as well as significant portions of code derived from [openpilot by comma.ai](https://github.com/commaai/openpilot), which is also released under the MIT license with additional disclaimers.
 >
-> **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
-> YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
-> NO WARRANTY EXPRESSED OR IMPLIED.**
+> The original openpilot license notice, including comma.ai’s indemnification and alpha software disclaimer, is reproduced below as required:
+>
+> > openpilot is released under the MIT license. Some parts of the software are released under other licenses as specified.
+> >
+> > Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
+> >
+> > **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
+> > YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
+> > NO WARRANTY EXPRESSED OR IMPLIED.**
+>
+> For full license terms, please see the [`LICENSE`](LICENSE) file.
 
-Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the underlying
-work. Map tooling uses [OpenStreetMap](https://www.openstreetmap.org/copyright) data,
-© OpenStreetMap contributors, subject to the ODbL. Model and dataset licenses remain
-separate; review them before downloading or redistributing weights or data.
+### User data
+
+Also from sunnypilot's `README.md` at the same commit; it applies to RivPilot unchanged:
+
+> By default, sunnypilot uploads the driving data to comma servers. You can also access your data through [comma connect](https://connect.comma.ai/).
+>
+> sunnypilot is open source software. The user is free to disable data collection if they wish to do so.
+>
+> sunnypilot logs the road-facing camera, CAN, GPS, IMU, magnetometer, thermal sensors, crashes, and operating system logs.
+> The driver-facing camera and microphone are only logged if you explicitly opt-in in settings.
+>
+> By using this software, you understand that use of this software or its related services will generate certain types of user data, which may be logged and stored at the sole discretion of comma. By accepting this agreement, you grant an irrevocable, perpetual, worldwide right to comma for the use of this data.
+
+Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the work RivPilot
+is built on.
+
+### RivPilot data and Sunnylink defaults
+
+RivPilot-specific defaults outside that upstream notice: **Sunnylink starts disabled** on a fresh install (off until you opt in and register in **Settings → Sunnylink**), and Sunnylink's separate file **uploader opt-in is also off** by default. The inherited comma upload path and Sunnylink uploads are separate settings, and the on-road uploads toggle controls *when* regular uploads are allowed to run (onroad vs offroad only), not whether data is collected — review upload/data collection settings directly if you want uploads disabled.

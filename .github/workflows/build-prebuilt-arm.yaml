@@ -1,68 +1,142 @@
 name: Build Prebuilt (ARM)
 
-# RivPilot release builds are dispatched manually with a reviewed source SHA on main.
-# The existing publisher generates rivpilot-staging; promotion is a separate approved operation.
-#
-# The build runs inside a container imported from the AGNOS system image pinned by the BUILT
-# branch (openpilot/common/hardware/comma/agnos.json) -- i.e. the exact rootfs the device runs.
-# glibc/Python/venv/clang parity is therefore by construction. No QEMU: the runner is arm64,
-# so the container runs natively.
-#
-# Safety carried over from build-prebuilt.yaml (the proven 3X build):
-#   - LFS: release-manifest copy means .gitattributes never enters the tree + hard pointer guard.
-#   - RUNPATH: build in /data/openpilot (the device's RUNTIME path) via a bind mount.
-#   - Same scons targets, same ffmpeg vendoring, same NEEDED-lib / LFS / size guards.
-#
-# Differences from the 3X build:
-#   - no powersave toggling (hosted runner), ephemeral $RUNNER_TEMP mounts, fresh runner per job
-#   - AGNOS image re-derived from the branch manifest each run, cached as the ~962 MB .xz while
-#     the manifest hash is unchanged
-#   - 14 GB disk: .xz deleted after decompression, sparse after conversion, raw after docker
-#     import; workspace source + build tree deleted inside the build; docker rmi after the build.
-#     df -h logged at each phase.
-#   - the 6 GPU model pkls are built by scons on tinygrad's mock QCOM device (DEV=MOCK+QCOM, the a630
-#     compiler native on the aarch64 rootfs, the device CPU as host-program target), the same way
-#     sunnypilot's own model CI builds them. Since 2026-11-29; before, a headless capture pipeline
-#     patched the old tinygrad's internals and cached its pkls as release assets.
-
+# RivPilot 1.0 comma four builds: an unnumbered trial artifact, or a numbered dev, rc or release build that can also be
+# published as a GitHub Release. An official release then also goes on the rivpilot-1.0-prebuilt branch. See docs/RELEASING.md and docs/RIVPILOT_1_0_TRIAL.md.
 on:
   workflow_dispatch:
     inputs:
-      source_sha:
-        description: "rivpilot fork: the full 40-hex commit the gates passed on; the run checks out, gates, builds and publishes exactly this commit, which must be on main with successful push CI"
+      release_kind:
+        description: "trial: unnumbered test artifact, never published. dev, rc, release: a numbered build."
         required: true
-
-      trial:
-        description: "Build a non-release artifact only; never publish generated branches"
-        type: boolean
+        default: trial
+        type: choice
+        options:
+        - trial
+        - dev
+        - rc
+        - release
+      build_number:
+        description: "Build number, 1 to 9999. Required for dev, rc and release, empty for trial. It restarts at 1 with each openpilot release."
+        required: false
+        default: ''
+        type: string
+      stage_number:
+        description: "Dev or RC sequence number (e.g. 1 -> dev1 or RC1). Required for dev and rc, empty otherwise."
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release from the verified artifact; a release also updates rivpilot-1.0-prebuilt. release must run from main. Never for trial."
+        required: false
         default: false
+        type: boolean
 
 permissions:
   contents: read
 
+env:
+  RIVPILOT_RELEASE_KIND: ${{ inputs.release_kind }}
+
 jobs:
   build:
-    if: github.repository == 'mcflycodes/RivPilot' && !inputs.trial && github.ref == 'refs/heads/main'
-    permissions:
-      contents: write
-      actions: read
-    concurrency:
-      group: rivpilot-staging-writer
-      cancel-in-progress: false
-    uses: ./.github/workflows/build-prebuilt-arm-job.yaml
-    with:
-      source_sha: ${{ inputs.source_sha }}
-      trial: false
-
-  trial:
-    if: github.repository == 'mcflycodes/RivPilot' && inputs.trial
+    name: 1.0 comma four ${{ inputs.release_kind }}
+    if: github.repository == 'mcflycodes/RivPilot'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
     permissions:
       contents: read
-      actions: read
+    outputs:
+      artifact_name: ${{ steps.names.outputs.artifact_name }}
+      build_number: ${{ steps.names.outputs.build_number }}
+      stage_number: ${{ steps.names.outputs.stage_number }}
+      tag: ${{ steps.names.outputs.tag }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: recursive
+        persist-credentials: false
+    # The numbers as typed are read here only. Everything after uses the checked ones this step puts out.
+    - name: Check the inputs and release notes
+      id: names
+      env:
+        RIVPILOT_BUILD_NUMBER: ${{ inputs.build_number }}
+        RIVPILOT_STAGE_NUMBER: ${{ inputs.stage_number }}
+        PUBLISH: ${{ inputs.publish_release }}
+        PYTHONPATH: ${{ github.workspace }}
+      run: |
+        names=$(python3 tools/rivpilot/release_notes.py validate-inputs --publish "$PUBLISH")
+        echo "$names" | tee -a "$GITHUB_OUTPUT"
+    - name: Build, check and package the exact workflow commit
+      env:
+        RIVPILOT_BUILD_NUMBER: ${{ steps.names.outputs.build_number }}
+        RIVPILOT_STAGE_NUMBER: ${{ steps.names.outputs.stage_number }}
+      run: tools/rivpilot/build-trial-arm.sh
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: ${{ steps.names.outputs.artifact_name }}
+        path: ${{ runner.temp }}/rivpilot-trial/output/
+        if-no-files-found: error
+        compression-level: 0
+        retention-days: 14
+    - name: Keep the checks' reports when the build fails
+      if: failure()
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: rivpilot-1.0-arm-reports-${{ github.run_id }}-${{ github.run_attempt }}
+        path: |
+          ${{ runner.temp }}/rivpilot-trial/output/*.json
+          ${{ runner.temp }}/rivpilot-trial/data/openpilot/qcom-model-verification.json
+        if-no-files-found: ignore
+        retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    outputs:
+      tag: ${{ needs.build.outputs.tag }}
     concurrency:
-      group: rivpilot-trial-${{ github.run_id }}
+      group: publish-release
       cancel-in-progress: false
-    uses: ./.github/workflows/build-prebuilt-arm-job.yaml
-    with:
-      source_sha: ${{ inputs.source_sha }}
-      trial: true
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: false
+        persist-credentials: false
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: ${{ needs.build.outputs.artifact_name }}
+        path: ${{ runner.temp }}/publish-in
+    - name: Verify the artifact again and publish it
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RIVPILOT_BUILD_NUMBER: ${{ needs.build.outputs.build_number }}
+        RIVPILOT_STAGE_NUMBER: ${{ needs.build.outputs.stage_number }}
+      run: tools/rivpilot/publish-release.sh "$RUNNER_TEMP/publish-in"
+
+  # Official releases only: devices that cloned this branch update from it.
+  promote-branch:
+    name: Update rivpilot-1.0-prebuilt
+    needs: publish
+    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind == 'release' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: write
+    concurrency:
+      group: rivpilot-1.0-prebuilt-promote
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: false
+        persist-credentials: false
+    - name: Put the published release on the branch
+      env:
+        GH_TOKEN: ${{ github.token }}
+        TAG: ${{ needs.publish.outputs.tag }}
+      run: tools/rivpilot/promote-prebuilt-branch.sh "$TAG"

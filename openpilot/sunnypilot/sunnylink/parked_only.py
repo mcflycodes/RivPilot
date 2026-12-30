@@ -1,0 +1,266 @@
+"""
+Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
+
+This file is part of sunnypilot and is licensed under the MIT License.
+See the LICENSE.md file in the root directory for more details.
+
+Device-side enforcement of the settings schema's parked-only rule for remote writes.
+
+The Sunnylink page grays out a setting whose enablement rules include `offroad_only` while the car is driving,
+but the device used to write whatever arrived, so a stale page, a queued write or a crafted request could change
+a parked-only setting mid-drive. The rules come from the compiled settings schema (settings_ui.json) rather than
+a hand-kept list, so a new parked-only setting is covered as soon as the schema is recompiled.
+
+Policy adapted from AdventurePilot PR #27 (Geomglot) and RivPilot PR #103 (see ATTRIBUTION.md).
+"""
+from __future__ import annotations
+
+import functools
+import json
+import operator
+from collections.abc import Callable, Iterable
+from typing import Any, Protocol
+
+from opendbc.car.structs import car
+from openpilot.common.swaglog import cloudlog
+from openpilot.selfdrive.car.helpers import is_car_recognized
+from openpilot.selfdrive.controls.lib.rivian_gap import FOLLOW, SPEED, STOP
+from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities
+from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import DEFINITION_PATH
+
+OFFROAD_ONLY = "offroad_only"
+# A parked-only setting's rule chains: one list per place it appears, each an implicit AND of its section's,
+# sub-panel's, parent item's and own enablement rules. Only chains that mention offroad_only are kept.
+ParkedRules = dict[str, list[list[Any]]]
+
+_COMPARE = {">": operator.gt, "<": operator.lt, ">=": operator.ge, "<=": operator.le}
+
+# Settings the device's own screens lock while driving, or that must not change mid-drive, but that the Sunnylink
+# schema does not mark parked-only (most are not on the Sunnylink page, so the page cannot change). Written in the
+# schema's rule language; `current_car` is the brand in CarParams, which is not remotely writable.
+_PARKED = [{"type": OFFROAD_ONLY}]
+# writable while driving only once this drive's CarParams names a recognized car other than a Rivian; the manager
+# clears CarParams at drive start, so a missing or pending CarParams (or an unrecognized car) keeps them parked-only
+_PARKED_ON_RIVIAN = [{"type": "any", "conditions": [{"type": OFFROAD_ONLY}, {"type": "current_car", "recognized_except": "rivian"}]}]
+RIVPILOT_PARKED_RULES: ParkedRules = {
+  # rivian_gap.py: per-profile follow distance and speed, and the stop gap. Only the Rivian planner reads them.
+  **{key: [_PARKED] for key in (*FOLLOW.values(), *SPEED.values(), STOP)},
+  # rivian_camera.py: camera speed offset from the driving profile. Only the Rivian planner reads it.
+  "RivPilotPersonalitySpeedOffset": [_PARKED],
+  # rivian_camera.py: camera speed mode and offset. The Rivian screens lock them while driving; the schema leaves
+  # them writable on other recognized cars, so they stay writable there.
+  **{key: [_PARKED_ON_RIVIAN] for key in ("SpeedLimitMode", "SpeedLimitOffsetType", "SpeedLimitValueOffset")},
+  # maneuver test modes swap plannerd for a maneuver process the moment they change while driving
+  "LongitudinalManeuverMode": [_PARKED],
+  "LateralManeuverMode": [_PARKED],
+}
+
+
+class RemoteWriteRefused(Exception):
+  pass
+
+
+class RuleInputs(Protocol):
+  def param(self, key: str) -> Any: ...
+  def capability(self, field: str) -> Any: ...
+  def current_brand(self) -> str: ...
+
+
+class DeviceRuleInputs:
+  """The values the Sunnylink page evaluates rules against: params and the capabilities getParamsMetadata sends."""
+  def __init__(self, params):
+    self.params = params
+
+  def param(self, key: str) -> Any:
+    return self.params.get(key, return_default=True)
+
+  @functools.cached_property
+  def _capabilities(self) -> dict:
+    return generate_capabilities(self.params)
+
+  def capability(self, field: str) -> Any:
+    return self._capabilities[field]
+
+  @functools.cached_property
+  def _current_brand(self) -> str:
+    cp_bytes = self.params.get("CarParams")  # this drive's, cleared at drive start; not CarParamsPersistent
+    if not cp_bytes:
+      raise LookupError("no CarParams for this drive yet")
+    with car.CarParams.from_bytes(cp_bytes) as CP:
+      return str(CP.brand)
+
+  def current_brand(self) -> str:
+    return self._current_brand
+
+
+def _mentions(node: Any, rule_type: str) -> bool:
+  if isinstance(node, dict):
+    return node.get("type") == rule_type or any(_mentions(v, rule_type) for v in node.values())
+  if isinstance(node, list):
+    return any(_mentions(v, rule_type) for v in node)
+  return False
+
+
+def _rules(node: dict) -> list:
+  rules = node.get("enablement") or []
+  return rules if isinstance(rules, list) else [rules]
+
+
+def parked_rules(schema: dict) -> ParkedRules:
+  """Every setting whose enablement, or an enclosing section's or sub-panel's, mentions offroad_only anywhere."""
+  result: ParkedRules = {}
+
+  def item(node: Any, chain: list) -> None:
+    if not isinstance(node, dict):
+      return
+    own = chain + _rules(node)
+    key = node.get("key")
+    if isinstance(key, str):
+      if _mentions(own, OFFROAD_ONLY):
+        result.setdefault(key, []).append(own)
+      # a per-option rule depends on the value written, which is not checked here: parked-only for any value
+      if any(isinstance(o, dict) and _mentions(_rules(o), OFFROAD_ONLY) for o in node.get("options") or []):
+        result.setdefault(key, []).append([{"type": OFFROAD_ONLY}])
+    for sub in node.get("sub_items") or []:
+      item(sub, own)
+
+  def container(node: Any, chain: list) -> None:
+    """A panel, section, sub-panel or vehicle brand: its rules apply to everything inside it."""
+    if not isinstance(node, dict):
+      return
+    own = chain + _rules(node)
+    for child in node.get("items") or []:
+      item(child, own)
+    for child in (node.get("sections") or []) + (node.get("sub_panels") or []):
+      container(child, own)
+
+  for panel in schema.get("panels") or []:
+    container(panel, [])
+  for brand in (schema.get("vehicle_settings") or {}).values():
+    container({"items": brand} if isinstance(brand, list) else brand, [])
+  return result
+
+
+def _onroad_value(rule: Any, inputs: RuleInputs) -> bool | None:
+  """Whether a rule passes while the car is driving: True, False, or None when the device cannot tell."""
+  if not isinstance(rule, dict):
+    return None
+  kind = rule.get("type")
+  if kind == OFFROAD_ONLY:
+    return False
+  if kind in ("param", "capability"):
+    try:
+      value = inputs.param(rule["key"]) if kind == "param" else inputs.capability(rule["field"])
+      return bool(value == rule["equals"])
+    except Exception:
+      return None
+  if kind == "current_car":
+    try:
+      brand = inputs.current_brand()
+      return is_car_recognized(brand) and brand != rule["recognized_except"]
+    except Exception:
+      return None
+  if kind == "param_compare":
+    try:
+      return bool(_COMPARE[rule["op"]](float(inputs.param(rule["key"])), float(rule["value"])))
+    except Exception:
+      return None
+  if kind == "not":
+    value = _onroad_value(rule.get("condition"), inputs)
+    return None if value is None else not value
+  if kind in ("all", "any"):
+    conditions = rule.get("conditions")
+    if not isinstance(conditions, list) or not conditions:
+      return None
+    return _combine(kind, [_onroad_value(c, inputs) for c in conditions])
+  # not_engaged (engagement is not known here) and any rule type this file does not know
+  return None
+
+
+def _combine(kind: str, values: list[bool | None]) -> bool | None:
+  decisive = kind == "any"  # True decides an `any`, False decides an `all`
+  if decisive in values:
+    return decisive
+  return None if None in values else not decisive
+
+
+def writable_onroad(chains: list[list[Any]], inputs: RuleInputs) -> bool:
+  """A parked-only setting may change while driving only where every chain certainly passes without offroad_only,
+  e.g. a torque override value while live torque override is on."""
+  return all(_combine("all", [_onroad_value(r, inputs) for r in chain]) is True for chain in chains)
+
+
+def refused_keys(keys: Iterable[str], onroad: bool, rules: ParkedRules | None, inputs: RuleInputs) -> list[str]:
+  if not onroad:
+    return []
+  if rules is None:  # schema unreadable: no way to tell which settings are parked-only
+    return list(keys)
+  return [k for k in keys if k in rules and not writable_onroad(rules[k], inputs)]
+
+
+def device_onroad(params, started: bool | None = None) -> bool:
+  """Onroad if deviceState says started (when the caller sees it) or IsOffroad is not true. The manager flips IsOffroad
+  only after it sees deviceState change, so started closes that lag. Missing or unreadable IsOffroad counts as driving."""
+  if started:
+    return True
+  try:
+    return not params.get_bool("IsOffroad")
+  except Exception:
+    cloudlog.exception("sunnylink.parked_only: IsOffroad unreadable, treating the device as onroad")
+    return True
+
+
+def with_rivpilot_rules(rules: ParkedRules) -> ParkedRules:
+  merged = {key: list(chains) for key, chains in rules.items()}
+  for key, chains in RIVPILOT_PARKED_RULES.items():
+    merged.setdefault(key, []).extend(chains)
+  return merged
+
+
+@functools.cache
+def schema_rules(path: str = DEFINITION_PATH) -> ParkedRules | None:
+  try:
+    with open(path) as f:
+      schema = json.load(f)
+    rules = parked_rules(schema) if isinstance(schema, dict) and schema.get("panels") else {}
+    if not rules:  # every real schema has parked-only settings: an empty result means a truncated or wrong file
+      raise ValueError("settings schema has no panels or no parked-only settings")
+    return with_rivpilot_rules(rules)
+  except Exception:
+    cloudlog.exception("sunnylink.parked_only: settings schema unreadable, refusing every remote write while onroad")
+    return None
+
+
+def _no_started() -> bool | None:
+  return None
+
+
+def _refused_now(keys: list[str], params, rules: ParkedRules | None, started: Callable[[], bool | None]) -> list[str]:
+  return refused_keys(keys, device_onroad(params, started()), rules, DeviceRuleInputs(params))
+
+
+def check_remote_write(keys: Iterable[str], params, rules: ParkedRules | None, source: str,
+                       started: Callable[[], bool | None] = _no_started) -> None:
+  """Raise RemoteWriteRefused if any key may not be written now. Call before writing anything."""
+  keys = list(keys)
+  if keys and (refused := _refused_now(keys, params, rules, started)):
+    cloudlog.warning(f"{source}.parked_only: refused while onroad: {', '.join(refused)}")
+    raise RemoteWriteRefused(f"refused while driving, nothing was saved: {', '.join(refused)} can only change while parked")
+
+
+def write_guarded(items: dict[str, Any], params, rules: ParkedRules | None, source: str, written: list[str],
+                  started: Callable[[], bool | None] = _no_started) -> None:
+  """Write already decoded values. Check the whole request first, then for each key check the drive state and write
+  straight after, so nothing but that check sits between it and its write: a drive can start between two blocking
+  writes. Keys written are appended to `written`. A drive that starts mid-request stops it there."""
+  check_remote_write(items, params, rules, source, started)
+  for key, value in items.items():
+    if _refused_now([key], params, rules, started):
+      cloudlog.warning(f"{source}.parked_only: drive started mid-request, stopped before {key}")
+      saved = ", ".join(written) or "nothing"
+      raise RemoteWriteRefused(f"refused while driving: the drive started during the request; saved: {saved}; not saved from {key} on")
+    try:
+      params.put(key, value, block=True)
+      written.append(key)
+    except Exception as e:
+      cloudlog.error(f"{source}.exception {key}: {e}")

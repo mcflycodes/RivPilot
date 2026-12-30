@@ -38,6 +38,9 @@ class TestManager(OpenpilotTestCase):
         assert params.get(k) == default_value
     assert params.get("OpenpilotEnabledToggle")
     assert params.get("RouteCount") == 0
+    # RivPilot: the software screens describe the running build before the updater has run
+    assert params.get("UpdaterCurrentDescription").startswith(params.get("Version") + " / ")
+    assert params.get("UpdaterCurrentReleaseNotes")
 
 
 if __name__ == "__main__":

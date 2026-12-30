@@ -1,13 +1,7 @@
-> **Upstream documentation:** This page is inherited reference material, not
-> RivPilot's support, compatibility, release or contribution policy. References to
-> "we", "our", services, contacts and external sites describe the upstream project.
-> They do not promise support for RivPilot or establish validation of this fork.
-> For RivPilot, use the [project README](../README.md),
-> [contribution guide](../CONTRIBUTING.md) and [security policy](../SECURITY.md).
-> Upstream safety standards, test claims and vehicle lists are not a certification
-> or compatibility guarantee for RivPilot. Follow the project disclaimer.
-
 # Limitations
+
+In addition to the limitations below, read your vehicle's owner's manual for important information and limitations specific to your vehicle.
+
 ## Limitations of openpilot ALC and LDW
 
 openpilot ALC and openpilot LDW do not automatically drive the vehicle or reduce the amount of attention that must be paid to operate your vehicle. The driver must always keep control of the steering wheel and be ready to correct the openpilot ALC action at all times.

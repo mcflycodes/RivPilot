@@ -4,8 +4,7 @@ import raylib_nb as rl
 from enum import IntEnum
 from collections.abc import Callable
 
-from openpilot.common.version import available_update_branches
-from openpilot.common.rivpilot_build import displayed_build_number, software_fallback_text, software_title
+from openpilot.common.software_info import current_description
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import EngagedConfirmationButton
 from openpilot.selfdrive.ui.mici.widgets.info import InfoLayoutMici
@@ -14,7 +13,8 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, MousePos
 from openpilot.system.ui.lib.multilang import tr
-from openpilot.system.ui.widgets.scroller import NavScroller
+from openpilot.system.ui.widgets.html_render import LIST_INDENT_PX, ElementType, HtmlRenderer
+from openpilot.system.ui.widgets.scroller import NavRawScrollPanel, NavScroller
 
 UPDATER_TIMEOUT = 10.0  # seconds to wait for updater to respond
 
@@ -36,25 +36,47 @@ class UpdaterState(IntEnum):
 
 class SoftwareInfoLayoutMici(InfoLayoutMici):
   def __init__(self):
-    super().__init__("RivPilot", "", "branch", "")
-    # RivPilot: the build number of a promoted release leads; otherwise the title stays "RivPilot"
-    self._build_number = displayed_build_number(ui_state.params.get("GitBranch"))
-    self.title1.set_text(software_title("RivPilot", self._build_number))
+    super().__init__("version", "", "branch", "")
 
   def _update_state(self):
     super()._update_state()
 
-    desc = _split_description(ui_state.params.get("UpdaterCurrentDescription") or "")
+    desc = _split_description(current_description(ui_state.params.get("UpdaterCurrentDescription"), ui_state.params.get("Version")))
     if desc is not None:
       version, branch, commit, date = desc
       self.subtext1.set_text(f"{version} ({date})")
       self.subtext2.set_text(f"{branch} ({commit})")
     else:
-      # empty when updates are disabled; a promoted release still shows its short commit
-      version_text, branch_text = software_fallback_text(ui_state.params.get("Version"), ui_state.params.get("GitBranch"),
-                                                         ui_state.params.get("GitCommit"), self._build_number)
-      self.subtext1.set_text(version_text)
-      self.subtext2.set_text(branch_text)
+      self.subtext1.set_text(ui_state.params.get("Version") or "N/A")
+      self.subtext2.set_text(ui_state.params.get("GitBranch") or "N/A")
+
+
+class ReleaseNotesPage(NavRawScrollPanel):
+  """What is new in the installed build, to scroll through."""
+
+  def __init__(self, release_notes: str):
+    super().__init__()
+    self._content = HtmlRenderer(text="", text_size={ElementType.P: 32})
+    self._content.styles[ElementType.H1]["size"] = 42
+    self._content.parse_html_content(release_notes)
+
+  def _render(self, rect: rl.Rectangle):
+    # the renderer wraps nested bullets as wide as the others: leave room for their indent
+    width = rect.width - LIST_INDENT_PX
+    height = self._content.get_total_height(int(width))
+    offset = round(self._scroll_panel.update(rect, height))
+    self._content.render(rl.Rectangle(rect.x, rect.y + offset, width, height))
+
+
+class ReleaseNotesButton(BigButton):
+  def __init__(self):
+    super().__init__("release notes", "", gui_app.texture("icons_mici/setup/green_info.png", 64, 64))
+    self.set_visible(lambda: bool(ui_state.params.get("UpdaterCurrentReleaseNotes")))
+    self.set_click_callback(self._on_click)
+
+  def _on_click(self):
+    release_notes = ui_state.params.get("UpdaterCurrentReleaseNotes") or b""
+    gui_app.push_widget(ReleaseNotesPage(release_notes.decode("utf-8", "replace")))
 
 
 class CheckUpdateButton(BigButton):
@@ -206,7 +228,7 @@ class BranchSelectPage(NavScroller):
     params = ui_state.params
     current_git_branch = params.get("GitBranch") or ""
     branches_str = params.get("UpdaterAvailableBranches") or ""
-    branches = available_update_branches(b for b in branches_str.split(",") if b)
+    branches = [b for b in branches_str.split(",") if b]
 
     for b in [current_git_branch, "devel-staging", "devel", "nightly", "nightly-dev", "master"]:
       if b in branches:
@@ -268,10 +290,9 @@ class SoftwareLayoutMici(NavScroller):
     check_update_btn = CheckUpdateButton()
     self._scroller.add_widgets([
       SoftwareInfoLayoutMici(),
+      ReleaseNotesButton(),
       check_update_btn,
       InstallUpdateButton(),
       TargetBranchButton(check_update_btn),
-      BigButton("control map data", "ODbL",
-                description="© OpenStreetMap contributors, licensed under ODbL. Extracts by Geofabrik. openstreetmap.org/copyright"),
       uninstall_openpilot_btn,
     ])

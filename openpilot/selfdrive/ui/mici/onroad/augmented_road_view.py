@@ -219,12 +219,8 @@ class AugmentedRoadView(CameraView):
       self._offroad_sublabel.set_text("to use RivPilot")
 
   def _handle_mouse_release(self, mouse_pos: MousePos):
-    # Don't trigger the go-home click if the bookmark swipe or a HUD tap consumed this touch: the wheel icon
-    # (angle/torque toggle) or the MAX box (Use Legacy (Chill) Speed Control switch). Both are read every time,
-    # as each clears when read.
-    angle_tap = self._hud_renderer.angle_tap_consumed()
-    hud_tap = self._hud_renderer.hud_tap_consumed()
-    if not self._bookmark_icon.interacting() and not angle_tap and not hud_tap:
+    # Don't trigger click callback if bookmark was triggered
+    if not self._bookmark_icon.interacting():
       super()._handle_mouse_release(mouse_pos)
 
   def _render(self, rect: rl.Rectangle):
@@ -273,8 +269,6 @@ class AugmentedRoadView(CameraView):
     rl.draw_texture_ex(self._fade_texture, rl.Vector2(self._content_rect.x, self._content_rect.y), 0.0, 1.0, rl.WHITE)
 
     self._hud_renderer.set_can_draw_top_icons(alert_to_render is None)
-    # the set speed stays up under a small alert (compact, below its text); mid and full alerts cover it
-    self._hud_renderer.set_alert_size(alert_to_render.size if alert_to_render is not None else None)
     # critical alerts show a warning icon where the torque bar is
     self._hud_renderer.set_torque_bar_hidden(alert_to_render is not None and alert_to_render.status == log.SelfdriveState.AlertStatus.critical)
     showing = alert_to_render is not None and not not_animating_out
@@ -286,9 +280,10 @@ class AugmentedRoadView(CameraView):
     self._alert_renderer.render(self._content_rect)
     self._hud_renderer.render(self._content_rect)
 
-    if not show_navigation:
-      self._confidence_ball.set_hidden(alert_to_render is not None and not not_animating_out)
-      self._confidence_ball.render(self._content_rect)
+    # Hide immediately when the camera viewport moves beside navigation.
+    self._confidence_ball.set_hidden(show_navigation or (alert_to_render is not None and not not_animating_out),
+                                     immediate=show_navigation)
+    self._confidence_ball.render(self._content_rect)
 
     # Draw fake rounded border
     rl.draw_rectangle_rounded_lines_ex(self._content_rect, 0.2 * 1.02, 10, 50, rl.BLACK)
@@ -334,8 +329,6 @@ class AugmentedRoadView(CameraView):
     self._driver_state_renderer.render()
     self._long_indicator.set_should_draw(not show_navigation or not self._hud_renderer.drawing_top_icons())
     self._long_indicator.set_has_lead(ui_state.started and self._model_renderer.has_lead)
-    # the distance bars carry the set speed colour, so a mode shown on MAX stays visible while MAX is hidden
-    self._long_indicator.set_bar_tint(self._hud_renderer.set_speed_tint)
     self._long_indicator.render(left_rect)
     self._hud_renderer.render_steering_wheel(left_rect)
 

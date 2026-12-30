@@ -8,6 +8,7 @@ from openpilot.common.hardware import COMMA_HARDWARE
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment, TextAlignmentVertical
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
+from openpilot.system.ui.lib.rivpilot_brand import alert_text
 from openpilot.system.ui.widgets import Widget
 from openpilot.system.ui.widgets.label import Label
 
@@ -22,7 +23,6 @@ ALERT_BORDER_RADIUS = 30
 ALERT_FONT_SMALL = 66
 ALERT_FONT_MEDIUM = 74
 ALERT_FONT_BIG = 88
-COMPACT_GUARD_ALERTS = ('speedBelowTarget', 'uncertainStop', 'laneChangePausedQuiet')
 
 ALERT_HEIGHTS = {
   AlertSize.small: 271,
@@ -52,7 +52,7 @@ class Alert:
 
 # Pre-defined alert instances
 ALERT_STARTUP_PENDING = Alert(
-  text1=tr("RivPilot Unavailable"),
+  text1=tr("sunnypilot Unavailable"),
   text2=tr("Waiting to start"),
   size=AlertSize.mid,
   status=AlertStatus.normal,
@@ -103,7 +103,7 @@ def get_alert(sm: messaging.SubMaster) -> Alert | None:
     return None
 
   # Return current alert
-  return Alert(text1=ss.alertText1, text2=ss.alertText2, size=ss.alertSize.raw, status=ss.alertStatus.raw,
+  return Alert(text1=alert_text(ss.alertText1), text2=alert_text(ss.alertText2), size=ss.alertSize.raw, status=ss.alertStatus.raw,
                visual_alert=ss.alertHudVisual, alert_type=ss.alertType)
 
 
@@ -158,14 +158,7 @@ class AlertRenderer(Widget):
 
   def _draw_text(self, rect: rl.Rectangle, alert: Alert) -> None:
     if alert.size == AlertSize.small:
-      if alert.alert_type.split('/', 1)[0] in COMPACT_GUARD_ALERTS:
-        title_height = rect.height * 0.6
-        title_rect = rl.Rectangle(rect.x, rect.y, rect.width, title_height)
-        detail_rect = rl.Rectangle(rect.x, rect.y + title_height, rect.width, rect.height - title_height)
-        self._draw_centered(alert.text1, title_rect, self.font_bold, 42)
-        self._draw_centered(alert.text2, detail_rect, self.font_regular, 28)
-      else:
-        self._draw_centered(alert.text1, rect, self.font_bold, ALERT_FONT_MEDIUM)
+      self._draw_centered(alert.text1, rect, self.font_bold, ALERT_FONT_MEDIUM)
 
     elif alert.size == AlertSize.mid:
       self._draw_centered(alert.text1, rect, self.font_bold, ALERT_FONT_BIG, center_y=False)

@@ -63,7 +63,6 @@ sound_list: dict[int, tuple[str, int | None, float]] = {
 
 # sunnypilot: immediate warnings ramp up in volume, without upstream's switch to a max sound
 RAMP_ALERTS = (AudibleAlert.warningImmediateSystem, AudibleAlert.warningImmediateUser)
-ROAD_EDGE_SOUND_PREFIX = 'laneChangeRoadEdge/warning/episode/'
 
 
 def check_selfdrive_timeout_alert(sm):
@@ -77,9 +76,6 @@ def check_selfdrive_timeout_alert(sm):
 
 
 class Soundd(QuietMode):
-  last_road_edge_episode: str | None = None
-  playing_road_edge = False
-
   def __init__(self):
     super().__init__()
 
@@ -102,7 +98,7 @@ class Soundd(QuietMode):
 
     # Load all sounds
     for sound in sound_list:
-      filename, play_count, volume = sound_list[sound]
+      filename, _, _ = sound_list[sound]
 
       with wave.open(BASEDIR + "/openpilot/selfdrive/assets/sounds/" + filename, 'r') as wavefile:
         assert wavefile.getnchannels() == 1
@@ -144,19 +140,7 @@ class Soundd(QuietMode):
       cloudlog.warning(f"soundd stream over/underflow: {status}")
     data_out[:frames, 0] = self.get_sound_data(frames)
 
-  def update_alert(self, new_alert, road_edge_episode: str | None = None):
-    playing_road_edge = self.playing_road_edge and self.current_alert == AudibleAlert.prompt
-    if road_edge_episode is not None:
-      if road_edge_episode == self.last_road_edge_episode:
-        # Let the one-shot finish if it is still playing. Never replay it after preemption.
-        if not playing_road_edge:
-          new_alert = AudibleAlert.none
-      else:
-        self.last_road_edge_episode = road_edge_episode
-        self.current_alert = AudibleAlert.none
-    elif playing_road_edge and new_alert == AudibleAlert.prompt:
-      # The blind-spot and lane-change pause warnings use the same sound sample.
-      self.current_alert = AudibleAlert.none
+  def update_alert(self, new_alert):
     current_alert_played_once = self.current_alert == AudibleAlert.none or self.current_sound_frame >= len(self.loaded_sounds[self.current_alert])
     # let looping sounds finish the current loop instead of cutting off mid tone
     if new_alert == AudibleAlert.none and self.current_alert != AudibleAlert.none and sound_list[self.current_alert][1] is None:
@@ -173,13 +157,11 @@ class Soundd(QuietMode):
         self.ramp_start_time = time.monotonic()
       self.current_alert = new_alert
       self.current_sound_frame = 0
-      self.playing_road_edge = road_edge_episode is not None and new_alert == AudibleAlert.prompt
 
   def get_audible_alert(self, sm):
     if sm.updated['selfdriveState']:
       new_alert = sm['selfdriveState'].alertSound.raw
-      alert_type = sm['selfdriveState'].alertType
-      self.update_alert(new_alert, alert_type if alert_type.startswith(ROAD_EDGE_SOUND_PREFIX) else None)
+      self.update_alert(new_alert)
     elif check_selfdrive_timeout_alert(sm):
       self.update_alert(AudibleAlert.warningImmediateSystem)
       self.selfdrive_timeout_alert = True
@@ -191,19 +173,12 @@ class Soundd(QuietMode):
     volume = ((weighted_db - AMBIENT_DB) / DB_SCALE) * (MAX_VOLUME - MIN_VOLUME) + MIN_VOLUME
     return math.pow(VOLUME_BASE, (np.clip(volume, MIN_VOLUME, MAX_VOLUME) - 1))
 
-  # The sound card can take ~30 s after manager starts us to register (sound.target on mici), which used to exhaust
-  # the old 10 x 3 s budget by ~2 s and crash micd/soundd for the whole drive. Allow ~2 min before giving up, and log
-  # the real PortAudio error each attempt (retry() only prints it to stdout, which never reaches the logs).
-  @retry(attempts=40, delay=3)
+  @retry(attempts=10, delay=3)
   def get_stream(self, sd):
-    try:
-      # reload sounddevice to reinitialize portaudio
-      sd._terminate()
-      sd._initialize()
-      return sd.OutputStream(channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
-    except Exception as e:
-      cloudlog.warning(f"soundd get_stream failed, retrying: {e!r}")
-      raise
+    # reload sounddevice to reinitialize portaudio
+    sd._terminate()
+    sd._initialize()
+    return sd.OutputStream(channels=1, samplerate=SAMPLE_RATE, callback=self.callback, blocksize=SAMPLE_BUFFER)
 
   def soundd_thread(self):
     # sounddevice must be imported after forking processes

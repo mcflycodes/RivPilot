@@ -11,19 +11,23 @@ import base64
 import errno
 import gzip
 import json
+import math
+import multiprocessing
 import os
 import ssl
+import sys
 import threading
 import time
 
 from functools import partial
+from typing import Any
 from openpilot.system.athena.rpc import boolean, dict_of, dispatcher, list_of, regex
 from openpilot.common.params import Params, ParamKeyType
 from openpilot.common.realtime import set_core_affinity
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.hardware.hw import Paths
-from openpilot.system.athena.athenad import ws_send, jsonrpc_handler, \
-  recv_queue, UploadQueueCache, upload_queue, cur_upload_items, backoff, ws_manage, log_handler, start_local_proxy_shim, upload_handler, stat_handler
+from openpilot.system.athena.athenad import ws_send, jsonrpc_handler, die_with_parent, fork, get_route_source, \
+  recv_queue, UploadQueueCache, upload_queue, backoff, ws_manage, log_handler, start_local_proxy_shim, upload_handler, stat_handler
 from websocket import (ABNF, WebSocket, WebSocketException, WebSocketTimeoutException,
                        create_connection, WebSocketConnectionClosedException)
 
@@ -31,9 +35,9 @@ import openpilot.cereal.messaging as messaging
 from openpilot.sunnypilot.models.model_name import DEFAULT_MODEL, DEFAULT_BIG_MODEL
 from openpilot.sunnypilot.selfdrive.car.sync_sunnylink_params import update_car_list_param
 from openpilot.sunnypilot.sunnylink.api import SunnylinkApi
-from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, save_param_from_base64_encoded_string
+from openpilot.sunnypilot.sunnylink.utils import sunnylink_need_register, sunnylink_ready, get_param_as_byte, decode_param_from_base64_encoded_string
 from openpilot.sunnypilot.sunnylink.capabilities import generate_capabilities, CAPABILITY_LABELS, CAR_CAPABILITY_FIELDS
-from openpilot.sunnypilot.sunnylink.onroad_lock import refused_onroad
+from openpilot.sunnypilot.sunnylink.parked_only import schema_rules, write_guarded
 from openpilot.sunnypilot.sunnylink.tools.generate_settings_schema import generate_schema
 
 SUNNYLINK_ATHENA_HOST = os.getenv('SUNNYLINK_ATHENA_HOST', 'wss://athena.sunnylink.ai')
@@ -47,7 +51,8 @@ HANDLER_THREADS = int(os.getenv('HANDLER_THREADS', "4"))
 LOCAL_PORT_WHITELIST = {8022}
 SUNNYLINK_LOG_ATTR_NAME = "user.sunny.upload"
 SUNNYLINK_RECONNECT_TIMEOUT_S = 70  # FYI changing this will also would require a change on sidebar.cc
-DISALLOW_LOG_UPLOAD = threading.Event()
+# set by an RPC inside a session process, read by the next session after a reconnect
+DISALLOW_LOG_UPLOAD = multiprocessing.get_context("fork").Event()
 
 params = Params()
 
@@ -60,20 +65,35 @@ BLOCKED_PARAMS = {
   "GithubSshKeys",   # Direct SSH key injection
   "HasAcceptedTerms",
   "HasAcceptedTermsSP",
+  "IsOffroad",             # Device-managed drive state that the parked-only check trusts
   "OnroadCycleRequested",      # Prevent remote cycle trigger
   "ParamsVersion",         # Device-managed version counter
-  # RivPilot: device-managed state. The onroad lock (onroad_lock.py) trusts IsOffroad, and the Rivian
-  # car controller takes any change of RivianForceTorqueSteerReq as a tap on the steering-mode button.
-  "IsOffroad",
-  "RivianForceTorqueSteerReq",
-  "RivianForceTorqueSteer",   # status written by the Rivian car controller
-  "RivianAngleSteerPhase",    # status written by the Rivian car controller
-  "RivianAngleSaturated",     # status written by the Rivian car controller
+  # Device-generated inputs of the capabilities and car brand the parked-only check evaluates
+  "CarParams",
+  "CarParamsCache",
+  "CarParamsPersistent",
+  "CarParamsPrevRoute",
+  "CarParamsSP",
+  "CarParamsSPCache",
+  "CarParamsSPPersistent",
+  "IsDevelopmentBranch",
+  "IsReleaseBranch",
+  "IsReleaseSpBranch",
+  "ModelRunnerTypeCache",
 }
+
+# deviceState.started as handle_long_poll last saw it, for the parked-only check; None until the first message
+_device_started: bool | None = None
+_params_version_lock = threading.Lock()
+
+
+def device_started() -> bool | None:
+  return _device_started
 
 
 def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   cloudlog.info("sunnylinkd.handle_long_poll started")
+  global _device_started
   sm = messaging.SubMaster(['deviceState'])
   end_event = threading.Event()
   comma_prime_cellular_end_event = threading.Event()
@@ -92,6 +112,7 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
             ]
 
   for thread in threads:
+    thread.daemon = True
     thread.start()
   try:
     while not end_event.wait(0.1):
@@ -100,6 +121,7 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
         break
 
       sm.update(0)
+      _device_started = bool(sm['deviceState'].started) if sm.recv_frame['deviceState'] > 0 else None
       if exit_event is not None and exit_event.is_set():
         end_event.set()
         comma_prime_cellular_end_event.set()
@@ -120,10 +142,6 @@ def handle_long_poll(ws: WebSocket, exit_event: threading.Event | None) -> None:
   finally:
     end_event.set()
     comma_prime_cellular_end_event.set()
-    for thread in threads:
-      cloudlog.debug(f"sunnylinkd athena.joining {thread.name}")
-      thread.join()
-      cloudlog.debug(f"sunnylinkd athena.joined {thread.name}")
 
 
 def ws_recv(ws: WebSocket, end_event: threading.Event) -> None:
@@ -250,34 +268,36 @@ def getParams(params_keys: list[str], compression: bool = False) -> str | dict[s
 
 @dispatcher.add_method(params_to_update=dict_of(PARAM_KEY, BASE64), compression=boolean)
 def saveParams(params_to_update: dict[str, str], compression: bool = False) -> None:
-  refused: list[str] = []
+  params = Params()
+  to_save: dict[str, str] = {}
   for key, value in params_to_update.items():
     # disallow modifications to blocked parameters
     if key in BLOCKED_PARAMS:
       cloudlog.warning(f"sunnylinkd.saveParams.blocked: Attempted to modify blocked parameter '{key}'")
       continue
+    to_save[key] = value
 
-    # RivPilot: settings locked while driving are refused, never stored for later (onroad_lock.py)
-    if refused_onroad(key, params):
-      cloudlog.warning(f"sunnylinkd.saveParams.onroad_locked: Refused to modify '{key}' while driving")
-      refused.append(key)
-      continue
-
+  # Decode every value first, so that only the drive-state check sits between it and its write
+  decoded: dict[str, Any] = {}
+  for key, value in to_save.items():
     try:
-      save_param_from_base64_encoded_string(key, value, compression)
+      decoded[key] = decode_param_from_base64_encoded_string(key, value, compression, params)
     except Exception as e:
       cloudlog.error(f"sunnylinkd.saveParams.exception {e}")
 
-  # Increment version counter for frontend change detection
+  # The page grays parked-only settings out while driving, but a stale page or a crafted request can still send
+  # them: the device refuses the request itself, before anything is written, and re-checks before each write.
+  written: list[str] = []
   try:
-    current = int(params.get("ParamsVersion") or "0")
-    params.put("ParamsVersion", current + 1, block=True)  # INT param: Params rejects a str
-  except Exception:
-    pass
-
-  # the other params in the request were saved; the caller is told which ones were not
-  if refused:
-    raise RuntimeError(f"Refused while driving, change while parked: {', '.join(refused)}")
+    write_guarded(decoded, params, schema_rules(), "sunnylinkd.saveParams", written, device_started)
+  finally:
+    # Increment version counter for frontend change detection, also after a request stopped part way
+    if written:
+      try:
+        with _params_version_lock:
+          params.put("ParamsVersion", (params.get("ParamsVersion") or 0) + 1, block=True)
+      except Exception as e:
+        cloudlog.error(f"sunnylinkd.saveParams.version_bump_failed {e}")
 
 
 def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local_port: int) -> dict[str, int]:
@@ -292,7 +312,37 @@ def startLocalProxy(global_end_event: threading.Event, remote_ws_uri: str, local
   return start_local_proxy_shim(global_end_event, local_port, ws)
 
 
+def run_session(ws_uri: str, retries: int) -> None:
+  # each connection gets a fresh process, as in athenad: killing it on a network change drops all of its sockets and threads at once
+  die_with_parent()
+  start = time.monotonic()
+  try:
+    cloudlog.event("sunnylinkd.main.connecting_ws", ws_uri=ws_uri, retries=retries)
+    ws = create_connection(
+      ws_uri,
+      header={"Authorization": f"Bearer {SunnylinkApi(params.get('SunnylinkDongleId')).get_token()}"},
+      enable_multithread=True,
+      sslopt={"cert_reqs": ssl.CERT_NONE if "localhost" in ws_uri else ssl.CERT_REQUIRED},
+      timeout=SUNNYLINK_RECONNECT_TIMEOUT_S,
+    )
+    cloudlog.event("sunnylinkd.main.connected_ws", ws_uri=ws_uri, retries=retries, duration=time.monotonic() - start)
+    UploadQueueCache.initialize(upload_queue)
+    handle_long_poll(ws, None)
+  except Exception as e:
+    if isinstance(e, (ConnectionError, TimeoutError, WebSocketException)):
+      cloudlog.warning(f"sunnylinkd.main.{type(e).__name__}")
+    elif isinstance(e, OSError):
+      name = errno.errorcode.get(e.errno or -1, "UNKNOWN")
+      msg = f"sunnylinkd.main.OSError.{name} ({e.errno})"
+      is_expected_error = e.errno in (errno.ENETDOWN, errno.ENETRESET, errno.ENETUNREACH)
+      cloudlog.warning(msg) if is_expected_error else cloudlog.exception(msg)
+    else:
+      cloudlog.exception("sunnylinkd.main.exception")
+    sys.exit(1)
+
+
 def main(exit_event: threading.Event | None = None):
+  exit_event = exit_event or threading.Event()
   try:
     set_core_affinity([0, 1, 2, 3])
   except Exception:
@@ -302,53 +352,29 @@ def main(exit_event: threading.Event | None = None):
     cloudlog.info("Waiting for sunnylink registration to complete")
     time.sleep(10)
 
-  sunnylink_dongle_id = params.get("SunnylinkDongleId")
-  sunnylink_api = SunnylinkApi(sunnylink_dongle_id)
-  UploadQueueCache.initialize(upload_queue)
-
   update_car_list_param()
 
-  ws_uri = f"{SUNNYLINK_ATHENA_HOST}"
-  conn_start = None
+  # this process only supervises, it has no threads so forking is safe
+  session = route_source = None
   conn_retries = 0
-  while (exit_event is None or not exit_event.is_set()) and sunnylink_ready(params):
-    try:
-      if conn_start is None:
-        conn_start = time.monotonic()
+  try:
+    while not exit_event.is_set() and sunnylink_ready(params):
+      if (new_source := get_route_source()) != route_source:
+        route_source, conn_retries = new_source, 0
 
-      cloudlog.event("sunnylinkd.main.connecting_ws", ws_uri=ws_uri, retries=conn_retries)
-      ws = create_connection(
-        ws_uri,
-        header={"Authorization": f"Bearer {sunnylink_api.get_token()}"},
-        enable_multithread=True,
-        sslopt={"cert_reqs": ssl.CERT_NONE if "localhost" in ws_uri else ssl.CERT_REQUIRED},
-        timeout=SUNNYLINK_RECONNECT_TIMEOUT_S,
-      )
-      cloudlog.event("sunnylinkd.main.connected_ws", ws_uri=ws_uri, retries=conn_retries,
-                     duration=time.monotonic() - conn_start)
-      conn_start = None
-
-      conn_retries = 0
-      cur_upload_items.clear()
-
-      handle_long_poll(ws, exit_event)
-    except (KeyboardInterrupt, SystemExit):
-      break
-    except Exception as e:
-      conn_retries += 1
-      params.remove("LastSunnylinkPingTime")
-
-      if isinstance(e, (ConnectionError, TimeoutError, WebSocketException)):
-        cloudlog.warning(f"sunnylinkd.main.{type(e).__name__}")
-      elif isinstance(e, OSError):
-        name = errno.errorcode.get(e.errno or -1, "UNKNOWN")
-        msg = f"sunnylinkd.main.OSError.{name} ({e.errno})"
-        is_expected_error = e.errno in (errno.ENETDOWN, errno.ENETRESET, errno.ENETUNREACH)
-        cloudlog.warning(msg) if is_expected_error else cloudlog.exception(msg)
-      else:
-        cloudlog.exception("sunnylinkd.main.exception")
-
-    time.sleep(backoff(conn_retries))
+      session, started = fork(run_session, SUNNYLINK_ATHENA_HOST, conn_retries), time.monotonic()
+      retry_at = math.inf
+      while time.monotonic() < retry_at and get_route_source() == route_source and not exit_event.wait(0.1):
+        if retry_at == math.inf and not session.is_alive():
+          conn_retries = 0 if session.exitcode == 0 and time.monotonic() - started > 10 else conn_retries + 1
+          if conn_retries:
+            params.remove("LastSunnylinkPingTime")
+          retry_at = time.monotonic() + backoff(conn_retries)
+      session.kill()
+      session.join()
+  finally:
+    if session is not None:
+      session.kill()
 
   if not sunnylink_ready(params):
     cloudlog.debug("Reached end of sunnylinkd.main while sunnylink is not ready. Waiting 60s before retrying")

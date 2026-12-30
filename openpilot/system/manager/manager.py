@@ -18,19 +18,25 @@ from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
 from openpilot.common.swaglog import cloudlog, add_file_handler
 from openpilot.common.version import get_build_metadata
+from openpilot.common.software_info import put_installed_info
 from openpilot.common.hardware.hw import Paths
 
-from openpilot.sunnypilot.system.params_migration import run_migration
-from openpilot.sunnypilot.system.rivpilot_defaults import initialize_defaults
+from openpilot.sunnypilot.system.params_migration import migrate_rivpilot, run_migration
 
 
 def manager_init() -> None:
-  save_bootlog()
+  try:
+    save_bootlog()
+  except OSError:
+    cloudlog.exception("Could not save bootlog")
 
   build_metadata = get_build_metadata()
 
   params = Params()
-  was_offroad = params.get_bool("IsOffroad")
+  try:
+    migrate_rivpilot(params)
+  except Exception:
+    cloudlog.exception("RivPilot settings migration failed, will retry on next boot")
   params.clear_all(ParamKeyFlag.CLEAR_ON_MANAGER_START)
   params.clear_all(ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION)
   params.clear_all(ParamKeyFlag.CLEAR_ON_OFFROAD_TRANSITION)
@@ -55,9 +61,6 @@ def manager_init() -> None:
     run_migration(params)
   if params.get_bool("AlwaysOnDMLock"):
     params.put_bool("AlwaysOnDM", True, block=True)
-
-  # Startup only, before managed processes can start a drive.
-  initialize_defaults(params, offroad=was_offroad)
 
   # set unset params to their default value
   for k in params.all_keys():
@@ -85,6 +88,10 @@ def manager_init() -> None:
   params.put_bool("IsReleaseBranch", build_metadata.release_channel, block=True)
   params.put_bool("IsReleaseSpBranch", build_metadata.release_sp_channel, block=True)
   params.put("HardwareSerial", serial, block=True)
+  try:
+    put_installed_info(params, build_metadata)
+  except Exception:
+    cloudlog.exception("Could not describe the installed build")
 
   # set dongle id
   reg_res = register(show_spinner=True)

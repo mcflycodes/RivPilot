@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -8,17 +10,10 @@
 
 // Rivian: short keep-alive for openpilot's 100 Hz control frames.
 //
-// The EPAS and VDM latch a fault that only clears when the car sleeps if ACM_SteeringControl (0x110) or
-// ACM_longitudinalRequest (0x160) drop out for roughly 60-80 ms while active. The stock ACM leaves ACC if the
-// VDM_AdasSts (0x162) card relays to it on bus 2 stops for more than ~100 ms, which ends the engagement and
-// makes the panda reject the 0x160 fills. Device-wide stalls of ~100 ms
-// have been seen right after the first engage of a drive; they freeze card (and most other processes) but
-// not pandad. While sendcan is quiet, pandad repeats the last frame of each control message with the
-// counter advanced and the checksum recomputed, for at most MAX_FILL_FRAMES frames per gap.
-//
-// The repeated frames carry the same command as the last real frame and still go through the panda's
-// safety TX checks. After a fill, card's counters are behind what the bus has seen, so every later frame
-// has its counter shifted by the number of filled frames (mod 15) to keep the sequence continuous.
+// Fill only short gaps in the replacement steering, status and cruise streams.
+// Preserve cancellation, but never extend an ACC request with a synthetic stalk
+// press. Every frame still passes the Panda TX checks. After filling, adjust
+// counters on subsequent real frames so the sequence remains continuous.
 
 struct KeepaliveFrame {
   uint32_t addr;
@@ -54,16 +49,60 @@ public:
     return false;
   }
 
+  static constexpr int MAX_LAG_COUNTS = 30;  // three steering wheel degrees
+
+  void vehicle_state(float angle, float speed, bool cruise) {
+    measured = 16384 + std::clamp(static_cast<int>(std::round(angle * 10)), -5000, 5000);
+    acc = cruise;
+    // Same jerk model as rivian.h, without Panda's 1 m/s speed allowance.
+    const float v = std::max(1.f, speed);
+    const float jerk = 3.f + 9.81f * 0.06f;
+    const float delta = jerk * 15.2f * 3.08f * 57.29578f * (1.f / (v * v) + 0.00054457f) * 10.f / 100.f;
+    max_step = std::min(25, static_cast<int>(delta + 1.f));
+  }
+
+  bool releasing() const { return release_ns != 0; }
+
+  void discard(uint32_t addr, uint8_t bus, const uint8_t *dat, size_t len, uint64_t now_ns) {
+    Slot *s = find(addr, bus);
+    if (!s || len != s->len) return;
+    // Account for the missing host counter, opposite to inserting a fill.
+    s->offset = (s->offset + COUNTER_MOD - 1) % COUNTER_MOD;
+    if (angle_active || torque_active || (addr == 0x110 && (dat[1] & 0x30)) || (addr == 0x120 && (dat[3] & 0x10))) {
+      release_ns = now_ns;
+    }
+  }
+
+  // A queued inactive packet from before the release cannot acknowledge it.
+  void acknowledge(uint64_t sent_ns) {
+    if (sent_ns > release_ns && !angle_active && !torque_active) release_ns = 0;
+  }
+
   // Call for every frame of a real sendcan message. Remembers tracked frames and, if a previous fill
   // shifted that message's counter, rewrites counter and checksum in place. Returns true if dat changed.
   bool on_frame(uint32_t addr, uint8_t bus, uint8_t *dat, size_t len, uint64_t now_ns) {
     Slot *s = find(addr, bus);
     if (s == nullptr || len != s->len) return false;
 
+    bool limited = false;
+    if (addr == 0x110) {
+      angle_active = (dat[1] & 0x30) != 0;
+      limited = limit_angle(dat, now_ns);
+    } else if (addr == 0x120) {
+      torque_active = (dat[3] & 0x10) != 0;
+      if (releasing()) {
+        dat[2] = 0x80;  // zero torque, request disabled
+        dat[3] &= 0x0f;
+        limited = true;
+      }
+    } else if (addr == 0x100 && releasing()) {
+      dat[2] = (dat[2] & 0x1f) | (acc ? 0x20 : 0);
+      limited = true;
+    }
     memcpy(s->last, dat, len);
     s->last_ns = now_ns;
 
-    if (s->offset == 0) return false;
+    if (!limited && s->offset == 0) return false;
     apply(*s, dat);
     return true;
   }
@@ -79,10 +118,22 @@ public:
 
   uint64_t last_gap() const { return last_gap_ns; }
 
+  // Forget commands immediately while retaining offsets for the next live message.
+  void stop() {
+    last_real_ns = 0;
+    fills_in_gap = 0;
+    for (auto &s : slots) s.last_ns = 0;
+  }
+
   // Call while sendcan is quiet. Returns the frames to send now, empty if no fill is due.
   std::vector<KeepaliveFrame> fill(uint64_t now_ns) {
     std::vector<KeepaliveFrame> out;
     if (last_real_ns == 0 || fills_in_gap >= MAX_FILL_FRAMES) return out;
+
+    if (now_ns - last_real_ns >= GAP_NS + MAX_FILL_FRAMES * PERIOD_NS) {
+      stop();
+      return out;
+    }
 
     const uint64_t due_ns = (fills_in_gap == 0) ? (last_real_ns + GAP_NS) : (last_fill_ns + PERIOD_NS);
     if (now_ns < due_ns) return out;
@@ -98,6 +149,8 @@ public:
       f.bus = s.bus;
       f.len = s.len;
       memcpy(f.dat, s.last, s.len);
+      // A gap may preserve idle or cancel, never extend an ACC engagement gesture.
+      if (s.addr == 0x162 && (f.dat[7] & 7U) > 1U) f.dat[7] &= 0xf8U;
       apply(s, f.dat);
     }
 
@@ -139,6 +192,44 @@ private:
       if (s.addr == addr && s.bus == bus) return &s;
     }
     return nullptr;
+  }
+
+  // Card can run on time while pandad stalls. Charge actual sends against
+  // the same 20 ms bucket as rivian.h. Identical fills cost no movement.
+  uint64_t angle_us = 0;
+  int credit_us = 0;
+  int last_angle = -1;
+  int measured = 16384;
+  int max_step = 25;
+  bool acc = false;
+  bool angle_active = false;
+  bool torque_active = false;
+  uint64_t release_ns = 0;
+
+  bool limit_angle(uint8_t *dat, uint64_t now_ns) {
+    const uint64_t now_us = now_ns / 1000;
+    credit_us = std::min(20000, credit_us + static_cast<int>(std::min<uint64_t>(20000, now_us - angle_us)));
+    angle_us = now_us;
+    const int target = (dat[2] << 7) | (dat[3] >> 1);
+    int sent = target;
+    if (angle_active && last_angle >= 0 && !releasing()) {
+      const int step = std::min(max_step, credit_us / 400);
+      sent = std::clamp(target, last_angle - step, last_angle + step);
+      if (std::abs(target - sent) > MAX_LAG_COUNTS) {
+        release_ns = now_ns;
+      } else {
+        credit_us -= 400 * std::abs(sent - last_angle);
+      }
+    }
+    if (releasing()) {
+      dat[1] &= 0xcf;
+      sent = measured;
+    }
+    last_angle = sent;
+    if (!releasing() && sent == target) return false;
+    dat[2] = sent >> 7;
+    dat[3] = ((sent & 0x7f) << 1) | (dat[3] & 1);
+    return true;
   }
 
   static void apply(const Slot &s, uint8_t *dat) {

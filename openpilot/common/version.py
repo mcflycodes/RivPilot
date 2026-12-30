@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
 import json
 import os
 import pathlib
 import subprocess
-import time
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.swaglog import cloudlog
@@ -17,51 +15,6 @@ TESTED_SP_BRANCHES = ['staging-c3', 'staging-c3-new', 'staging']
 MASTER_SP_BRANCHES = ['master']
 RELEASE_BRANCHES = ['release-tizi-staging', 'release-mici-staging', 'release-tizi', 'release-mici', 'nightly']
 TESTED_BRANCHES = RELEASE_BRANCHES + ['devel-staging', 'nightly-dev'] + RELEASE_SP_BRANCHES + TESTED_SP_BRANCHES
-
-RIVPILOT_PREBUILT_CHANNELS = ("rivpilot", "rivpilot-staging")
-
-
-_rivpilot_channel_retry_at = 0.0
-RIVPILOT_CHANNEL_RETRY_SECONDS = 5.0
-
-
-@cache
-def _rivpilot_prebuilt_status() -> bool:
-  """Cache only a successful channel lookup; failed lookups raise and are not cached."""
-  channel = get_build_metadata().channel
-  if not channel:
-    # get_short_branch caches even a transient git failure. Bypass that cache only
-    # for this guard, without invalidating upstream callers' cached metadata.
-    channel = get_short_branch.__wrapped__(BASEDIR)
-  if not channel:
-    raise ValueError("Unable to determine installed channel")
-  return channel in RIVPILOT_PREBUILT_CHANNELS
-
-
-def is_rivpilot_prebuilt() -> bool:
-  """Keep artifact guards enabled while detection fails; retry without per-frame I/O."""
-  global _rivpilot_channel_retry_at
-  if time.monotonic() < _rivpilot_channel_retry_at:
-    return True
-  try:
-    return _rivpilot_prebuilt_status()
-  except Exception:
-    # Missing/unreadable metadata must never enable prebuilt deletion or source
-    # branch choices. A healthy channel remains cached until process restart.
-    _rivpilot_channel_retry_at = time.monotonic() + RIVPILOT_CHANNEL_RETRY_SECONDS
-    try:
-      from openpilot.sunnypilot.exception_guard import log_exception
-      log_exception(is_rivpilot_prebuilt, "RivPilot channel lookup failed")
-    except Exception:
-      pass  # A broken logger must leave prebuilt protections enabled.
-    return True
-
-
-def available_update_branches(branches: Iterable[str]) -> list[str]:
-  if is_rivpilot_prebuilt():
-    return [b for b in branches if b in RIVPILOT_PREBUILT_CHANNELS]
-  return list(branches)
-
 
 CHESTNUT_BRANCHES = {
   "staging": "staging-chestnut",
@@ -88,7 +41,7 @@ SP_BRANCH_MIGRATIONS = {
 
 BUILD_METADATA_FILENAME = "build.json"
 
-training_version: str = "0.2.0"
+training_version: str = "2"
 terms_version: str = "2"
 terms_version_sp: str = "1.0"
 sunnylink_consent_version: str = "1.0"

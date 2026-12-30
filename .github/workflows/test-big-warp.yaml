@@ -1,21 +1,21 @@
 name: Test big warps with stock modeld
 
 on:
+  pull_request:
+    paths:
+      - 'openpilot/selfdrive/modeld/**'
+      - 'tinygrad_repo'
+      - 'openpilot/system/camerad/cameras/nv12_info.py'
+      - '.github/workflows/big-warp/**'
+      - '.github/workflows/test-big-warp.yaml'
   workflow_dispatch:
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
-permissions:
-  contents: read
 
 jobs:
   big-warp:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v4
         with:
           submodules: recursive
       - name: Pull big PKL via LFS

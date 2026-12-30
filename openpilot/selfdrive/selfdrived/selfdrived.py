@@ -5,6 +5,7 @@ import threading
 
 import openpilot.cereal.messaging as messaging
 
+from openpilot import jetlink_adapter
 from openpilot.cereal import log, custom
 from opendbc.car.structs import car
 from openpilot.cereal.visionipc import VisionStreamType
@@ -17,12 +18,11 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.gps import get_gps_location_service
 
 from openpilot.selfdrive.car.car_events import CarEvents
+from openpilot.selfdrive.car.helpers import is_car_recognized
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 from openpilot.selfdrive.selfdrived.events import Events, ET
 from openpilot.selfdrive.selfdrived.helpers import ExcessiveActuationCheck
 from openpilot.selfdrive.selfdrived.state import StateMachine
-from openpilot.selfdrive.controls.lib.desire_helper import BLINKER_REARM_TIME
-from openpilot.selfdrive.controls.lib.lane_change_override import LaneChangeOverride, lane_change_data_event, bsm_data_valid
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 
 from openpilot.common.version import get_build_metadata
@@ -34,7 +34,6 @@ from openpilot.sunnypilot.selfdrive.car.car_specific import CarSpecificEventsSP
 from openpilot.sunnypilot.selfdrive.car.intelligent_cruise_button_management.controller import IntelligentCruiseButtonManagement
 from openpilot.sunnypilot.selfdrive.selfdrived.button_state_tracker import ButtonStateTracker
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
-from openpilot.sunnypilot import jetlink_adapter
 
 REPLAY = "REPLAY" in os.environ
 SIMULATION = "SIMULATION" in os.environ
@@ -48,7 +47,6 @@ PandaType = log.PandaState.PandaType
 LaneChangeState = log.LaneChangeState
 LaneChangeDirection = log.LaneChangeDirection
 EventName = log.OnroadEvent.EventName
-EventNameSP = custom.OnroadEventSP.EventName
 ButtonType = car.CarState.ButtonEvent.Type
 SafetyModel = car.CarParams.SafetyModel
 AlertLevel = log.DriverMonitoringState.AlertLevel
@@ -56,7 +54,6 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
-ROAD_EDGE_REARM_FRAMES = round(BLINKER_REARM_TIME / DT_CTRL)
 
 
 class SelfdriveD:
@@ -85,15 +82,11 @@ class SelfdriveD:
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
     self.excessive_actuation_check = ExcessiveActuationCheck()
-    self.lane_change_override = LaneChangeOverride(self.CP)
     self.excessive_actuation = self.params.get("Offroad_ExcessiveActuation") is not None
     self.big_model_loading = False
     self.big_model_active = False
     self.big_model_failed = False
     self.big_model_ready_t = 0.
-    # read in params_thread, not the 100Hz realtime step: disk reads there can stall everything on core 4
-    self.chestnut_loading = self.params.get_bool("ChestnutLoading")
-    self.chestnut_active = self.params.get("ChestnutActive")
 
     # Setup sockets
     self.pm = messaging.PubMaster(['selfdriveState', 'onroadEvents'] + ['selfdriveStateSP', 'onroadEventsSP'])
@@ -106,8 +99,7 @@ class SelfdriveD:
     # TODO: de-couple selfdrived with card/conflate on carState without introducing controls mismatches
     self.car_state_sock = messaging.sub_sock('carState', timeout=20)
 
-    ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + \
-             ['modelDataV2SP', 'longitudinalPlanSP', 'carStateSP', 'carControlSP']
+    ignore = self.sensor_packets + self.gps_packets + ['alertDebug', 'lateralManeuverPlan'] + ['modelDataV2SP', 'longitudinalPlanSP']
     if SIMULATION:
       ignore += ['cabinCameraState', 'managerState']
     if REPLAY:
@@ -117,7 +109,7 @@ class SelfdriveD:
                                    'carOutput', 'driverMonitoringState', 'longitudinalPlan', 'deviceMotion', 'lateralDelay',
                                    'managerState', 'vehicleParameters', 'radarState', 'lateralTorqueParameters',
                                    'controlsState', 'carControl', 'driverAssistance', 'alertDebug', 'userBookmark',
-                                   'lateralManeuverPlan', 'modelDataV2SP', 'longitudinalPlanSP', 'carStateSP', 'carControlSP'] + \
+                                   'lateralManeuverPlan', 'modelDataV2SP', 'longitudinalPlanSP'] + \
                                    self.camera_packets + self.sensor_packets + self.gps_packets,
                                   ignore_alive=ignore, ignore_avg_freq=ignore,
                                   ignore_valid=ignore, frequency=int(1/DT_CTRL))
@@ -126,18 +118,18 @@ class SelfdriveD:
     self.is_metric = self.params.get_bool("IsMetric")
     self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
+    self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+    self.chestnut_active = self.params.get("ChestnutActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
 
-    car_recognized = self.CP.brand != 'mock'
+    car_recognized = is_car_recognized(self.CP.brand)
 
-    # cleanup old params
-    if not self.CP.alphaLongitudinalAvailable:
+    # A failed fingerprint can yield a mock car for just one start.
+    if car_recognized and not self.CP.alphaLongitudinalAvailable:
       self.params.remove("AlphaLongitudinalEnabled")
 
     self.CS_prev = car.CarState.new_message()
     self.AM = AlertManager()
-    self.road_edge_blinker_off_frames = ROAD_EDGE_REARM_FRAMES
-    self.road_edge_sound_episode: int | None = None
     self.events = Events()
 
     self.initialized = False
@@ -151,7 +143,7 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
-    self.personality = get_sanitize_int_param(
+    self.personality = self._personality_param = get_sanitize_int_param(
       "LongitudinalPersonality",
       min(log.LongitudinalPersonality.schema.enumerants.values()),
       max(log.LongitudinalPersonality.schema.enumerants.values()),
@@ -164,9 +156,7 @@ class SelfdriveD:
     self.state_machine = StateMachine()
     self.rk = Ratekeeper(100, print_delay_threshold=None)
 
-    # webrtcd and stream_encoderd only feed a viewer (opview, livestream): one of them dying must not
-    # take control away from the driver (route 000000e6: a webrtcd crash raised processNotRunning)
-    self.ignored_processes = {'mapd', 'webrtcd', 'stream_encoderd', jetlink_adapter.OWNER}
+    self.ignored_processes = {'mapd', jetlink_adapter.OWNER}  # modeld keeps running locally if jetlinkd exits
 
     # Determine startup event
     is_remote = build_metadata.openpilot.comma_remote or build_metadata.openpilot.sunnypilot_remote
@@ -186,13 +176,12 @@ class SelfdriveD:
     elif self.CP.passive:
       self.events.add(EventName.dashcamMode, static=True)
 
-    self.events_sp = EventsSP(self.lane_change_override)
+    self.events_sp = EventsSP()
     self.events_sp_prev = []
 
     self.mads = ModularAssistiveDrivingSystem(self)
+    self.jetlink_swaps = jetlink_adapter.hooks().swap_events(DT_CTRL)  # None without a usable jetlink
     self.icbm = IntelligentCruiseButtonManagement(self.CP, self.CP_SP)
-    # the link's swaps mid-drive: built once, link on or off, and binds nothing
-    self.jetlink_swaps = jetlink_adapter.swap_events(DT_CTRL)
 
     self.car_events_sp = CarSpecificEventsSP(self.CP, self.CP_SP)
 
@@ -216,18 +205,16 @@ class SelfdriveD:
     if self.big_model_loading:
       self.events.add(EventName.bigModelLoading)
 
+    # Jetlink: the big model joins mid-drive over USB and can leave again
     if self.jetlink_swaps is not None:
       model_ok = self.sm.alive['modelV2'] and self.sm.valid['modelV2']
-      flags = self.jetlink_swaps.update(model_ok, model_ok and self.sm['modelV2'].big,
-                                        self.enabled or self.mads.enabled)
+      flags = self.jetlink_swaps.update(model_ok, model_ok and self.sm['modelV2'].big, self.enabled or self.mads.enabled)
       if flags.no_entry:
-        self.events.add(EventName.bigModelLoading)
-      if flags.offer:
-        self.events_sp.add(EventNameSP.jetlinkReady)
+        self.events.add(EventName.bigModelLoading)  # no engaging for the second after a swap
+      if flags.offer or flags.chime:
+        self.events_sp.add(custom.OnroadEventSP.EventName.bigModelReady)
       if flags.link_lost:
-        self.events_sp.add(EventNameSP.jetlinkLinkLost)
-      if flags.chime:
-        self.events_sp.add(EventNameSP.jetlinkChime)
+        self.events_sp.add(custom.OnroadEventSP.EventName.jetlinkLost)
 
     big_active = self.chestnut_active
     chestnut_present = self.sm['deviceState'].chestnutPresent
@@ -289,6 +276,9 @@ class SelfdriveD:
       if self.sm['driverMonitoringState'].lockout or self.sm['driverMonitoringState'].alwaysOnLockout:
         self.events.add(EventName.tooDistracted)
       # Alerts
+      if self.sm.updated['driverMonitoringState'] and self.sm['driverMonitoringState'].visionPolicyState.alwaysOnSleep.warning and \
+         self.sm['driverMonitoringState'].alertLevel == AlertLevel.none:
+        self.events.add(EventName.sleepWarning)
       vision_dm = self.sm['driverMonitoringState'].activePolicy == MonitoringPolicy.vision
       if self.sm['driverMonitoringState'].alertLevel == AlertLevel.one:
         self.events.add(EventName.driverDistracted1 if vision_dm else EventName.driverUnresponsive1)
@@ -384,13 +374,6 @@ class SelfdriveD:
     # ******************************************************************************************
 
     # Handle lane change
-    if self.CP.brand == 'rivian':
-      paused = self.lane_change_override.update_from_state(self.enabled, self.mads, CS, self.sm)
-      if (data_event := lane_change_data_event(CS, bsm_data_valid(self.sm), paused)) is not None:
-        self.events_sp.add(data_event)
-      if paused:
-        self.events_sp.add(self.lane_change_override.pause_event)
-
     if self.sm['modelV2'].meta.laneChangeState == LaneChangeState.preLaneChange:
       direction = self.sm['modelV2'].meta.laneChangeDirection
       mdv2sp = self.sm['modelDataV2SP']
@@ -474,30 +457,20 @@ class SelfdriveD:
     has_disable_events = self.events.contains(ET.NO_ENTRY) and (self.events.contains(ET.SOFT_DISABLE) or self.events.contains(ET.IMMEDIATE_DISABLE))
     no_system_errors = (not has_disable_events) or (len(self.events) == num_events)
     warmup_sec = 5.
-    big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec or \
-      (self.jetlink_swaps is not None and self.jetlink_swaps.settling)
+    big_model_settling = self.big_model_loading or time.monotonic() < self.big_model_ready_t + warmup_sec \
+      or (self.jetlink_swaps is not None and self.jetlink_swaps.settling)
     if not self.sm.all_checks() and no_system_errors and not big_model_settling:  # the load holds modelV2 and friends back on purpose
       if not self.sm.all_alive():
         self.events.add(EventName.commIssue)
-        cause = 'not_alive'
       elif not self.sm.all_freq_ok():
         self.events.add(EventName.commIssueAvgFreq)
-        cause = 'not_freq_ok'
       else:
         self.events.add(EventName.commIssue)
-        cause = 'invalid'
 
-      # Each list is filtered by the same ignore list the matching check uses, so the log names only
-      # services that could actually have raised this event. Unfiltered, every one of these lines also
-      # named the ignored services, which look alarming, never matter, and cost real time to rule out.
-      # 'cause' says which of the three checks failed: a publisher that genuinely stopped shows up
-      # under not_alive or not_freq_ok, while 'invalid' with nothing else is a valid=False propagation
-      # from a downstream process and needs no action.
       logs = {
-        'cause': cause,
-        'invalid': [s for s, valid in self.sm.valid.items() if not valid and s not in self.sm.ignore_valid],
-        'not_alive': [s for s, alive in self.sm.alive.items() if not alive and s not in self.sm.ignore_alive],
-        'not_freq_ok': [s for s, freq_ok in self.sm.freq_ok.items() if not freq_ok and self.sm._check_avg_freq(s)],
+        'invalid': [s for s, valid in self.sm.valid.items() if not valid],
+        'not_alive': [s for s, alive in self.sm.alive.items() if not alive],
+        'not_freq_ok': [s for s, freq_ok in self.sm.freq_ok.items() if not freq_ok],
       }
       if logs != self.logged_comm_issue:
         cloudlog.event("commIssue", error=True, **logs)
@@ -623,18 +596,6 @@ class SelfdriveD:
     return CS
 
   def update_alerts(self, CS):
-    if CS.leftBlinker or CS.rightBlinker:
-      if self.road_edge_blinker_off_frames >= ROAD_EDGE_REARM_FRAMES:
-        self.road_edge_sound_episode = time.monotonic_ns()
-      self.road_edge_blinker_off_frames = 0
-    else:
-      self.road_edge_blinker_off_frames = min(self.road_edge_blinker_off_frames + 1, ROAD_EDGE_REARM_FRAMES)
-
-    if CS.gearShifter != car.CarState.GearShifter.drive:
-      # A planner message or retained alert can outlive the gear it was generated in.
-      self.events_sp.remove(EventNameSP.e2eChime)
-      self.AM.alerts.pop('e2eChime/permanent', None)
-
     clear_event_types = set()
     if ET.WARNING not in self.state_machine.current_alert_types:
       clear_event_types.add(ET.WARNING)
@@ -648,8 +609,8 @@ class SelfdriveD:
     alerts = self.events.create_alerts(self.state_machine.current_alert_types, callback_args)
     alerts_sp = self.events_sp.create_alerts(self.state_machine.current_alert_types, callback_args)
 
-    if self.CP.brand == 'rivian':
-      self.lane_change_override.clear_inactive_alerts(self.AM)
+    if self.mads.rivian_angle:
+      self.mads.update_rivian_alerts(alerts_sp, clear_event_types)
     self.AM.add_many(self.sm.frame, alerts + alerts_sp)
     self.AM.process_alerts(self.sm.frame, clear_event_types)
 
@@ -670,11 +631,6 @@ class SelfdriveD:
     ss.alertStatus = self.AM.current_alert.alert_status
     ss.alertType = self.AM.current_alert.alert_type
     ss.alertSound = self.AM.current_alert.audible_alert
-    if ss.alertType == 'laneChangeRoadEdge/warning':
-      if self.road_edge_sound_episode is None:
-        ss.alertSound = log.SelfdriveState.AudibleAlert.none
-      else:
-        ss.alertType += f'/episode/{self.road_edge_sound_episode}'
     ss.alertHudVisual = self.AM.current_alert.visual_alert
 
     self.pm.send('selfdriveState', ss_msg)
@@ -691,7 +647,6 @@ class SelfdriveD:
     ss_sp_msg = messaging.new_message('selfdriveStateSP')
     ss_sp_msg.valid = True
     ss_sp = ss_sp_msg.selfdriveStateSP
-    ss_sp.laneChangePaused = self.lane_change_override.paused
     mads = ss_sp.mads
     mads.state = self.mads.state_machine.state
     mads.enabled = self.mads.enabled
@@ -718,16 +673,9 @@ class SelfdriveD:
   def step(self):
     CS = self.data_sample()
     self.update_events(CS)
-    # Rivian (pcmCruise) never sets buttonEnable itself; card only sets it for an ACC press that was kept from the ACM
-    # because openpilot couldn't engage. It may only surface the noEntry alert, never engage.
-    if self.CP.brand == 'rivian' and not self.events.contains(ET.NO_ENTRY):
-      self.events.remove(EventName.buttonEnable)
+    self.mads.check_rivian_permission(CS)
     if not self.CP.passive and self.initialized:
       self.enabled, self.active = self.state_machine.update(self.events)
-    # The refused ACC request has now produced its no-entry alert. It is not a
-    # panda-recognized lateral engage request; only pcmEnable may engage via UEM.
-    if self.CP.brand == 'rivian':
-      self.events.remove(EventName.buttonEnable)
     if not self.CP.notCar:
       self.mads.update(CS)
     self.update_alerts(CS)
@@ -737,15 +685,17 @@ class SelfdriveD:
 
     self.CS_prev = CS
 
+  # file reads can block for 100+ ms when the disk is busy, so keep them off the 100 Hz loop
   def params_thread(self, evt):
     while not evt.is_set():
+      self.chestnut_loading = self.params.get_bool("ChestnutLoading")
+      self.chestnut_active = self.params.get("ChestnutActive")
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
-
-      self.chestnut_loading = self.params.get_bool("ChestnutLoading")
-      self.chestnut_active = self.params.get("ChestnutActive")
+      personality = self.params.get("LongitudinalPersonality", return_default=True)
+      if personality != self._personality_param:
+        self.personality = self._personality_param = personality
 
       self.mads.read_params()
       time.sleep(0.1)
@@ -756,11 +706,7 @@ class SelfdriveD:
     try:
       t.start()
       while True:
-        t_step = time.monotonic()
         self.step()
-        step_ms = (time.monotonic() - t_step) * 1000.
-        if step_ms > 40.:
-          cloudlog.event("selfdrived slow step", step_ms=step_ms, error=True)
         self.rk.monitor_time()
     finally:
       e.set()

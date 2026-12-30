@@ -1,11 +1,12 @@
 import time
+from collections.abc import Callable
 from enum import StrEnum
 from typing import NamedTuple
 import raylib_nb as rl
 import random
 import string
 from openpilot.cereal import log
-from openpilot.selfdrive.ui.onroad.alert_renderer import Alert, COMPACT_GUARD_ALERTS, get_alert
+from openpilot.selfdrive.ui.onroad.alert_renderer import Alert, get_alert
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.common.filter_simple import BounceFilter, FirstOrderFilter
 from openpilot.system.ui.lib.application import gui_app, FontWeight, TextAlignment
@@ -55,9 +56,10 @@ class AlertLayout(NamedTuple):
 
 
 class AlertRenderer(Widget, SpeedLimitAlertRenderer):
-  def __init__(self):
+  def __init__(self, alert_source: Callable[[], Alert | None] | None = None):
     Widget.__init__(self)
     SpeedLimitAlertRenderer.__init__(self)
+    self._alert_source = alert_source or (lambda: get_alert(ui_state.sm))
 
     self._alert_text1_label = UnifiedLabel(text="", font_size=ALERT_FONT_BIG, font_weight=FontWeight.DISPLAY, line_height=0.86,
                                            letter_spacing=ALERT_TITLE_LETTER_SPACING)
@@ -78,7 +80,9 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._last_icon_side: IconSide | None = None
 
     self._load_icons()
-    ui_state.add_offroad_transition_callback(self._offroad_transition)
+    # custom sources (driver camera preview) are recreated per dialog, so don't register a callback that keeps them alive
+    if alert_source is None:
+      ui_state.add_offroad_transition_callback(self._offroad_transition)
 
   def _offroad_transition(self):
     # Don't fade out an alert from the previous onroad session
@@ -91,7 +95,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     self._txt_blind_spot_right = gui_app.texture('icons_mici/onroad/blind_spot_left.png', 134, 150, flip_x=True)
 
   def will_render(self) -> tuple[Alert | None, bool]:
-    alert = get_alert(ui_state.sm)
+    alert = self._alert_source()
     return alert or self._prev_alert, alert is None
 
   def _icon_helper(self, alert: Alert) -> AlertLayout:
@@ -162,7 +166,7 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     return AlertLayout(text_rect, icon_layout)
 
   def _render(self, rect: rl.Rectangle) -> bool:
-    alert = get_alert(ui_state.sm)
+    alert = self._alert_source()
 
     # Animate fade and slide in/out
     self._alert_y_filter.update(self._rect.y - 50 if alert is None else self._rect.y)
@@ -232,8 +236,6 @@ class AlertRenderer(Widget, SpeedLimitAlertRenderer):
     elif event_name == 'preLaneChangeRight':
       bg_height = small_alert_height
     elif event_name == 'laneChange':
-      bg_height = small_alert_height
-    elif event_name in COMPACT_GUARD_ALERTS:
       bg_height = small_alert_height
     elif event_name == 'laneChangeBlocked':
       bg_height = medium_alert_height
