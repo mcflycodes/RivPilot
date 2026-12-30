@@ -220,7 +220,7 @@ class TestStagedStalk(unittest.TestCase):
 
   def test_param_and_drive_snapshot(self):
     params = Params(self.enterContext(TemporaryDirectory()))
-    self.assertFalse(params.get_default_value("RivianStagedStalkEngagement"))
+    self.assertTrue(params.get_default_value("RivianStagedStalkEngagement"))
     for flag in (ParamKeyFlag.PERSISTENT, ParamKeyFlag.BACKUP):
       assert b"RivianStagedStalkEngagement" in params.all_keys(flag)
     for staged, brake_mode, kit, angle, mads in (
@@ -245,6 +245,29 @@ class TestStagedStalk(unittest.TestCase):
         self.assertEqual(r.truck.CS.grant.staged, expected)
         self.assertEqual(r.mads.unified_engagement_mode, not expected)
         self.assertTrue(r.truck.CS.resume_enabled)
+
+  def test_unset_param_defaults_to_staged(self):
+    key = "RivianStagedStalkEngagement"
+    for saved in (None, False, True):
+      params = Params(self.enterContext(TemporaryDirectory()))
+      if saved is not None:
+        params.put_bool(key, saved, block=True)
+      # Match manager_init, which persists the default of every unset param. get_bool alone reads an unset param as False.
+      if params.get(key) is None:
+        params.put(key, params.get_default_value(key), block=True)
+      staged = saved is not False
+      self.assertEqual(params.get_bool(key), staged)
+
+      for kit, angle, mads in itertools.product((True, False), repeat=3):
+        with self.subTest(saved=saved, kit=kit, angle=angle, mads=mads):
+          params.put_bool("Mads", mads, block=True)
+          r = StagedRig(params.get_bool(key), kit=kit, angle=angle, mads=mads)
+          expected = staged and kit and angle and mads
+          self.assertEqual(r.mads.staged_stalk, expected)
+          # Repeat the drive-start decision with the real params instead of the rig's mock.
+          r.CP.alternativeExperience = 0
+          set_alternative_experience(r.CP, r.CP_SP, params)
+          self.assertEqual(bool(r.CP.alternativeExperience & AE.RIVIAN_STAGED_STALK), expected)
 
   def test_mode_selection_matrix(self):
     from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP

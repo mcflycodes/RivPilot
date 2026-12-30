@@ -1,5 +1,7 @@
 # Rivian Gen 1 harnesses
 
+We **highly recommend the [XNOR harness](https://xnor.shop/products/rivian-generation-1-harness-kit)** (Rivian Gen 1 Harness Kit) for full compatibility with RivPilot. See XNOR's [Rivian guide](https://wiki.xnor.shop/docs/rivian) and [installation guide](https://wiki.xnor.shop/docs/rivian/installation). The features you get depend on the angle and longitudinal hardware described below.
+
 Supported Gen 1 angle harnesses can steer independently of cruise with sunnypilot MADS enabled. A combined harness requires fresh radar for engagement and positive acceleration. If tracks expire during an engagement, braking remains available until disengagement.
 
 Owners who previously set an angle minimum speed or forced torque should expect a change. Those settings are no longer applied. Angle steering can operate at low speed and standstill. Driver override and EPAS readiness determine automatic torque fallback and recovery.
@@ -41,7 +43,9 @@ The controller and host hooks derive from mcflycodes’ RivPilot trials [7f19412
 
 MADS off contributes zero bits. Torque owners retain sunnypilot’s limited settings. The angle configuration uses neither RivianEnhancedMads nor MadsMinEngageSpeed. The gear-selector filter still rejects a new steering gesture at low speed.
 
-**Rivian Staged Stalk Engagement** is off by default. With the angle harness, RivPilot longitudinal control and MADS enabled, turn it on while parked under **Customize MADS**. It overrides Unified Engagement Mode on the next drive.
+**Rivian Staged Stalk Engagement** is on by default from Build 18. It takes effect with the angle harness, RivPilot longitudinal control and MADS enabled, and overrides Unified Engagement Mode. To turn it off or back on, park and use **Settings → Steering → Customize MADS** on larger screens. The comma four screen has no row for it, so use **Sunnylink → Steering → MADS Settings**. Changes apply on the next drive.
+
+A saved setting is kept across updates. Build 17 saved staged mode as off at startup unless it was turned on, so an install updated from Build 17 stays off until you turn it on.
 
 | Detent | Result |
 | --- | --- |
@@ -84,7 +88,7 @@ A missing physical stalk message produces no relay. Only the set-speed and resum
 
 ## Sources and test correspondence
 
-Staged stalk coverage uses simulated Rivian CAN and compiled Panda safety in the staged MADS and Rivian safety tests. Vehicle road validation is pending. Include the staged standstill gestures and brake-release timing in Pause mode in the road checklist.
+Staged stalk coverage uses simulated Rivian CAN and compiled Panda safety in the staged MADS and Rivian safety tests. The owner has also road-tested staged stalk mode on a Gen 1 R1T with the angle harness and longitudinal kit, using a Build 17 test build. It has not been road-validated on other models or setups. Include the staged standstill gestures and brake-release timing in Pause mode in the road checklist.
 
 * [RivPilot opendbc 7f194120ab](https://github.com/mcflycodes/RivPilot/tree/7f194120ab/opendbc), mcflycodes. Adapted the Rivian harness, stalk, synthetic simulation and safety mode to [sunnypilot opendbc bce48b3348](https://github.com/sunnypilot/opendbc/tree/bce48b3348). The existing DBCs already provide the required harness signals.
 * [AdventurePilot e056f4d3a5](https://github.com/AdventurePilotDev/AdventurePilot/tree/e056f4d3a5/opendbc_repo/opendbc). The split between stock and sunnypilot params and synthetic hardware matrix draw on rawsignal's car/rivian/interface.py and tests/test_harness_configs.py. Button and set-speed scenarios draw on Geomglot's sunnypilot/car/rivian/tests/test_cruise_set_speed.py. Torque timing stays with sunnypilot. No donor engagement policy, recordings or tuning tables were imported.
