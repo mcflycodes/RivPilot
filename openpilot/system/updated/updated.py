@@ -15,6 +15,7 @@ from openpilot.common.basedir import BASEDIR
 from openpilot.common.params import Params
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.common.markdown import parse_markdown
+from openpilot.common.software_info import package_version
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import AGNOS, HARDWARE
@@ -295,6 +296,7 @@ class Updater:
         commit = self.get_commit_hash(basedir)[:7]
         with open(os.path.join(basedir, "openpilot", "sunnypilot", "common", "version.h")) as f:
           version = f.read().split('"')[1]
+        version = package_version(basedir) or version  # shown only: updates are found by branch and commit
 
         commit_unix_ts = run(["git", "show", "-s", "--format=%ct", "HEAD"], basedir).rstrip()
         dt = datetime.datetime.fromtimestamp(int(commit_unix_ts))

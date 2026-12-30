@@ -5,7 +5,7 @@ from pathlib import Path
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.markdown import parse_markdown
-from openpilot.common.software_info import commit_day, current_description, put_installed_info
+from openpilot.common.software_info import commit_day, current_description, package_version, put_installed_info, with_product
 from openpilot.common.version import get_build_metadata
 
 NOTES = """RivPilot 1.0 Build 17
@@ -55,6 +55,19 @@ class TestSoftwareInfo(unittest.TestCase):
     self.assertEqual(current_description(updater, None), updater)
     self.assertEqual(current_description(None, "RivPilot 1.0 Build 17"), "RivPilot 1.0 Build 17")
     self.assertEqual(current_description("", None), "")
+
+  def test_the_name_of_a_waiting_update(self):
+    with tempfile.TemporaryDirectory() as directory:
+      assert package_version(directory) is None  # a source checkout: updated.py keeps the number from version.h
+      for content, version in (('{"openpilot": {"version": "RivPilot 1.0 Build 18"}}', "RivPilot 1.0 Build 18"), ("{", None), ("[]", None),
+                               ('{"openpilot": null}', None), ('{"openpilot": {}}', None), ('{"openpilot": {"version": ""}}', None)):
+        (Path(directory) / "build.json").write_text(content)
+        self.assertEqual(package_version(directory), version)
+
+  def test_the_product_is_named_once(self):
+    self.assertEqual(with_product("RivPilot 1.0 Build 18 / sp-1.0"), "RivPilot 1.0 Build 18 / sp-1.0")
+    self.assertEqual(with_product("2026.003.000"), "RivPilot 2026.003.000")
+    self.assertEqual(with_product(""), "RivPilot")
 
 
 if __name__ == "__main__":

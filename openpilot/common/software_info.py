@@ -4,8 +4,11 @@ updated.py writes these params too, but only where its git commands work: on a p
 that far. manager.py writes them first on every boot, from the metadata of the running build and in updated.py's format.
 """
 import datetime
+import json
+from pathlib import Path
 
 from openpilot.common.markdown import parse_markdown
+from openpilot.system.ui.lib.rivpilot_brand import PRODUCT
 
 
 def commit_day(git_commit_date: str) -> str:
@@ -30,6 +33,19 @@ def installed_release_notes(build_metadata) -> bytes:
 def put_installed_info(params, build_metadata) -> None:
   params.put("UpdaterCurrentDescription", installed_description(build_metadata), block=True)
   params.put("UpdaterCurrentReleaseNotes", installed_release_notes(build_metadata), block=True)
+
+
+def package_version(basedir: str) -> str | None:
+  """The name of the build in this directory, from its build.json. None if it is not a packaged build."""
+  try:
+    return json.loads((Path(basedir) / "build.json").read_text())["openpilot"]["version"] or None
+  except (OSError, ValueError, KeyError, TypeError):
+    return None
+
+
+def with_product(text: str) -> str:
+  """'RivPilot 1.0 Build 17' as it is, '2026.003.000' as 'RivPilot 2026.003.000'."""
+  return text if text.startswith(PRODUCT) else f"{PRODUCT} {text}".strip()
 
 
 def current_description(description: str | None, version: str | None) -> str:
