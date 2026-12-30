@@ -1,0 +1,18 @@
+{
+  "channel": "main",
+  "openpilot": {
+    "build_style": "prebuilt",
+    "git_commit": "65e8d91a002d88ea01762916fadc7d567f4f7a92",
+    "git_commit_date": "'1798625731 2026-12-30 03:15:31 -0700'",
+    "git_origin": "https://github.com/mcflycodes/RivPilot.git",
+    "release_notes": "RivPilot 1.0 Build 17\n=====================\n* New Rivian stalk controls, designed to closely match the stock Rivian stalk. They are optional and off by default.\n* What you do with the stalk, and what the truck does:\n  * Tap up lightly, once: steering assist turns on in Drive from 5 mph. Cruise stays as it was, so this also adds steering to cruise.\n  * Pull all the way up: cruise and steering both turn off.\n  * Pull down one step, then release: cruise only once the truck confirms cruise is on. If it refuses cruise, steering assist that is already on stays on.\n  * The truck can refuse a fresh cruise start below about 20 mph without a vehicle ahead.\n  * Pull all the way down: from about 4.5 mph, cruise and steering turn on if the truck accepts cruise. Below that speed it does nothing when cruise is off. If cruise is already on, your set speed does not change.\n  * Hold fully down for about half a second when starting cruise to recall an earlier set speed, if saved.\n  * Press the brake: cruise turns off. Steering follows the brake setting you chose.\n* Starting again from a stop: with cruise and steering on, pull all the way down and hold until the truck moves. It can recall a saved set speed as it pulls away. With cruise only, use the accelerator.\n* To turn the new controls on: while parked, open sunnylink, then Steering, then MADS Settings, and turn on Rivian Staged Stalk Engagement. They start on your next drive. The comma four screen has no switch for this. Larger comma screens have it under Steering, Customize MADS.\n* They need the angle-steering harness, with MADS and RivPilot speed control on. If you leave them off, the stalk works as it did in Build 16.\n* Good to know: these controls are new, so try them on a quiet road first. Let the stalk rest in the center between moves, and for about a second after turning everything off.\n* Blendful lane centering is on by default, and your own on or off choice is kept. It works with a driving model you select, not with the built-in Default model.\n* JetLink, which lets a connected external computer run a larger driving model, is included and off by default. While parked, open sunnylink, Device, then Jetlink (Experimental). Choose USB, or iPhone for an iPhone or iPad.\n* Camera speed limit behavior is unchanged from Build 16.\n* The home screen and software settings now show a plain build number, such as Build 17.",
+    "version": "RivPilot 1.0 Build 17"
+  },
+  "rivpilot": {
+    "build_number": 17,
+    "kind": "release",
+    "label": "RivPilot 1.0 \u00b7 Build 17",
+    "openpilot_version": "1.0",
+    "stamp": "1.0-build-17"
+  }
+}
