@@ -52,7 +52,7 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 
 First down requires 0.25 seconds of contiguous neutral after another detent. Second down can re-arm after one checked neutral frame, including a pull through first down. Easing back or releasing from second down keeps steering on. Adding steering to running cruise keeps its set speed. If the ACM takes more than 0.5 seconds to accept second down, RivPilot displays a refusal and cancels any late ACC response while preserving steering already active.
 
-A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. With cruise and steering already on at a stop, a tap keeps the hold and holding for **0.5 seconds** resumes. You can release the stalk at that threshold. In cruise only below the floor, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no staged stalk alert.
+A fresh second-down pull can add steering in Drive at or above **2 m/s (about 4.5 mph)**. With cruise and steering already on at a stop, a tap keeps the hold. Hold second down until the truck starts to move. The resume request begins after about **0.5 seconds**. In cruise only below the floor, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no staged stalk alert.
 
 In **Pause** brake mode, engaging cruise within about 60 ms of brake release can rarely leave steering paused. Full up or first down clears the pause. The default **Remain Active** mode is unaffected.
 

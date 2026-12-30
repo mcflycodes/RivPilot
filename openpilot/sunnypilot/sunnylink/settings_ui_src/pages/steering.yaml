@@ -49,7 +49,7 @@ sections:
         Takes effect on the next drive and overrides Unified Engagement Mode. Click up once (under 1 second) for steering.
         Full up turns everything off. Center for 0.75 seconds after canceling. Center for 0.25 seconds before first down,
         then release to select cruise only. Second down adds steering from about 4.5 mph (2 m/s).
-        With steering already on at a stop, tap second down to keep the hold or hold for 0.5 seconds to resume.
+        With cruise and steering on at a stop, hold second down until the truck starts moving (about 0.5 seconds to request resume).
         In cruise only below 4.5 mph, second down keeps the hold and alerts once. Use the accelerator to pull away.
         Gear shifts produce no staged stalk alert.
       enablement:

@@ -42,7 +42,7 @@ STAGED_STALK_DESC = (
   + "<br>"
   + tr("Second down adds steering from about 4.5 mph (2 m/s).")
   + "<br>"
-  + tr("With steering already on at a stop, tap second down to keep the hold or hold for 0.5 seconds to resume.")
+  + tr("With cruise and steering on at a stop, hold second down until the truck starts moving (about 0.5 seconds to request resume).")
   + "<br>"
   + tr("In cruise only below 4.5 mph, second down keeps the hold and alerts once. Use the accelerator to pull away.")
   + "<br>"
