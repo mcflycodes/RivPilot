@@ -1,6 +1,5 @@
 wireguard-go
   Source tag: 0.0.20250522
-  Source tag object: 90f39c9a9b1a63c360a5b7d69e26a5089fc4af1a
   Source commit: f333402bd9cbe0f3eeb02507bd14e23d7d639280
   Source archive URL: https://codeload.github.com/WireGuard/wireguard-go/tar.gz/refs/tags/0.0.20250522
   Source archive sha256: 70d0448d289a691978920f615c687864c3d7b0379d6f974e4f3590487dff35f7
@@ -11,7 +10,6 @@ wireguard-go
 
 wg (wireguard-tools)
   Source tag: v1.0.20260223
-  Source tag object: 14017be296394e087b66662649c6374629a91580
   Source commit: 49ce333da02056ae7b22ee2aeb6afe8aaed79b19
   Source archive URL: https://codeload.github.com/WireGuard/wireguard-tools/tar.gz/refs/tags/v1.0.20260223
   Source archive sha256: 859f8af03702db5e5c43f8ece77f5ebef40a2f4627c3e03997a031d4940ea9bc

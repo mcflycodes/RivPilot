@@ -1,0 +1,172 @@
+---
+name: Bump WireGuard binaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      wireguard_go_tag:
+        description: wireguard-go release tag (blank selects the latest)
+        type: string
+        required: false
+        default: ''
+      wireguard_tools_tag:
+        description: wireguard-tools release tag (blank selects the latest)
+        type: string
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: wireguard-bump-${{ github.repository }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  GIT_LFS_SKIP_SMUDGE: '1'
+
+jobs:
+  build:
+    name: Build and verify the userspace bundle
+    if: github.repository == 'mcflycodes/RivPilot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.verify.outputs.changed }}
+    steps:
+      - name: Require a dispatch on main
+        run: |
+          if [[ "$GITHUB_REF" != refs/heads/main ]]; then
+            echo "Dispatch this workflow on main."
+            exit 1
+          fi
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Resolve upstream sources
+        id: sources
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          WG_GO_INPUT_TAG: ${{ inputs.wireguard_go_tag }}
+          WG_TOOLS_INPUT_TAG: ${{ inputs.wireguard_tools_tag }}
+        run: |
+          python3 -m tools.rivpilot.resolve_wireguard_upstream \
+            --go-tag="$WG_GO_INPUT_TAG" --tools-tag="$WG_TOOLS_INPUT_TAG"
+      - name: Install verified Go and Zig toolchains
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://go.dev/dl/go1.27.5.linux-amd64.tar.gz -o wireguard-go-toolchain.tar.gz
+          curl -fsSL --retry 3 https://ziglang.org/download/0.17.1/zig-x86_64-linux-0.17.1.tar.xz -o wireguard-zig-toolchain.tar.xz
+          sha256sum -c <<'SUMS'
+          174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91  wireguard-go-toolchain.tar.gz
+          3581863e3cbcfd0fce0efc682ce7e9e93da96668a977791d356a26d2a7e9b17a  wireguard-zig-toolchain.tar.xz
+          SUMS
+          tar -xzf wireguard-go-toolchain.tar.gz
+          tar -xJf wireguard-zig-toolchain.tar.xz
+          "$RUNNER_TEMP/go/bin/go" version
+          "$RUNNER_TEMP/zig-x86_64-linux-0.17.1/zig" version
+          printf '%s\n' "$RUNNER_TEMP/go/bin" "$RUNNER_TEMP/zig-x86_64-linux-0.17.1" >> "$GITHUB_PATH"
+      - name: Cross-build static Linux AArch64 programs
+        env:
+          GO_WG_TAG: ${{ steps.sources.outputs.go_tag }}
+          GO_WG_SHA256: ${{ steps.sources.outputs.go_tar_sha }}
+          GO_WG_COMMIT: ${{ steps.sources.outputs.go_commit }}
+          TOOLS_TAG: ${{ steps.sources.outputs.tools_tag }}
+          TOOLS_SHA256: ${{ steps.sources.outputs.tools_tar_sha }}
+          TOOLS_COMMIT: ${{ steps.sources.outputs.tools_commit }}
+          CC_ARM64: zig cc -target aarch64-linux-musl
+        run: OUT_DIR="$RUNNER_TEMP/wg-out" bash third_party/wireguard/build-wireguard.sh
+      - name: Verify the candidate as staged Git blobs
+        id: verify
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          python3 -m tools.rivpilot.prepare_wireguard_bump --built "$RUNNER_TEMP/wg-out" \
+            --branch-file "$RUNNER_TEMP/wg-branch" --body-file "$RUNNER_TEMP/wg-pr.md"
+          git add -- third_party/wireguard
+          (cd third_party/wireguard && sha256sum -c SHA256SUMS)
+          python3 tools/test_runner.py tools/rivpilot/tests/test_wireguard_binaries.py
+          if git diff --cached --quiet -- third_party/wireguard; then
+            echo "WireGuard already at selected tags — no bump PR opened"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        if: steps.verify.outputs.changed == 'true'
+        with:
+          name: wireguard-bundle
+          path: ${{ runner.temp }}/wg-out
+          if-no-files-found: error
+          retention-days: 1
+
+  bump:
+    name: Open a reviewed bump pull request
+    needs: build
+    if: github.repository == 'mcflycodes/RivPilot' && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: wireguard-bundle
+          path: ${{ runner.temp }}/wg-in
+      - name: Stage bundled files and prepare the pull request
+        run: |
+          python3 -m tools.rivpilot.prepare_wireguard_bump --built "$RUNNER_TEMP/wg-in" \
+            --branch-file "$RUNNER_TEMP/wg-branch" --body-file "$RUNNER_TEMP/wg-pr.md"
+          git add -- third_party/wireguard
+      - name: Push and open the pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set +x
+          if git diff --cached --quiet -- third_party/wireguard; then
+            echo "WireGuard already at selected tags — no bump PR opened"
+            exit 0
+          fi
+          read -r branch < "$RUNNER_TEMP/wg-branch"
+          git check-ref-format --branch "$branch"
+          ref="refs/heads/$branch"
+          open_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --state open --json url --jq '.[0].url // empty')"
+          if [[ -n "$open_pr" ]]; then
+            printf 'A WireGuard bump PR already exists: %s\n' "$open_pr"
+            exit 0
+          fi
+          base="$(git rev-parse HEAD)"
+          main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          if [[ "$main" != "$base" ]]; then
+            echo "Main moved while the bundle was building. Dispatch again from main."
+            exit 1
+          fi
+          remote="$(git ls-remote --heads origin "$ref")"
+          if [[ -n "$remote" ]]; then
+            read -r head _ <<< "$remote"
+            existing="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq '[.tree.sha, .parents[].sha] | @tsv')"
+            if [[ "$existing" != "$(git write-tree)"$'\t'"$base" ]]; then
+              echo "The bump branch already exists with a different tree or base."
+              exit 1
+            fi
+          else
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m "Bump WireGuard userspace binaries"
+            credentials="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credentials" git push origin "HEAD:$ref"
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
+            --title "Bump WireGuard userspace binaries" --body-file "$RUNNER_TEMP/wg-pr.md"
