@@ -1,4 +1,5 @@
 import itertools
+import os
 import random
 import re
 import unittest
@@ -25,6 +26,11 @@ from openpilot.selfdrive.selfdrived.tests.test_mads_ext import Samples
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience
 from openpilot.sunnypilot.mads.mads import EventName as E, ModularAssistiveDrivingSystem, State
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
+from openpilot.sunnypilot.system.params_migration import migrate_staged_stalk_default
+from openpilot.system.manager import manager
+
+STAGED_KEY = "RivianStagedStalkEngagement"
+MIGRATED_KEY = "RivianStagedStalkDefaultMigrated"
 
 
 class StagedRig:
@@ -220,9 +226,10 @@ class TestStagedStalk(unittest.TestCase):
 
   def test_param_and_drive_snapshot(self):
     params = Params(self.enterContext(TemporaryDirectory()))
-    self.assertFalse(params.get_default_value("RivianStagedStalkEngagement"))
+    self.assertTrue(params.get_default_value("RivianStagedStalkEngagement"))
     for flag in (ParamKeyFlag.PERSISTENT, ParamKeyFlag.BACKUP):
       assert b"RivianStagedStalkEngagement" in params.all_keys(flag)
+    assert MIGRATED_KEY.encode() in params.all_keys(ParamKeyFlag.PERSISTENT)
     for staged, brake_mode, kit, angle, mads in (
       (False, 0, True, True, True),
       (True, 0, False, True, True),
@@ -245,6 +252,79 @@ class TestStagedStalk(unittest.TestCase):
         self.assertEqual(r.truck.CS.grant.staged, expected)
         self.assertEqual(r.mads.unified_engagement_mode, not expected)
         self.assertTrue(r.truck.CS.resume_enabled)
+
+  def boot(self, path):
+    """Run the production manager boot on a params directory, then read it back as a new process would."""
+    with (patch.object(manager, "Params", lambda: Params(path)), patch.object(manager, "save_bootlog"),
+          patch.object(manager, "register", return_value="test"), patch.dict(os.environ)):
+      manager.manager_init()
+    return Params(path)
+
+  def test_migration_turns_staged_on_once(self):
+    # unset: fresh install or an older build. False: saved by Build 17 at boot, or an opt-out there.
+    for saved in (None, False, True):
+      with self.subTest(saved=saved):
+        path = self.enterContext(TemporaryDirectory())
+        params = Params(path)
+        if saved is not None:
+          params.put_bool(STAGED_KEY, saved, block=True)
+        assert params.get(MIGRATED_KEY) is None
+
+        params = self.boot(path)
+        assert params.get_bool(STAGED_KEY)
+        assert params.get_bool(MIGRATED_KEY)
+
+        # Every write replaces the file, so an unchanged inode and mtime prove the later boots wrote nothing.
+        for choice in (False, True, False):
+          params.put_bool(STAGED_KEY, choice, block=True)
+          files = [Path(params.get_param_path(key)) for key in (STAGED_KEY, MIGRATED_KEY)]
+          before = [(f.stat().st_ino, f.stat().st_mtime_ns) for f in files]
+          for _ in range(2):
+            params = self.boot(path)
+            self.assertEqual(params.get_bool(STAGED_KEY), choice)
+            assert params.get_bool(MIGRATED_KEY)
+          self.assertEqual([(f.stat().st_ino, f.stat().st_mtime_ns) for f in files], before)
+
+  def test_interrupted_migration_retries(self):
+    path = self.enterContext(TemporaryDirectory())
+    params = Params(path)
+    params.put_bool(STAGED_KEY, False, block=True)
+    with patch.object(params, "put_bool"):  # the disk write fails
+      migrate_staged_stalk_default(params)
+    assert not params.get_bool(STAGED_KEY)
+    assert params.get(MIGRATED_KEY) is None
+
+    put_bool = params.put_bool
+
+    def lose_power(key, value, block):
+      if key == MIGRATED_KEY:
+        raise InterruptedError
+      put_bool(key, value, block)
+
+    with patch.object(params, "put_bool", lose_power), self.assertRaises(InterruptedError):
+      migrate_staged_stalk_default(params)
+    assert params.get_bool(STAGED_KEY)
+    assert params.get(MIGRATED_KEY) is None
+
+    params = self.boot(path)
+    assert params.get_bool(STAGED_KEY)
+    assert params.get_bool(MIGRATED_KEY)
+
+  def test_migrated_param_still_needs_hardware_and_mads(self):
+    path = self.enterContext(TemporaryDirectory())
+    params = self.boot(path)
+    for choice in (True, False):
+      params.put_bool(STAGED_KEY, choice, block=True)
+      for kit, angle, mads in itertools.product((True, False), repeat=3):
+        with self.subTest(choice=choice, kit=kit, angle=angle, mads=mads):
+          params.put_bool("Mads", mads, block=True)
+          r = StagedRig(params.get_bool(STAGED_KEY), kit=kit, angle=angle, mads=mads)
+          expected = choice and kit and angle and mads
+          self.assertEqual(r.mads.staged_stalk, expected)
+          # Repeat the drive-start decision with the real params instead of the rig's mock.
+          r.CP.alternativeExperience = 0
+          set_alternative_experience(r.CP, r.CP_SP, params)
+          self.assertEqual(bool(r.CP.alternativeExperience & AE.RIVIAN_STAGED_STALK), expected)
 
   def test_mode_selection_matrix(self):
     from openpilot.selfdrive.ui.sunnypilot.ui_state import UIStateSP
