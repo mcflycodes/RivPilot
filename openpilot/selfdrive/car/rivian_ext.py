@@ -79,7 +79,7 @@ class RivianHarness:
 
   def read_params(self) -> None:
     """Off the 100 Hz loop, from card's params thread."""
-    self.CS.resume_enabled = self.params.get_bool("RivianResumeEnabled")
+    self.CS.resume_enabled = self.CS.grant.staged or self.params.get_bool("RivianResumeEnabled")
 
   def update_state(self, CS: structs.CarState) -> None:
     """Use the existing no-entry indication without synthesizing a buttonEnable event."""

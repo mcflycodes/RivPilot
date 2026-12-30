@@ -26,6 +26,10 @@ def rivian_angle(CP: structs.CarParams) -> bool:
   return CP.brand == "rivian" and not CP.dashcamOnly and (CP.flags & (RivianFlags.ANGLE_HARNESS | RivianFlags.GEN2)) == RivianFlags.ANGLE_HARNESS
 
 
+def rivian_staged_stalk_supported(CP: structs.CarParams) -> bool:
+  return rivian_angle(CP) and CP.openpilotLongitudinalControl
+
+
 def rivian_steering_engaged(sm) -> bool:
   # Consumers without CarParams can identify the angle harness from Panda's TX configuration.
   return sm["selfdriveStateSP"].mads.enabled and any(
@@ -61,6 +65,9 @@ def set_alternative_experience(CP: structs.CarParams, CP_SP: structs.CarParamsSP
 
   if enabled:
     CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.ENABLE_MADS
+    # Parked-only setting: card republishes CarParams at the start of each drive.
+    if rivian_staged_stalk_supported(CP) and params.get_bool("RivianStagedStalkEngagement"):
+      CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.RIVIAN_STAGED_STALK
 
     if steering_mode == MadsSteeringModeOnBrake.DISENGAGE:
       CP.alternativeExperience |= ALTERNATIVE_EXPERIENCE.MADS_DISENGAGE_LATERAL_ON_BRAKE

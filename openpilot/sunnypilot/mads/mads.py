@@ -12,7 +12,9 @@ from openpilot.common.realtime import DT_CTRL
 
 from opendbc.car import structs
 from opendbc.car.hyundai.values import HyundaiFlags
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 from openpilot.common.params import Params
+from openpilot.selfdrive.selfdrived.events import ET
 from openpilot.sunnypilot.mads.helpers import MadsSteeringModeOnBrake, read_steering_mode_param, MADS_NO_ACC_MAIN_BUTTON, rivian_angle
 from openpilot.sunnypilot.mads.state import StateMachine, GEARS_ALLOW_PAUSED_SILENT
 
@@ -37,13 +39,16 @@ class ModularAssistiveDrivingSystem:
     self.active = False
     self.available = False
     self.lateral_mismatch_counter = 0
+    self.longitudinal_mismatch_counter = 0
     self.resume_confirmed = False
     self.rivian_shutdown = False
+    self.staged_steering_off = False
     self.allow_always = False
     self.no_main_cruise = False
     self.selfdrive = selfdrive
     self.selfdrive.enabled_prev = False
     self.rivian_angle = rivian_angle(self.CP)
+    self.staged_stalk = bool(self.CP.alternativeExperience & ALTERNATIVE_EXPERIENCE.RIVIAN_STAGED_STALK)
     self.state_machine = StateMachine(self, rivian_angle=self.rivian_angle)
     self.events = self.selfdrive.events
     self.events_sp = self.selfdrive.events_sp
@@ -59,13 +64,12 @@ class ModularAssistiveDrivingSystem:
 
     # read params on init
     self.enabled_toggle = self.params.get_bool("Mads")
-    self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
     self.steering_mode_on_brake = read_steering_mode_param(self.CP, self.CP_SP, self.params)
-    self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
+    self.read_params()
 
   def read_params(self):
     self.main_enabled_toggle = self.params.get_bool("MadsMainCruiseAllowed")
-    self.unified_engagement_mode = self.params.get_bool("MadsUnifiedEngagementMode")
+    self.unified_engagement_mode = not self.staged_stalk and self.params.get_bool("MadsUnifiedEngagementMode")
 
   def pedal_pressed_non_gas_pressed(self, CS: structs.CarState) -> bool:
     # ignore `pedalPressed` events caused by gas presses
@@ -119,7 +123,7 @@ class ModularAssistiveDrivingSystem:
     if self.selfdrive.enabled or not self.active:
       clear_types.add("rivianCruiseOff")
     for i, alert in enumerate(alerts):
-      if alert.alert_type == "manualSteeringRequired/userDisable":
+      if alert.alert_type == "manualSteeringRequired/userDisable" and not self.staged_steering_off:
         notice = copy(alert)
         notice.event_type = "rivianOff"
         notice.alert_text_1 = "RivPilot Off"
@@ -157,12 +161,14 @@ class ModularAssistiveDrivingSystem:
       self.enabled = self.active = self.resume_confirmed = False
       self.selfdrive.enabled_prev = False
       self.lateral_mismatch_counter = 0
+      self.longitudinal_mismatch_counter = 0
       return
 
-    if any(be.type == ButtonType.cancel for be in CS.buttonEvents):
+    cancel = any(be.type == ButtonType.cancel for be in CS.buttonEvents)
+    if cancel or (self.staged_stalk and CS.blockPcmEnable):
       self.events.remove(EventName.pcmEnable)
       self.events.remove(EventName.buttonEnable)
-      if self.enabled or self.selfdrive.enabled:
+      if cancel and (self.enabled or self.selfdrive.enabled):
         self.events_sp.add(EventNameSP.manualSteeringRequired)
 
     pandas = [ps for ps in states if ps.safetyModel not in IGNORED_SAFETY_MODES]
@@ -171,14 +177,24 @@ class ModularAssistiveDrivingSystem:
     # A pause can outlive the heartbeat that granted it. Wait for a new Panda
     # publication on release before sending any more steering requests.
     resuming = self.state_machine.state == State.paused and not (CS.brakePressed or CS.regenBraking)
-    self.resume_confirmed = not missing and sm.updated["pandaStates"] and pandas[0].controlsAllowedLateral
-    if not (self.active or self.selfdrive.enabled or resuming) or missing:
+    # In staged mode bit 0 confirms lateral only with longitudinal off. Active steering during ACC is
+    # monitored by the car-side permission-loss checks, including refused steering echoes.
+    lateral_visible = not missing and (not self.staged_stalk or not pandas[0].controlsAllowed)
+    self.resume_confirmed = lateral_visible and sm.updated["pandaStates"] and pandas[0].controlsAllowedLateral
+    lateral_expected = self.active or (self.selfdrive.enabled and not self.staged_stalk) or resuming
+    if not lateral_expected or not lateral_visible or (self.staged_stalk and cancel):
       self.lateral_mismatch_counter = 0
     elif sm.updated["pandaStates"]:
       self.lateral_mismatch_counter = 0 if pandas[0].controlsAllowedLateral else self.lateral_mismatch_counter + 1
 
+    if not (self.staged_stalk and self.selfdrive.enabled) or missing or cancel:
+      self.longitudinal_mismatch_counter = 0
+    elif sm.updated["pandaStates"]:
+      self.longitudinal_mismatch_counter = 0 if pandas[0].controlsAllowed else self.longitudinal_mismatch_counter + 1
+
     # A transient ignition drop at speed must never release active control silently.
-    if missing or lost or self.lateral_mismatch_counter >= 2 or (ignition_off and (self.active or self.selfdrive.enabled)):
+    if (missing or lost or max(self.lateral_mismatch_counter, self.longitudinal_mismatch_counter) >= 2 or
+        (ignition_off and (self.active or self.selfdrive.enabled))):
       self.events.add(EventName.controlsMismatch)
 
   def data_sample(self):
@@ -248,8 +264,16 @@ class ModularAssistiveDrivingSystem:
       if be.type == ButtonType.cancel and not self.rivian_angle:
         if not self.selfdrive.enabled and self.selfdrive.enabled_prev:
           self.events_sp.add(EventNameSP.manualLongitudinalRequired)
-      if self.rivian_angle and (CS is self.selfdrive.CS_prev or self.selfdrive.enabled or self.selfdrive.enabled_prev):
-        continue
+      if self.rivian_angle:
+        if CS is self.selfdrive.CS_prev:
+          continue
+        if self.staged_stalk:
+          if (be.type == ButtonType.lkas and be.pressed and not self.enabled and not CS.brakePressed and
+              (self.selfdrive.enabled or not CS.cruiseState.enabled)):
+            self.events_sp.add(EventNameSP.lkasEnable)
+          continue
+        if self.selfdrive.enabled or self.selfdrive.enabled_prev:
+          continue
       if be.type == ButtonType.lkas and be.pressed and (CS.cruiseState.available or self.allow_always):
         if self.enabled:
           if self.selfdrive.enabled:
@@ -296,6 +320,11 @@ class ModularAssistiveDrivingSystem:
   def update(self, CS: structs.CarState):
     if self.rivian_shutdown:
       return
+    self.staged_steering_off = (self.staged_stalk and self.enabled and CS is not self.selfdrive.CS_prev and
+                                any(be.type == ButtonType.altButton2 and be.pressed for be in CS.buttonEvents) and
+                                not self.events_sp.has(EventNameSP.manualSteeringRequired))
+    if self.staged_steering_off:
+      self.events_sp.add(EventNameSP.manualSteeringRequired)
     if self.rivian_angle and self.events_sp.has(EventNameSP.manualSteeringRequired):
       # Explicit off takes precedence over brake and gear pauses. Keep immediate faults.
       self.events.remove(EventName.buttonCancel)
@@ -311,6 +340,9 @@ class ModularAssistiveDrivingSystem:
 
     if not self.CP.passive and self.selfdrive.initialized:
       self.enabled, self.active = self.state_machine.update()
+
+    if self.staged_stalk and CS is not self.selfdrive.CS_prev and CS.carNotReady:
+      self.selfdrive.state_machine.current_alert_types.append(ET.NO_ENTRY)
 
     if self.rivian_angle and self.active and self.selfdrive.enabled_prev and not self.selfdrive.enabled:
       self.events_sp.add(EventNameSP.manualLongitudinalRequired)

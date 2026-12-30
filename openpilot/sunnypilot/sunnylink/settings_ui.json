@@ -84,7 +84,7 @@
                   "key": "MadsUnifiedEngagementMode",
                   "widget": "toggle",
                   "title": "Unified Engagement Mode (UEM)",
-                  "description": "Engage lateral and longitudinal control with cruise control engagement. Note: Once lateral control is engaged via UEM, it will remain engaged until it is manually disabled via the MADS button or car shut off.",
+                  "description": "Engage lateral and longitudinal control with cruise control engagement. Note: Once lateral control is engaged via UEM, it will remain engaged until it is manually disabled via the MADS button or car shut off. Rivian Staged Stalk Engagement overrides UEM when active.",
                   "enablement": [
                     {
                       "type": "offroad_only"
@@ -119,6 +119,37 @@
                           }
                         ]
                       }
+                    }
+                  ]
+                },
+                {
+                  "key": "RivianStagedStalkEngagement",
+                  "widget": "toggle",
+                  "title": "Rivian Staged Stalk Engagement",
+                  "description": "Takes effect on the next drive and overrides Unified Engagement Mode. Click up once (under 1 second) for steering. Full up turns everything off. Center for 0.75 seconds after canceling. Center for 0.25 seconds before first down, then release to select cruise only. Second down adds steering from about 4.5 mph (2 m/s). With cruise and steering on at a stop, hold second down until the truck starts moving (about 0.5 seconds to request resume). In cruise only below 4.5 mph, second down keeps the hold and alerts once. Use the accelerator to pull away. Gear shifts produce no staged stalk alert.",
+                  "enablement": [
+                    {
+                      "type": "offroad_only"
+                    },
+                    {
+                      "type": "capability",
+                      "field": "has_longitudinal_control",
+                      "equals": true
+                    },
+                    {
+                      "type": "param",
+                      "key": "Mads",
+                      "equals": true
+                    },
+                    {
+                      "type": "capability",
+                      "field": "brand",
+                      "equals": "rivian"
+                    },
+                    {
+                      "type": "capability",
+                      "field": "steer_control_type",
+                      "equals": "angle"
                     }
                   ]
                 },
