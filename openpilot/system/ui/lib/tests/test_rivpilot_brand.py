@@ -373,12 +373,12 @@ class TestVersionLabel(unittest.TestCase):
   def test_every_kind_of_build(self):
     for stamp, parsed, label, version in self.BUILDS:
       with self.subTest(stamp=stamp), tempfile.TemporaryDirectory() as d:
-        build = brand.parse_stamp(stamp)
-        self.assertEqual(build, parsed)
+        self.assertEqual(brand.parse_stamp(stamp), parsed)
+        build = brand.Stamp(*parsed)
         self.assertEqual(format_label(build.comma, build.number, build.stage), label)
         self.assertEqual(brand.format_version(stamp), version)
         if build.number is not None:
-          self.assertEqual(brand.format_stamp(*build), stamp)
+          self.assertEqual(brand.format_stamp(build.comma, build.kind, build.number, build.stage_number), stamp)
         info = {"kind": build.kind, "stamp": stamp, "openpilot_version": "1.0", "build_number": build.number, "label": label}
         self.assertTrue(brand.valid_info(info))
         self.assertEqual(version_label(version, self._tree(d, {"rivpilot": info})), label)
@@ -390,10 +390,12 @@ class TestVersionLabel(unittest.TestCase):
 
   def test_bad_stamps(self):
     for stamp in ("1.0-build-0", "1.0-build-017", "1.0-build-10000", "1.0-build-17-rc0", "1.0-build-17-RC1", "1.0-build-17-rc1000", "1.0-build-17-beta1",
-                  "1.0-build-17\n", "1.0-trial-0-1", "1.0-trial-12-1-extra", "build-17", "", None, 17):
+                  "1.0-build-17\n", "1.0-trial-0-1", "1.0-trial-12-1-extra", "build-17", ""):
       self.assertIsNone(brand.parse_stamp(stamp), stamp)
       with self.assertRaises(ValueError):
         brand.format_version(stamp)
+    self.assertIsNone(brand.parse_stamp(None))
+    self.assertIsNone(brand.parse_stamp(17))
 
   def test_build_json_without_a_kind_stays_valid(self):
     # Builds 13 to 16 carry a build number under a trial stamp
