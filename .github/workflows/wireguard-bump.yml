@@ -19,7 +19,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: wireguard-bump-${{ github.repository }}
+  group: wireguard-bump
   cancel-in-progress: false
 
 defaults:
@@ -87,13 +87,13 @@ jobs:
         env:
           PYTHONPATH: ${{ github.workspace }}
         run: |
-          python3 -m tools.rivpilot.prepare_wireguard_bump --built "$RUNNER_TEMP/wg-out" \
-            --branch-file "$RUNNER_TEMP/wg-branch" --body-file "$RUNNER_TEMP/wg-pr.md"
+          python3 -m tools.rivpilot.prepare_wireguard_bump prepare --built "$RUNNER_TEMP/wg-out"
           git add -- third_party/wireguard
           (cd third_party/wireguard && sha256sum -c SHA256SUMS)
           python3 tools/test_runner.py tools/rivpilot/tests/test_wireguard_binaries.py
-          if git diff --cached --quiet -- third_party/wireguard; then
-            echo "WireGuard already at selected tags — no bump PR opened"
+          branch="$(python3 -m tools.rivpilot.prepare_wireguard_bump staged-branch)"
+          if [[ -z "$branch" ]]; then
+            echo "WireGuard already at selected tags — no bump branch pushed"
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
@@ -106,15 +106,16 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  bump:
-    name: Open a reviewed bump pull request
+  push:
+    name: Push the verified WireGuard bump branch
     needs: build
     if: github.repository == 'mcflycodes/RivPilot' && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: write
-      pull-requests: write
+    outputs:
+      bump_branch: ${{ steps.push.outputs.bump_branch }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
         with:
@@ -125,48 +126,35 @@ jobs:
         with:
           name: wireguard-bundle
           path: ${{ runner.temp }}/wg-in
-      - name: Stage bundled files and prepare the pull request
+      - name: Stage the bundle
         run: |
-          python3 -m tools.rivpilot.prepare_wireguard_bump --built "$RUNNER_TEMP/wg-in" \
-            --branch-file "$RUNNER_TEMP/wg-branch" --body-file "$RUNNER_TEMP/wg-pr.md"
+          python3 -m tools.rivpilot.prepare_wireguard_bump prepare --built "$RUNNER_TEMP/wg-in"
           git add -- third_party/wireguard
-      - name: Push and open the pull request
+      - name: Push the branch and report its compare link
+        id: push
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +x
-          if git diff --cached --quiet -- third_party/wireguard; then
-            echo "WireGuard already at selected tags — no bump PR opened"
+          branch="$(python3 -m tools.rivpilot.prepare_wireguard_bump staged-branch)"
+          if [[ -z "$branch" ]]; then
+            echo "WireGuard already at selected tags — no bump branch pushed"
             exit 0
           fi
-          read -r branch < "$RUNNER_TEMP/wg-branch"
           git check-ref-format --branch "$branch"
-          ref="refs/heads/$branch"
-          open_pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head "$branch" --state open --json url --jq '.[0].url // empty')"
-          if [[ -n "$open_pr" ]]; then
-            printf 'A WireGuard bump PR already exists: %s\n' "$open_pr"
-            exit 0
-          fi
           base="$(git rev-parse HEAD)"
           main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
           if [[ "$main" != "$base" ]]; then
             echo "Main moved while the bundle was building. Dispatch again from main."
             exit 1
           fi
-          remote="$(git ls-remote --heads origin "$ref")"
-          if [[ -n "$remote" ]]; then
-            read -r head _ <<< "$remote"
-            existing="$(gh api "repos/$GITHUB_REPOSITORY/git/commits/$head" --jq '[.tree.sha, .parents[].sha] | @tsv')"
-            if [[ "$existing" != "$(git write-tree)"$'\t'"$base" ]]; then
-              echo "The bump branch already exists with a different tree or base."
-              exit 1
-            fi
-          else
-            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit -m "Bump WireGuard userspace binaries"
-            credentials="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
-              GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credentials" git push origin "HEAD:$ref"
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Bump WireGuard userspace binaries"
+          credentials="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          if ! GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0='http.https://github.com/.extraheader' \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $credentials" git push origin "HEAD:refs/heads/$branch"; then
+            echo "Could not push the bump branch. Check for an existing branch with a different history."
+            exit 1
           fi
-          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$branch" \
-            --title "Bump WireGuard userspace binaries" --body-file "$RUNNER_TEMP/wg-pr.md"
+          printf 'bump_branch=%s\n' "$branch" >> "$GITHUB_OUTPUT"
+          python3 -m tools.rivpilot.prepare_wireguard_bump summary | tee -a "$GITHUB_STEP_SUMMARY"

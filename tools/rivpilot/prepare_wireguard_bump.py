@@ -1,11 +1,14 @@
-"""Prepare the scoped Git changes and pull request text for a WireGuard bump."""
+"""Prepare a WireGuard bundle and describe its scoped bump branch."""
 import argparse
 import hashlib
 from pathlib import Path
 import re
 import shutil
+import subprocess
 
-from tools.rivpilot.sync_wireguard_readme import BUNDLE, COMMIT_SHA, HEX_SHA256, UPSTREAM, Provenance, archive_url, read_provenance, sync_readme
+from tools.rivpilot.sync_wireguard_readme import (
+  BUNDLE, COMMIT_SHA, HEX_SHA256, UPSTREAM, Provenance, archive_url, read_provenance, render_provenance, sync_readme,
+)
 
 LICENSES = ("licenses/LICENSE.wireguard-go-MIT.txt", "licenses/COPYING.wireguard-tools-GPLv2.txt")
 BUILT_FILES = (*UPSTREAM, "SHA256SUMS", "BUILD-INFO.txt", *LICENSES)
@@ -28,35 +31,45 @@ def bump_branch(provenance: dict[str, Provenance]) -> str:
   tags = [provenance[binary].tag for binary in UPSTREAM]
   for binary, tag in zip(UPSTREAM, tags, strict=True):
     archive_url(binary, tag)
-  return f"chore/wireguard-bump-{'-'.join(tags)}"
+  return f"chore-wireguard-bump-{'-'.join(tags)}"
 
 
-def pull_request_body(previous: dict[str, Provenance], current: dict[str, Provenance]) -> str:
-  lines = ["Update the static AArch64 WireGuard userspace bundle from the official source archives.", "",
-           "| Binary | Provenance | Previous | Updated |", "| --- | --- | --- | --- |"]
+def staged_bump_branch(repo: Path) -> str:
+  paths = subprocess.check_output(["git", "diff", "--cached", "--name-only", "--no-renames", "-z"], cwd=repo)
+  staged = set(paths.split(b"\0")) - {b""}
+  if not staged:
+    return ""
+  allowed = {(BUNDLE / name).as_posix().encode() for name in (*BUILT_FILES, "build-wireguard.sh", "README.md")}
+  if not staged <= allowed:
+    raise ValueError("Only the eight WireGuard bundle files may be staged for a bump")
+  return bump_branch(read_provenance(repo / BUNDLE))
+
+
+def bump_summary(current: dict[str, Provenance]) -> str:
+  branch = bump_branch(current)
   for binary in UPSTREAM:
-    old, new = previous[binary], current[binary]
-    for source in (old, new):
-      archive_url(binary, source.tag)
-      if not re.fullmatch(COMMIT_SHA, source.commit) or any(
-        not re.fullmatch(HEX_SHA256, digest) for digest in (source.archive_sha, source.binary_sha)
-      ):
-        raise ValueError("Invalid WireGuard provenance in pull request body")
-    for label, old_value, new_value in (("Tag", old.tag, new.tag), ("Commit", old.commit, new.commit),
-                                       ("Source archive SHA-256", old.archive_sha, new.archive_sha),
-                                       ("Binary SHA-256", old.binary_sha, new.binary_sha)):
-      lines.append(f"| `{binary}` | {label} | `{old_value}` | `{new_value}` |")
-  lines += ["", "Bundle checksums, ELF checks, and packaging tests passed in the maintainer workflow.",
-            "Review the changes and run the required pull request checks before merging.", ""]
-  return "\n".join(lines)
+    source = current[binary]
+    if not re.fullmatch(COMMIT_SHA, source.commit) or any(
+      not re.fullmatch(HEX_SHA256, digest) for digest in (source.archive_sha, source.binary_sha)
+    ):
+      raise ValueError("Invalid WireGuard provenance in bump summary")
+  compare = f"https://github.com/mcflycodes/RivPilot/compare/main...{branch}?expand=1"
+  return "\n".join((
+    "### WireGuard bundle ready for review",
+    "",
+    f"Pushed branch `{branch}`.",
+    "",
+    f"[Open a pull request against main]({compare}) as a signed-in maintainer.",
+    "",
+    render_provenance(current),
+  ))
 
 
-def prepare_bump(built: Path, bundle: Path, branch_file: Path, body_file: Path) -> None:
+def prepare_bump(built: Path, bundle: Path) -> None:
   entries = list(built.rglob("*"))
   if any(path.is_symlink() for path in entries) or {path.relative_to(built).as_posix() for path in entries if path.is_file()} != set(BUILT_FILES):
     raise ValueError("Unexpected files in the built WireGuard bundle")
 
-  previous = read_provenance(bundle)
   current = read_provenance(built)
   for binary, source in current.items():
     with (built / binary).open("rb") as binary_file:
@@ -71,25 +84,29 @@ def prepare_bump(built: Path, bundle: Path, branch_file: Path, body_file: Path) 
     if replaced != 1:
       raise ValueError(f"Expected one default for {name}")
 
-  branch = bump_branch(current)
-  body = pull_request_body(previous, current)
   for name in BUILT_FILES:
     destination = bundle / name
     shutil.copyfile(built / name, destination)
     destination.chmod(0o755 if name in UPSTREAM else 0o644)
   script.write_text(contents)
   sync_readme(bundle, bundle / "README.md")
-  branch_file.write_text(f"{branch}\n")
-  body_file.write_text(body)
 
 
 def main() -> None:
   parser = argparse.ArgumentParser(description=__doc__)
-  parser.add_argument("--built", type=Path, required=True)
-  parser.add_argument("--branch-file", type=Path, required=True)
-  parser.add_argument("--body-file", type=Path, required=True)
+  commands = parser.add_subparsers(dest="command", required=True)
+  prepare = commands.add_parser("prepare", help="Copy verified bundle files into the checkout")
+  prepare.add_argument("--built", type=Path, required=True)
+  commands.add_parser("staged-branch", help="Print the branch for a scoped staged bump, if one exists")
+  commands.add_parser("summary", help="Print the pushed branch, compare link, and provenance")
   args = parser.parse_args()
-  prepare_bump(args.built, BUNDLE, args.branch_file, args.body_file)
+  if args.command == "prepare":
+    prepare_bump(args.built, BUNDLE)
+  elif args.command == "staged-branch":
+    if branch := staged_bump_branch(Path.cwd()):
+      print(branch)
+  else:
+    print(bump_summary(read_provenance(BUNDLE)))
 
 
 if __name__ == "__main__":

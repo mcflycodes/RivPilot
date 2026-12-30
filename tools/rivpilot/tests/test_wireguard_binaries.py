@@ -13,6 +13,7 @@ from unittest.mock import patch
 from tools.rivpilot import prepare_wireguard_bump as bump
 from tools.rivpilot import resolve_wireguard_upstream as upstream
 from tools.rivpilot import sync_wireguard_readme as provenance
+from tools.rivpilot.tests.package import git
 
 REPO = Path(__file__).resolve().parents[3]
 assert (REPO / "tools" / "rivpilot").is_dir()
@@ -145,6 +146,8 @@ class TestWireGuardBinaries(unittest.TestCase):
     self.assertIn("github.repository == 'mcflycodes/RivPilot'", workflow)
     self.assertIn("refs/heads/main", workflow)
     self.assertIn("bash third_party/wireguard/build-wireguard.sh", workflow)
+    self.assertNotIn("pr create", workflow)
+    self.assertNotIn("pull-requests: write", workflow)
     self.assertEqual(re.findall(r"^.*\$\{\{\s*inputs\..*$", workflow, re.MULTILINE), [
       "          WG_GO_INPUT_TAG: ${{ inputs.wireguard_go_tag }}",
       "          WG_TOOLS_INPUT_TAG: ${{ inputs.wireguard_tools_tag }}",
@@ -226,17 +229,59 @@ class TestWireGuardProvenance(unittest.TestCase):
       shutil.copytree(BUNDLE, bundle)
       built = root / "built"
       sources = write_fixture(built)
-      branch, body = root / "branch", root / "body"
-      bump.prepare_bump(built, bundle, branch, body)
-      self.assertEqual(branch.read_text().strip(), "chore/wireguard-bump-0.0.20300101-v1.0.20300102")
+      bump.prepare_bump(built, bundle)
       self.assertEqual(provenance.read_provenance(bundle), sources)
       for variable, value in bump.script_pins(sources).items():
         self.assertEqual(re.findall(bump.default_pattern(variable), (bundle / "build-wireguard.sh").read_text(), re.MULTILINE), [value])
       self.assertFalse(provenance.sync_readme(bundle, bundle / "README.md"))
-      self.assertIn(sources["wg"].archive_sha, body.read_text())
       self.assertEqual(sorted(path.relative_to(bundle).as_posix() for path in bundle.rglob("*") if path.is_file()), EXPECTED_FILES)
 
-  def test_branch_and_pr_body_reject_injected_metadata(self):
+  def test_staged_branch_is_empty_when_the_bundle_is_current(self):
+    with tempfile.TemporaryDirectory() as directory:
+      root = Path(directory)
+      repo = root / "repo"
+      bundle = repo / BUNDLE_PATH
+      shutil.copytree(BUNDLE, bundle)
+      built = root / "built"
+      sources = write_fixture(built)
+      git(repo, "init", "-q")
+      git(repo, "add", "--", BUNDLE_PATH.as_posix())
+      git(repo, "commit", "-qm", "Initial bundle")
+
+      bump.prepare_bump(built, bundle)
+      git(repo, "add", "--", BUNDLE_PATH.as_posix())
+      self.assertEqual(bump.staged_bump_branch(repo), bump.bump_branch(sources))
+      git(repo, "commit", "-qm", "Update bundle")
+
+      bump.prepare_bump(built, bundle)
+      git(repo, "add", "--", BUNDLE_PATH.as_posix())
+      self.assertEqual(bump.staged_bump_branch(repo), "")
+
+  def test_staged_branch_rejects_unrelated_and_npz_paths(self):
+    for name in ("unrelated.txt", "third_party/wireguard/unrelated.npz"):
+      with self.subTest(name=name), tempfile.TemporaryDirectory() as directory:
+        repo = Path(directory)
+        path = repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("Unexpected change")
+        git(repo, "init", "-q")
+        git(repo, "add", "--", name)
+        with self.assertRaisesRegex(ValueError, "Only the eight WireGuard bundle files"):
+          bump.staged_bump_branch(repo)
+
+  def test_bump_summary_contains_compare_link_and_provenance(self):
+    with tempfile.TemporaryDirectory() as directory:
+      sources = write_fixture(Path(directory))
+    branch = "chore-wireguard-bump-0.0.20300101-v1.0.20300102"
+    self.assertEqual(bump.bump_branch(sources), branch)
+    summary = bump.bump_summary(sources)
+    self.assertIn(f"Pushed branch `{branch}`.", summary)
+    self.assertIn(f"https://github.com/mcflycodes/RivPilot/compare/main...{branch}?expand=1", summary)
+    for source in sources.values():
+      for field in (source.tag, source.commit, source.archive_sha, source.binary_sha):
+        self.assertIn(field, summary)
+
+  def test_branch_and_summary_reject_injected_metadata(self):
     original = provenance.read_provenance(BUNDLE)
     source = original["wireguard-go"]
     for tag in ("0.0.20300101\nother=value", "0.0.20300101/side-branch", "`injection`"):
@@ -245,10 +290,10 @@ class TestWireGuardProvenance(unittest.TestCase):
         with self.assertRaises(ValueError):
           bump.bump_branch(injected)
         with self.assertRaises(ValueError):
-          bump.pull_request_body(original, injected)
+          bump.bump_summary(injected)
     injected = {**original, "wireguard-go": provenance.Provenance(source.tag, source.commit, "| another row |", source.binary_sha)}
     with self.assertRaises(ValueError):
-      bump.pull_request_body(original, injected)
+      bump.bump_summary(injected)
 
 
 class TestWireGuardUpstream(unittest.TestCase):

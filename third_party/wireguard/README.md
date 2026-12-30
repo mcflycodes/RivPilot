@@ -54,14 +54,16 @@ image update may require reapplying root filesystem customizations.
 ## Maintainer updates
 
 Use the manual bump workflow in the [release guide](../../docs/RELEASING.md#prepare-wireguard-updates).
+It pushes a branch for a changed bundle and posts a compare link in the run
+summary. Open the PR yourself from that link.
+
 For a local build, run [build-wireguard.sh](build-wireguard.sh) on a Linux
 maintainer host with the recorded Go and Zig toolchains. Set `OUT_DIR` to a
 temporary directory outside the checkout. When overriding a release tag,
 provide its source commit and archive hash together with the tag.
 
-From the repository root, use `python3 -m tools.rivpilot.prepare_wireguard_bump`
-with the output directory and paths for the proposed branch name and PR body.
-This copies the built files, refreshes the script pins, and regenerates the
-provenance block. Verify both executables and run the bundle tests before
-opening a PR. Device startup, CI builds, and release packaging do not build
-these tools.
+From the repository root, use
+`python3 -m tools.rivpilot.prepare_wireguard_bump prepare --built <OUTPUT_DIR>`
+to copy the built files, refresh the script pins, and regenerate the provenance
+block. Verify both executables and run the bundle tests before opening a PR.
+Device startup, CI builds, and release packaging do not build these tools.

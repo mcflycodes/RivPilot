@@ -133,15 +133,17 @@ To look at the package first, leave out `publish_release`. The run then keeps it
 
 Before cutting an official release, dispatch **Actions → Bump WireGuard binaries**
 on `main`. Leave the two tag inputs blank for the latest upstream releases, or
-supply explicit tags. The workflow opens a bump PR when the bundle changes and
-exits without a PR when it is current.
+supply explicit tags. The workflow builds and verifies the checksums, licenses,
+and executable format. If the bundle changed, it pushes a
+`chore-wireguard-bump-...` branch and puts a compare link in the run summary.
+If the bundle is current, the run exits without pushing.
 
-The repository's Actions settings must allow its workflow token to create PRs.
-If GitHub marks the bump PR's checks as awaiting approval, use **Approve workflows
-to run** on that PR. Review and merge the bump through the normal CI gates, then
-verify `main` is green before building the official release. Release packaging
-copies reviewed Git blobs. It never builds or downloads WireGuard, and neither
-do devices. [GitHub's workflow token behavior](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs)
+Open the PR from that link or run `gh pr create` with your own GitHub account.
+The user-opened PR starts the normal pull request CI using the existing
+repository Actions settings. The coordinator routes the PR through independent
+review and the required CI gates. After it merges, verify `main` is green before
+building the official release. Releases package the reviewed Git blobs. Build
+WireGuard only on a maintainer host or in the manual bump workflow.
 
 ### What publishing does
 
