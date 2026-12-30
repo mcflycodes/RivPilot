@@ -95,6 +95,7 @@ class HarnessCarState:
     self._prev_cruise_enabled = False
     self._resume_eligible = False
     self._resume_acc_counter = 0
+    self.resume_only_ready = False
     self._prev_stalk_down2 = False
     self._prev_stalk_down = False
     self._frames_since_acc_on = 0
@@ -138,6 +139,7 @@ class HarnessCarState:
       self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main], ignore_steering_echo) or self.transport_lost
       self.transport_lost = False
     button_events = []
+    was_resume_only = self.grant.resume_only
     if self.angle:
       timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
       if self.grant.staged:
@@ -151,7 +153,7 @@ class HarnessCarState:
     # Only the set-speed and resume counters bridge short gaps. Never synthesize a relay or a gesture.
     if vdm_adas_status:
       self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"])
-    elif self.stalk_gear_operation or cp._last_update_nanos - cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"] >= 50_000_000:
+    elif was_resume_only or self.stalk_gear_operation or cp._last_update_nanos - cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"] >= 50_000_000:
       self.filtered_stalk_request = 0
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]
@@ -309,7 +311,7 @@ class HarnessCarState:
         self._resume_eligible = True
       # or on a full press in stop and go, while ACC has stayed on below its minimum set speed
       elif (ret.cruiseState.enabled and not self._prev_stalk_down2 and stalk_down2
-            and ret.vEgoCluster < MIN_SET_SPEED and not self._resume_eligible):
+            and (self.grant.resume_only or ret.vEgoCluster < MIN_SET_SPEED) and not self._resume_eligible):
         self._resume_eligible = True
 
       # A hold let go before it completed is over. Without this the next full press, however much later in the
@@ -342,7 +344,9 @@ class HarnessCarState:
     else:
       self._resume_acc_counter = 0
 
-    if self._resume_acc_counter == DOWN_TWO_HOLD_FRAMES and self._resume_eligible and self.last_active_set_speed is not None:
+    hold_completed = self._resume_acc_counter == DOWN_TWO_HOLD_FRAMES
+    self.resume_only_ready = self.grant.resume_only and (self.resume_only_ready or hold_completed)
+    if hold_completed and self._resume_eligible and self.last_active_set_speed is not None:
       self.set_speed = self.last_active_set_speed
       # forget it, so a later hold in the same ACC session cannot resume to a stale speed
       self.last_active_set_speed = None

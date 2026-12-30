@@ -20,6 +20,8 @@ class LateralGrant:
     self.cancel = False
     self.require_down = False
     self.session = False
+    self.controls_engaged = False
+    self.resume_only = False
     self.wait_neutral = False
     self.neutral_since: int | None = None
     self.press_time = 0
@@ -135,6 +137,10 @@ class LateralGrant:
     self.cruise = cruise
     cancel = self.cancel and (cruise or self.session)
     eligible = not (gear_operation or lost or cs.brakePressed)
+    resume_eligible = eligible and cruise and self.controls_engaged and self.granted and not cs.regenBraking and not cancel
+    if self.resume_only and (not resume_eligible or not messages):
+      self.resume_only = False
+      self.down_detent = 0
     moving = min(cs.vEgoRaw, cs.vEgo) >= STALK_MIN_REQUEST_SPEED
     engage = False
     self.relay_requests = []
@@ -159,6 +165,7 @@ class LateralGrant:
         self.down_detent = 0
         self.through_first_detent = False
         self.down_one_release_ns = self.down_two_held_ns = None
+        self.resume_only = False
         self.neutral_since = None
       self.counter = counter
 
@@ -175,6 +182,9 @@ class LateralGrant:
         self.down_one_needs_neutral = True
       if request != 4:
         self.down_two_held_ns = None
+        if self.resume_only:
+          self.resume_only = False
+          self.down_detent = 0
 
       if request == 0:
         self.lateral_suppressed = False
@@ -222,14 +232,20 @@ class LateralGrant:
               self.down_one_release_ns = None
               self.down_two_held_ns = timestamp
               self.down_request_ns = timestamp
+            elif not lateral_speed_ready and resume_eligible:
+              # Below the lateral floor this gesture can resume existing ACC with steering already active.
+              self.resume_only = True
+              self.down_detent = 4
+              self.down_one_release_ns = self.down_request_ns = None
           if request == self.down_detent:
             relay = request
-      if new_down_two and not lateral_eligible:
+      if new_down_two and not lateral_eligible and not self.resume_only:
         self.reject_late_acc |= self.down_request_ns is not None
         self.down_request_ns = None
         self.down_detent = 0
         relay = 0
-        cs.carNotReady = True
+        if cruise and not self.session and not lateral_speed_ready and eligible and not cancel and (self.armed or self.through_first_detent):
+          cs.carNotReady = True
       self.relay_requests.append(relay)
       # Keep a pass through 3 responsive for 4, even when 3 itself cannot relay.
       self.through_first_detent = request == 3 and eligible and not cancel and (self.armed or self.through_first_detent)

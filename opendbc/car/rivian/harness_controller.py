@@ -5,7 +5,7 @@ from opendbc.car import DT_CTRL, structs
 from opendbc.car.rivian.ext_controller import ExternalController
 from opendbc.car.rivian.harness import HarnessControllerParams
 from opendbc.car.rivian.riviancan import create_lka_steering, create_longitudinal, create_wheel_touch, create_adas_status
-from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, ACM_ENGAGE_TIMEOUT_FRAMES, DOWN_TWO_HOLD_FRAMES
+from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, ACM_ENGAGE_TIMEOUT_FRAMES, DOWN_TWO_HOLD_FRAMES, STALK_FRAME_GAP_NS
 from opendbc.car.rivian.turn_pause import TurnPause
 from opendbc.car.rivian.values import RivianFlags
 
@@ -223,11 +223,17 @@ class HarnessController:
       block_engage = not HS.radar_ready or (not self.openpilot_engageable and not CS.out.cruiseState.enabled)
       self.update_engage_feedback(CS, HS, block_engage)
 
+    if HS.grant.staged and HS.stalk_gear_operation:
+      interface_status = 0
+    # A resume-only gesture uses the car state's consecutive hold count and requires an active session at transmit time.
+    down_two_since = HS.grant.down_two_held_ns
+    held_long_enough = down_two_since is not None and now_nanos - down_two_since >= round((DOWN_TWO_HOLD_FRAMES - 1) * DT_CTRL * 1e9)
+    if HS.grant.resume_only:
+      fresh_stalk = 0 <= now_nanos - HS.grant.last_time <= STALK_FRAME_GAP_NS
+      held_long_enough = HS.resume_only_ready and HS.grant.controls_engaged and fresh_stalk
     for msg in CS.vdm_adas_status:
-      # While already cruising, relay only an actual hold-resume after MADS has acknowledged the steering request.
-      down_two_since = HS.grant.down_two_held_ns
       hold_resume = (msg["VDM_UserAdasRequest"] == 4 and CS.out.cruiseState.standstill and HS.grant.session and
-                     down_two_since is not None and now_nanos - down_two_since >= round((DOWN_TWO_HOLD_FRAMES - 1) * DT_CTRL * 1e9))
+                     held_long_enough)
       staged_block = HS.grant.staged and CS.out.cruiseState.enabled and not hold_resume
       can_sends.append(create_harness_adas_status(self.packer, msg, interface_status, block_engage or staged_block))
 
