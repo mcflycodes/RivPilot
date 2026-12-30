@@ -1,36 +1,72 @@
 name: Build Prebuilt (ARM)
 
-# RivPilot 1.0 comma four trial build: an artifact only, never pushed to a branch. See docs/RIVPILOT_1_0_TRIAL.md.
+# RivPilot 1.0 comma four builds: an unnumbered trial artifact, or a numbered dev, rc or release build that can also be
+# published as a GitHub Release. Never pushes to a branch. See docs/RELEASING.md and docs/RIVPILOT_1_0_TRIAL.md.
 on:
   workflow_dispatch:
     inputs:
+      release_kind:
+        description: "trial: unnumbered test artifact, never published. dev, rc, release: a numbered build."
+        required: true
+        default: trial
+        type: choice
+        options:
+        - trial
+        - dev
+        - rc
+        - release
       build_number:
-        description: "Build number for the device label 'RivPilot <openpilot version> · Build <N>'. It restarts at 1 with each openpilot release. Empty: 'trial build'."
+        description: "Build number, 1 to 9999. Required for dev, rc and release, empty for trial. It restarts at 1 with each openpilot release."
         required: false
         default: ''
         type: string
+      stage_number:
+        description: "Dev or RC sequence number (e.g. 1 -> dev1 or RC1). Required for dev and rc, empty otherwise."
+        required: false
+        default: ''
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release from the verified artifact. release kind must run from sp-1.0. Never allowed for trial."
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
+env:
+  RIVPILOT_RELEASE_KIND: ${{ inputs.release_kind }}
+  RIVPILOT_BUILD_NUMBER: ${{ inputs.build_number }}
+  RIVPILOT_STAGE_NUMBER: ${{ inputs.stage_number }}
+
 jobs:
-  trial:
-    name: 1.0 comma four trial
+  build:
+    name: 1.0 comma four ${{ inputs.release_kind }}
     if: github.repository == 'mcflycodes/RivPilot'
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
+    permissions:
+      contents: read
+    outputs:
+      artifact_name: ${{ steps.names.outputs.artifact_name }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       with:
         submodules: recursive
         persist-credentials: false
-    - name: Build, check and package the exact workflow commit
+    - name: Check the inputs and release notes
+      id: names
       env:
-        RIVPILOT_BUILD_NUMBER: ${{ inputs.build_number }}
+        PUBLISH: ${{ inputs.publish_release }}
+        PYTHONPATH: ${{ github.workspace }}
+      run: |
+        names=$(python3 tools/rivpilot/release_notes.py validate-inputs --publish "$PUBLISH")
+        echo "$names" | tee -a "$GITHUB_OUTPUT"
+    - name: Build, check and package the exact workflow commit
       run: tools/rivpilot/build-trial-arm.sh
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: rivpilot-1.0-arm-trial-${{ github.run_id }}-${{ github.run_attempt }}
+        name: ${{ steps.names.outputs.artifact_name }}
         path: ${{ runner.temp }}/rivpilot-trial/output/
         if-no-files-found: error
         compression-level: 0
@@ -39,9 +75,34 @@ jobs:
       if: failure()
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: rivpilot-1.0-arm-trial-reports-${{ github.run_id }}-${{ github.run_attempt }}
+        name: rivpilot-1.0-arm-reports-${{ github.run_id }}-${{ github.run_attempt }}
         path: |
           ${{ runner.temp }}/rivpilot-trial/output/*.json
           ${{ runner.temp }}/rivpilot-trial/data/openpilot/qcom-model-verification.json
         if-no-files-found: ignore
         retention-days: 14
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: publish-release
+      cancel-in-progress: false
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      with:
+        submodules: false
+        persist-credentials: false
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: ${{ needs.build.outputs.artifact_name }}
+        path: ${{ runner.temp }}/publish-in
+    - name: Verify the artifact again and publish it
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: tools/rivpilot/publish-release.sh "$RUNNER_TEMP/publish-in"

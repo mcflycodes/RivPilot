@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Build the RivPilot 1.0 comma four trial artifact the way sunnypilot builds its prebuilt branches: in the AGNOS
-# system image this commit pins, on a free GitHub ARM runner. Artifact only: nothing is pushed or published.
-# docs/RIVPILOT_1_0_TRIAL.md describes what it checks and what it packages.
+# Build a RivPilot 1.0 comma four package, an unnumbered trial or a numbered dev, rc or release build, the way sunnypilot
+# builds its prebuilt branches: in the AGNOS system image this commit pins, on a free GitHub ARM runner. Artifact only:
+# nothing is pushed or published here. RIVPILOT_RELEASE_KIND, RIVPILOT_BUILD_NUMBER and RIVPILOT_STAGE_NUMBER name the
+# build. docs/RIVPILOT_1_0_TRIAL.md describes what it checks and what it packages, docs/RELEASING.md how a build is released.
 set -euo pipefail
 
 # the model manager model the first drive uses, as sunnypilot's v27 catalog lists it; the device downloads it itself
@@ -68,8 +69,8 @@ if [[ ${1:-} == in-container ]]; then
 fi
 
 test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-# the device label's build number (workflow input build_number): empty or 1-9999, checked before the long build
-PYTHONPATH="$PWD" python3 -c 'import os; from tools.rivpilot.trial_manifest import build_number; build_number(os.environ.get("RIVPILOT_BUILD_NUMBER"))'
+# the build's names and, for a numbered build, its release notes: checked before the long build
+PYTHONPATH="$PWD" python3 tools/rivpilot/release_notes.py validate-inputs
 root="$RUNNER_TEMP/rivpilot-trial"
 tree="$root/data/openpilot"
 mkdir -p "$tree" "$root/output" "$root/data/manager" "$root/data/media/0/github"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create or verify the artifact-only RivPilot 1.0 comma four trial manifest.
+"""Create or verify the manifest of a RivPilot 1.0 comma four build: an unnumbered trial or a numbered dev, rc or release build.
 
 create: stamps the build (RIVPILOT_BUILD, build.json, git_src_commit), checks that every packaged source file is the
 committed one (git blob or Git LFS object), that the native services are AArch64, that the Panda firmware is
@@ -26,12 +26,14 @@ import subprocess
 import urllib.request
 import zlib
 
-from openpilot.system.ui.lib.rivpilot_brand import comma_version, format_label
+from openpilot.system.ui.lib.rivpilot_brand import comma_version, format_label, format_version, parse_stamp
 from tools.rivpilot.qcom_pickle_compare import HF_DEFAULTS, STAGING_BLOBS, blob_id, compare_models, compare_tree, staging_tree
+from tools.rivpilot.release_notes import build_stamp, parse_inputs, read_changelog_top_block, validate_human_notes
 
 MANIFEST = 'rivpilot-manifest.json'
 FORMAT = 3
-CHANNEL = 'rivpilot-1.0-trial'
+TRIAL_CHANNEL = 'rivpilot-1.0-trial'
+CHANNEL = 'sp-1.0'  # a numbered build names the branch it is released from
 FIRMWARE = 'panda/board/obj/panda_h7.bin.signed'
 BOOTSTUB = 'panda/board/obj/bootstub.panda_h7.bin'
 QCOM_REPORT = 'qcom-model-verification.json'
@@ -39,13 +41,9 @@ MODELS = 'openpilot/selfdrive/modeld/models'
 SUBMODULES = ('msgq_repo', 'opendbc_repo', 'panda', 'rednose_repo', 'teleoprtc_repo', 'tinygrad_repo',
               'openpilot/sunnypilot/neural_network_data', 'jetlink_repo')
 LFS_POINTER = re.compile(rb'version https://git-lfs.github.com/spec/v1\noid sha256:([0-9a-f]{64})\nsize (\d+)\n')
-STAMP = re.compile(r'1\.0-trial-[1-9][0-9]*-[1-9][0-9]*')
-# the device's short label, 'RivPilot <COMMA_VERSION> · Build <N>'; N restarts with each openpilot release, so it is
-# neither unique nor ordered: the stamp and the commit identify a build
-BUILD_NUMBER = re.compile(r'[1-9][0-9]{0,3}')
 MAX_FILE = 95 * 1024 * 1024
-RELEASE_NOTES = ' '.join(('RivPilot 1.0 trial build, not a release: sunnypilot 1.0 (master 273a337e40, version 2026.003.000,',
-                          'with openpilot 1.0) plus the Rivian layer. See ATTRIBUTION.md and docs/RIVPILOT_1_0_TRIAL.md.'))
+TRIAL_NOTES = ' '.join(('RivPilot 1.0 trial build, not a release: sunnypilot 1.0 (master 273a337e40, version 2026.003.000,',
+                        'with openpilot 1.0) plus the Rivian layer. See ATTRIBUTION.md and docs/RIVPILOT_1_0_TRIAL.md.'))
 NATIVE = ('openpilot/system/camerad/camerad', 'openpilot/selfdrive/pandad/pandad',
           'openpilot/system/loggerd/loggerd', 'openpilot/system/loggerd/encoderd',
           'openpilot/selfdrive/controls/lib/longitudinal_mpc_lib/acados_ocp_solver_pyx.so')
@@ -144,7 +142,7 @@ def entries(root):
       if mode not in FILE_MODES:
         raise ValueError(f'Unexpected file permissions {mode:o}: {name}')
       if info.st_size > MAX_FILE:
-        raise ValueError(f'{name} exceeds the trial size limit of {MAX_FILE} bytes')
+        raise ValueError(f'{name} exceeds the size limit of {MAX_FILE} bytes')
       with path.open('rb') as stream:
         if stream.read(43).startswith(b'version https://git-lfs.github.com/spec/v1\n'):
           raise ValueError(f'Unresolved LFS pointer: {name}')
@@ -194,7 +192,7 @@ def check_member(member, symlinks, seen):
 
 
 def extract(archive, dest):
-  """Unpack a trial archive into a new directory after checking every entry."""
+  """Unpack a build archive into a new directory after checking every entry."""
   with tarfile.open(archive, 'r:gz') as tar:
     members = tar.getmembers()
     symlinks, seen = {}, set()
@@ -313,27 +311,34 @@ def agnos_identity(root):
   return {'version': version[1], 'manifest_sha256': digest(manifest), 'system_sha256': system['hash'], 'system_raw_sha256': system['hash_raw']}
 
 
-def build_number(value):
-  """The workflow's build_number input: empty means none (the label says 'trial build'), anything else must be 1-9999."""
-  value = (value or '').strip()
-  if not value:
-    return None
-  if not BUILD_NUMBER.fullmatch(value):
-    raise ValueError(f'build_number must be a whole number from 1 to 9999, not {value!r}')
-  return int(value)
+def rivpilot_info(root, stamp):
+  """build.json's rivpilot block. The number restarts with each openpilot release, so on its own it is neither unique nor
+  ordered: the commit identifies a build."""
+  comma, build = comma_version(str(root)), parse_stamp(stamp)
+  if build is None or build.comma != comma:
+    raise ValueError(f"{stamp!r} is not a build stamp of the tree's openpilot version {comma}")
+  return {'kind': build.kind, 'stamp': stamp, 'openpilot_version': comma, 'build_number': build.number,
+          'label': format_label(comma, build.number, build.stage)}
 
 
-def rivpilot_info(root, build, number):
-  comma = comma_version(str(root))
-  return {'stamp': build, 'openpilot_version': comma, 'build_number': number, 'label': format_label(comma, number)}
+def openpilot_info(root, stamp):
+  """The channel, version and release notes of build.json, all derived from the stamp and the tree's CHANGELOG.md."""
+  build, version = parse_stamp(stamp), format_version(stamp)
+  if build is None or build.number is None:  # format_version accepts only stamps, and only a trial has no number
+    return TRIAL_CHANNEL, version, TRIAL_NOTES
+  if 'trial' in version.lower():
+    raise ValueError(f'A numbered build must not be called a trial: {version}')
+  notes = read_changelog_top_block(root / 'CHANGELOG.md')
+  validate_human_notes(notes, build.number)
+  return CHANNEL, version, notes
 
 
-def check_rivpilot_info(root, metadata, run_stamp):
-  info = metadata.get('rivpilot')
-  number = info.get('build_number') if isinstance(info, dict) else None
-  if (number is not None and (type(number) is not int or not BUILD_NUMBER.fullmatch(str(number)))) or \
-     info != rivpilot_info(root, run_stamp, number):
-    raise ValueError('build.json label does not match the build stamp, the tree\'s openpilot version or its build number')
+def check_build_info(root, metadata, stamp):
+  # compared as JSON text, where 1, 1.0 and true differ
+  if json.dumps(metadata.get('rivpilot'), sort_keys=True) != json.dumps(rivpilot_info(root, stamp), sort_keys=True):
+    raise ValueError("build.json does not match the build stamp: kind, number, label or the tree's openpilot version")
+  if (metadata['channel'], metadata['openpilot']['version'], metadata['openpilot']['release_notes']) != openpilot_info(root, stamp):
+    raise ValueError('build.json does not match the build stamp: channel, version or release notes')
 
 
 def create(root, receipt, comparison):
@@ -343,21 +348,23 @@ def create(root, receipt, comparison):
     if git('rev-parse', f'HEAD:{path}') != commit:
       raise ValueError(f'{path} differs from the source gitlink')
 
-  build = f"1.0-trial-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
-  number = build_number(os.environ.get('RIVPILOT_BUILD_NUMBER'))
+  inputs = parse_inputs(os.environ.get('RIVPILOT_RELEASE_KIND') or 'trial', os.environ.get('RIVPILOT_BUILD_NUMBER'),
+                        os.environ.get('RIVPILOT_STAGE_NUMBER'))
+  build = build_stamp(root, inputs, os.environ['GITHUB_RUN_ID'], os.environ['GITHUB_RUN_ATTEMPT'])
+  channel, version, notes = openpilot_info(root, build)
   (root / 'RIVPILOT_BUILD').write_text(build + '\n')
   (root / 'git_src_commit').write_text(sha)
   write_json(root / 'build.json', {
-    'channel': CHANNEL,
+    'channel': channel,
     'openpilot': {
-      'version': f'RivPilot {build}',
-      'release_notes': RELEASE_NOTES,
+      'version': version,
+      'release_notes': notes,
       'git_commit': sha,
       'git_commit_date': git('show', '-s', "--format='%ct %ci'", sha),
       'git_origin': 'https://github.com/mcflycodes/RivPilot.git',
       'build_style': 'prebuilt',
     },
-    'rivpilot': rivpilot_info(root, build, number),
+    'rivpilot': rivpilot_info(root, build),
   })
 
   normalize_modes(root)
@@ -380,8 +387,8 @@ def create(root, receipt, comparison):
     'source_sha': sha,
     'submodules': submodules,
     'build': build,
-    'version': f'RivPilot {build}',
-    'channel': CHANNEL,
+    'version': version,
+    'channel': channel,
     'agnos': agnos_identity(root),
     'panda_firmware': inspect_firmware(root, submodules['panda']),
     'models': model_hashes(files, onnx),
@@ -421,14 +428,14 @@ def verify(root, receipt):
   if any(commit != sha for commit in (provenance['source_sha'], provenance['workflow_sha'],
                                       metadata['openpilot']['git_commit'], (root / 'git_src_commit').read_text())):
     raise ValueError('Source SHA mismatch')
-  if manifest['channel'] != CHANNEL or metadata['channel'] != CHANNEL:
-    raise ValueError('Trial channel mismatch')
-  run_stamp = f"1.0-trial-{provenance['run_id']}-{provenance['run_attempt']}"
-  if not STAMP.fullmatch(run_stamp) or any(
-    stamp != run_stamp for stamp in (manifest['build'], (root / 'RIVPILOT_BUILD').read_text().strip())
-  ) or metadata['openpilot']['version'] != f'RivPilot {run_stamp}':
+  stamp, run = manifest['build'], f"{provenance['run_id']}-{provenance['run_attempt']}"
+  if not re.fullmatch(r'[1-9][0-9]*-[1-9][0-9]*', run) or ('-trial-' in stamp and not stamp.endswith(f'-trial-{run}')):
     raise ValueError('Receipt run and attempt do not match the build stamp')
-  check_rivpilot_info(root, metadata, run_stamp)
+  if (root / 'RIVPILOT_BUILD').read_text() != stamp + '\n':
+    raise ValueError('RIVPILOT_BUILD does not match the build stamp')
+  check_build_info(root, metadata, stamp)
+  if (manifest['channel'], manifest['version']) != (metadata['channel'], metadata['openpilot']['version']):
+    raise ValueError('Manifest channel or version does not match build.json')
   inspect_native(root)
   if manifest['agnos'] != agnos_identity(root):
     raise ValueError('AGNOS pin does not match manifest')
@@ -441,7 +448,7 @@ def verify(root, receipt):
     raise ValueError("Manifest does not bind the models to sunnypilot's published builds")
   if manifest['panda_firmware'] != inspect_firmware(root, manifest['submodules']['panda']):
     raise ValueError('Panda firmware does not match manifest')
-  print(f"Verified {len(files)} files, AArch64 binaries, models and Panda firmware for {sha}")
+  print(f"Verified {metadata['openpilot']['version']}: {len(files)} files, AArch64 binaries, models and Panda firmware for {sha}")
 
 
 if __name__ == '__main__':

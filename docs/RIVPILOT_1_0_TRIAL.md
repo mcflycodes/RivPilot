@@ -4,19 +4,22 @@ RivPilot 1.0 is sunnypilot 1.0 plus a Rivian layer (see [ATTRIBUTION.md](../ATTR
 the trial build: how it is made, what it contains, what the device downloads itself, and how to check it. It is
 a trial, not a release. Installing it on a vehicle needs its own owner-approved procedure.
 
+**It covers only unnumbered trial artifacts.** A trial has no build number, tag or GitHub Release. Numbered release, RC
+and dev builds are made by the same workflow and packaged the same way, but are named, noted and published as
+[RELEASING.md](RELEASING.md) describes.
+
 ## Building
 
 Dispatch **Build Prebuilt (ARM)** ([build-prebuilt-arm.yaml](../.github/workflows/build-prebuilt-arm.yaml)) with
 the branch to build as the workflow ref. It runs only in `mcflycodes/RivPilot`, only when dispatched by hand, on
-GitHub's free `ubuntu-24.04-arm` runner, with read-only repository access and no secrets. It never pushes a
+GitHub's free `ubuntu-24.04-arm` runner, with read-only repository access and no secrets. A trial never pushes a
 branch or tag. Its only output is the workflow artifact `rivpilot-1.0-arm-trial-<run-id>-<attempt>`, which
 expires after 14 days.
 
-The optional `build_number` input (1 to 9999) is the build's number in RivPilot's own count. The device shows it
-next to the openpilot version from [version.h](../openpilot/common/version.h): `RivPilot 1.0 · Build 13`. The
-count restarts at 1 when the openpilot version changes (`1.0 · Build 13`, then `1.1 · Build 1`), so a build
-number is neither unique nor ordered on its own; the run stamp and the commit identify a build. Left empty, the
-device shows `RivPilot 1.0 · trial build`. An invalid value fails the build before anything is compiled.
+Leave `release_kind` at `trial` and the other inputs empty. `build_number` is not accepted for a trial: with one, or
+with `stage_number` or `publish_release`, the run fails before anything is compiled. The device shows
+`RivPilot 1.0 · trial build`, with the openpilot version from [version.h](../openpilot/common/version.h). The run stamp
+and the commit identify a trial.
 
 [build-trial-arm.sh](../tools/rivpilot/build-trial-arm.sh) follows sunnypilot's own prebuilt build
 (`sunnypilot-build-prebuilt.yaml`, which is guarded off in this repository):
@@ -67,9 +70,9 @@ git blob and LFS files must match their pointer, so everything else in the tree 
 
 The build stamp is `1.0-trial-<run-id>-<attempt>`, in `RIVPILOT_BUILD`. `build.json` sets the version to
 `RivPilot 1.0-trial-<run-id>-<attempt>`, which is what the device shows. It also sets the channel
-`rivpilot-1.0-trial`, the commit, the origin and a one-line release note. Its `rivpilot` block holds the stamp,
-the openpilot version, the build number and the short label the home screen shows; `verify` checks that the
-label matches the other three. The full version stays in Settings > Software. The native logs keep sunnypilot's compiled-in version
+`rivpilot-1.0-trial`, the commit, the origin and a one-line release note. Its `rivpilot` block holds the kind
+(`trial`), the stamp, the openpilot version, an empty build number and the short label the home screen shows; `verify`
+checks that they all match the stamp. The full version stays in Settings > Software. The native logs keep sunnypilot's compiled-in version
 (`2026.003.000`), because `version.h` is unchanged.
 
 To check a download, compare the run's head SHA with the receipt, then:

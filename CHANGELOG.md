@@ -1,3 +1,21 @@
+RivPilot 1.0 Build 17
+=====================
+* New Rivian stalk controls, designed to closely match the stock Rivian stalk. They are optional and off by default.
+* What you do with the stalk, and what the truck does:
+  * Tap up lightly, once: steering assist turns on. Cruise stays as it was, so this also adds steering to cruise. Works from 5 mph.
+  * Pull all the way up: cruise and steering both turn off.
+  * Pull down one step, then release: cruise only. If steering was on, it turns off.
+  * Pull all the way down: cruise and steering both turn on. If cruise was already on, your set speed does not change.
+  * Pull all the way down and hold for half a second: cruise returns to your earlier set speed, if it has one saved.
+  * Press the brake: cruise turns off. Steering follows the brake setting you chose.
+* Starting again from a stop: with cruise and steering on, pull all the way down and hold until the truck moves. With cruise only, use the accelerator.
+* To turn the new controls on: while parked, open sunnylink, then Steering, then MADS Settings, and turn on Rivian Staged Stalk Engagement. They start on your next drive. The comma four screen has no switch for this. Larger comma screens have it under Steering, Customize MADS.
+* They need the angle-steering harness, with MADS and RivPilot speed control on. If you leave them off, the stalk works as it did in Build 16.
+* Good to know: these controls are new, so try them on a quiet road first. Let the stalk rest in the center between moves, and for about a second after turning everything off.
+* Blendful lane centering is on by default, and your own on or off choice is kept. It works with a driving model you select, not with the built-in Default model.
+* JetLink, which lets a connected Mac run a larger driving model, is included and off by default.
+* The home screen and software settings now show a plain build number, such as Build 17.
+
 sunnypilot Version 2026.002.000 (2026-06-28)
 ========================
 * What's Changed (sunnypilot/sunnypilot)
