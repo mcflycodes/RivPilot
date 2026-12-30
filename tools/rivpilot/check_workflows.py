@@ -32,6 +32,7 @@ RUNS_HERE = {
   "cereal_validation.yaml",
   "test-big-warp.yaml",
   "build-prebuilt-arm.yaml",
+  "wireguard-bump.yml",
 }
 OPENDBC_RUNS_HERE = {"tests.yml"}
 
