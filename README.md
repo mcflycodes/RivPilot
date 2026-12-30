@@ -65,7 +65,7 @@ These are built into Rivian's integration and work automatically when you have t
 
 Staged stalk mode is designed to feel close to the **stock Rivian stalk**. On supported setups it is **on by default from Build 18**. If you change the setting while parked, it applies on your **next drive**.
 
-**Updating from Build 17?** Your saved setting carries over. Build 17 saved staged mode as off unless you turned it on, so check the setting once after updating if you want to use it.
+**Updating from Build 17?** On your first start of Build 18, staged stalk mode is turned on once, even if it was off in Build 17 — and takes effect on your next drive. After that your choice is saved: if you turn it off afterwards, it stays off.
 
 **Requirements:** Gen 1 Rivian with **angle steering** and the **longitudinal (radar) kit**, with MADS enabled and **RivPilot speed control** (`alpha longitudinal` in **Settings → Developer**) turned on. When staged mode is enabled it replaces Unified Engagement Mode on your next drive. If you turn it off, the stalk uses Unified Engagement Mode if you have it enabled (as in Build 16).
 

@@ -45,7 +45,7 @@ MADS off contributes zero bits. Torque owners retain sunnypilot’s limited sett
 
 **Rivian Staged Stalk Engagement** is on by default from Build 18. It takes effect with the angle harness, RivPilot longitudinal control and MADS enabled, and overrides Unified Engagement Mode. To turn it off or back on, park and use **Settings → Steering → Customize MADS** on larger screens. The comma four screen has no row for it, so use **Sunnylink → Steering → MADS Settings**. Changes apply on the next drive.
 
-A saved setting is kept across updates. Build 17 saved staged mode as off at startup unless it was turned on, so an install updated from Build 17 stays off until you turn it on.
+The first start of Build 18 turns staged mode on once, even if it was off in Build 17, and it takes effect on the next drive. After that your choice is saved. If you turn it off, it stays off.
 
 | Detent | Result |
 | --- | --- |

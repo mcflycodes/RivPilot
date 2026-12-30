@@ -295,6 +295,18 @@ def migrate_rivpilot(params):
     cloudlog.error("Could not persist RivPilot migration marker")
 
 
+def migrate_staged_stalk_default(params):
+  """Turn staged stalk on once for Build 18. Build 17 saved its off default at boot, so an untouched 0 looks like a choice."""
+  if params.get_bool("RivianStagedStalkDefaultMigrated"):
+    return
+  params.put_bool("RivianStagedStalkEngagement", True, block=True)
+  if not params.get_bool("RivianStagedStalkEngagement"):
+    cloudlog.error("Could not persist the staged stalk default, will retry on next boot")
+    return
+  # Mark last: an interrupted boot repeats the switch before the owner can choose. Later choices are never touched.
+  params.put_bool("RivianStagedStalkDefaultMigrated", True, block=True)
+
+
 def _validate_rivian_models(params):
   # Manager can launch modeld before the offroad catalog refresh. Check local files first.
   from openpilot.selfdrive.modeld.helpers import chestnut_present
