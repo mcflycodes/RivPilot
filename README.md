@@ -180,6 +180,7 @@ It will appear the next time the screen saver starts. Remove the file to restore
 - [GitHub Issues](https://github.com/mcflycodes/RivPilot/issues) — bug reports (GitHub Discussions is not enabled)
 - [ATTRIBUTION.md](ATTRIBUTION.md): what RivPilot is built from, at which commits, under which licenses.
 - [docs/RIVIAN_HARNESSES.md](docs/RIVIAN_HARNESSES.md) — detailed harness, MADS, and staged stalk behavior
+- [docs/WIREGUARD.md](docs/WIREGUARD.md) — optional WireGuard userspace tools (off by default, no tunnel preconfigured; set up and enable your own tunnel yourself).
 - [docs/RIVIAN_SPEED_LIMITS.md](docs/RIVIAN_SPEED_LIMITS.md) — camera speed-limit modes and Assist rules
 - [docs/CARS.md](docs/CARS.md), [docs/SAFETY.md](docs/SAFETY.md), [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
 - [docs/RIVPILOT_SYNC.md](docs/RIVPILOT_SYNC.md): how RivPilot takes a new sunnypilot master.
