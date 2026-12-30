@@ -49,9 +49,10 @@ class LateralGrant:
   def staged(self):
     return bool(self.CP.alternativeExperience & Experience.RIVIAN_STAGED_STALK)
 
-  def update(self, cs, messages, timestamp, gear_operation, lost, lateral_speed_ready=False):
+  def update(self, cs, messages, timestamp, gear_operation, lost, lateral_speed_ready=False, *, now_nanos=None):
     if self.staged:
-      return self.update_staged(cs, messages, timestamp, gear_operation, lost, lateral_speed_ready)
+      return self.update_staged(cs, messages, timestamp, gear_operation, lost, lateral_speed_ready,
+                                timestamp if now_nanos is None else now_nanos)
 
     cruise = cs.cruiseState.enabled
     rising = cruise and not self.cruise
@@ -131,14 +132,15 @@ class LateralGrant:
       self.blocked = False
     return [structs.CarState.ButtonEvent(type="lkas", pressed=True)] if engage else []
 
-  def update_staged(self, cs, messages, timestamp, gear_operation, lost, lateral_speed_ready):
+  def update_staged(self, cs, messages, timestamp, gear_operation, lost, lateral_speed_ready, now_nanos):
     cruise = cs.cruiseState.enabled
     rising = cruise and not self.cruise
     self.cruise = cruise
     cancel = self.cancel and (cruise or self.session)
     eligible = not (gear_operation or lost or cs.brakePressed)
     resume_eligible = eligible and cruise and self.controls_engaged and self.granted and not cs.regenBraking and not cancel
-    if self.resume_only and (not resume_eligible or not messages):
+    stalk_expired = self.last_time != 0 and now_nanos - self.last_time > STALK_FRAME_GAP_NS
+    if self.resume_only and (not resume_eligible or stalk_expired):
       self.resume_only = False
       self.down_detent = 0
     moving = min(cs.vEgoRaw, cs.vEgo) >= STALK_MIN_REQUEST_SPEED

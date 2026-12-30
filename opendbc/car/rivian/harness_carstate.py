@@ -139,21 +139,21 @@ class HarnessCarState:
       self.permission_lost = self.lateral_permission_lost(ret, cp, can_parsers[Bus.main], ignore_steering_echo) or self.transport_lost
       self.transport_lost = False
     button_events = []
-    was_resume_only = self.grant.resume_only
     if self.angle:
       timestamp = cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"]
       if self.grant.staged:
         # Match the minimum of six raw ESP samples Panda uses for a new lateral request.
         self.lateral_speeds.extend(speed * CV.KPH_TO_MS for speed in cp.vl_all["ESP_Status"]["ESP_Vehicle_Speed"])
       lateral_speed_ready = min(self.lateral_speeds) >= LATERAL_ENGAGE_MIN_SPEED_MS
-      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost, lateral_speed_ready)
+      button_events += self.grant.update(ret, physical_stalk, timestamp, self.stalk_gear_operation, self.permission_lost, lateral_speed_ready,
+                                         now_nanos=cp._last_update_nanos)
       if self.grant.staged:
         vdm_adas_status = [dict(msg, VDM_UserAdasRequest=request if msg["VDM_UserAdasRequest"] else 0)
                            for msg, request in zip(vdm_adas_status, self.grant.relay_requests, strict=True)]
     # Only the set-speed and resume counters bridge short gaps. Never synthesize a relay or a gesture.
     if vdm_adas_status:
       self.filtered_stalk_request = int(vdm_adas_status[-1]["VDM_UserAdasRequest"])
-    elif was_resume_only or self.stalk_gear_operation or cp._last_update_nanos - cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"] >= 50_000_000:
+    elif self.stalk_gear_operation or cp._last_update_nanos - cp.ts_nanos["VDM_AdasSts"]["VDM_UserAdasRequest"] >= 50_000_000:
       self.filtered_stalk_request = 0
     if self.long_harness:
       cp_park = can_parsers[Bus.alt]

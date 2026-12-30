@@ -223,8 +223,6 @@ class HarnessController:
       block_engage = not HS.radar_ready or (not self.openpilot_engageable and not CS.out.cruiseState.enabled)
       self.update_engage_feedback(CS, HS, block_engage)
 
-    if HS.grant.staged and HS.stalk_gear_operation:
-      interface_status = 0
     # A resume-only gesture uses the car state's consecutive hold count and requires an active session at transmit time.
     down_two_since = HS.grant.down_two_held_ns
     held_long_enough = down_two_since is not None and now_nanos - down_two_since >= round((DOWN_TWO_HOLD_FRAMES - 1) * DT_CTRL * 1e9)
