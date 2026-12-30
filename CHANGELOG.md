@@ -14,7 +14,7 @@ RivPilot 1.0 Build 17
 * They need the angle-steering harness, with MADS and RivPilot speed control on. If you leave them off, the stalk works as it did in Build 16.
 * Good to know: these controls are new, so try them on a quiet road first. Let the stalk rest in the center between moves, and for about a second after turning everything off.
 * Blendful lane centering is on by default, and your own on or off choice is kept. It works with a driving model you select, not with the built-in Default model.
-* JetLink, which lets a connected external computer run a larger driving model, is included and off by default. To use it, turn it on in sunnylink under Device, Jetlink (Experimental), while parked.
+* JetLink, which lets a connected external computer run a larger driving model, is included and off by default. While parked, open sunnylink, Device, then Jetlink (Experimental). Choose USB, or iPhone for an iPhone or iPad.
 * Camera speed limit behavior is unchanged from Build 16.
 * The home screen and software settings now show a plain build number, such as Build 17.
 

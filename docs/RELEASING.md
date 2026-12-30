@@ -141,15 +141,20 @@ Running it again on the same files is always safe:
 | What is on GitHub | What it does |
 |---|---|
 | Nothing | Publishes. |
-| Its own draft, left by an interrupted run | Uploads only the files that are missing or wrong, then publishes. |
+| Its own draft, left by an interrupted run | Puts the approved notes back if they were changed, uploads only the files that are missing or wrong, then publishes. |
 | The release, already public and identical | Changes nothing and reports success. |
 | The release, but different in any way | Stops. A published release is never overwritten. |
-| A draft for another commit, or edited since | Stops and leaves it alone. |
+| A draft for another commit, or with another title or extra files | Stops and leaves it alone. |
 | The tag without a release | Stops. Tags are never moved or deleted. |
+
+Files and changes go to the release by its ID, never by its tag, and the script reads the release again right before each
+write. Once it sees the release is public, it only checks it. If a draft changes while the script is checking it, the
+script stops and leaves it a draft. GitHub cannot make a write depend on what was just read, so do not edit or publish the
+draft by hand while a publish job is running.
 
 ### Removing a draft that is in the way
 
-The script never deletes a draft, so one for another commit, or one edited by hand, has to be removed by a maintainer.
+The script never deletes a draft, so one for another commit, or with another title, has to be removed by a maintainer.
 List the drafts with their ID, tag, commit and title, and make sure the one you pick is abandoned:
 
 ```sh
@@ -181,8 +186,8 @@ those on `main`. So the publish job may fail, usually with a 403 or 404, and it 
 no release has been published by this job yet.
 
 The build is not lost, and a draft the job got as far as making is resumed. From a clean checkout of the same commit, a
-maintainer whose `gh` login has the `workflow` scope publishes the same package. `publish-release.sh` takes the folder with the
-six files and repeats every check; `--help` lists its settings:
+maintainer whose `gh` login has the `workflow` scope publishes the same package. `publish-release.sh` takes the folder
+with the six files and repeats every check; `--help` lists its settings:
 
 ```sh
 gh run download RUN_ID --repo mcflycodes/RivPilot --name rivpilot-1.0-build-17-RUN_ID-ATTEMPT --dir candidate

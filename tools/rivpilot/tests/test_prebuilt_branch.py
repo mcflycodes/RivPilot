@@ -2,6 +2,7 @@
 import io
 import json
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -15,9 +16,9 @@ import yaml
 from tools.rivpilot import prebuilt_branch, publish_github, trial_manifest
 from tools.rivpilot.prebuilt_branch import BRANCH, Repository, promote
 from tools.rivpilot.publish_github import GitHubError
-from tools.rivpilot.release_notes import ASSETS, ROOT
+from tools.rivpilot.release_notes import ASSETS, ROOT, build_stamp, parse_inputs, release_tag
 from tools.rivpilot.tests.fake_github import FakeGitHub
-from tools.rivpilot.tests.package import PackageTestCase, git
+from tools.rivpilot.tests.package import NOTES, PackageTestCase, git
 
 REF = f'refs/heads/{BRANCH}'
 
@@ -309,13 +310,51 @@ class TestWorkflow(unittest.TestCase):
     self.assertEqual(promote['if'], '${{ ' + common + "inputs.release_kind == 'release' && needs.publish.result == 'success' }}")
     self.assertEqual(promote['needs'], 'publish')
     self.assertEqual(promote['concurrency'], {'group': 'rivpilot-1.0-prebuilt-promote', 'cancel-in-progress': False})
-    self.assertEqual(promote['steps'][-1]['run'], 'tools/rivpilot/promote-prebuilt-branch.sh "rivpilot-1.0-build-$RIVPILOT_BUILD_NUMBER"')
+    self.assertEqual(promote['steps'][-1]['run'], 'tools/rivpilot/promote-prebuilt-branch.sh "$TAG"')
+    self.assertEqual(promote['steps'][-1]['env']['TAG'], '${{ needs.publish.outputs.tag }}')
     for job in jobs.values():
       for step in job['steps']:
         if 'uses' in step:
           self.assertRegex(step['uses'], r'@[0-9a-f]{40}$')
         if step.get('uses', '').startswith('actions/checkout'):
           self.assertIs(step['with']['persist-credentials'], False)
+
+  def test_numbers_as_typed_are_only_read_by_the_check(self):
+    """' 17 ' is accepted, so every step after the check must use its outputs, or the names would not agree."""
+    path = ROOT / '.github/workflows/build-prebuilt-arm.yaml'
+    jobs = yaml.safe_load(path.read_text())['jobs']
+    for name in ('build_number', 'stage_number'):
+      self.assertEqual(path.read_text().count(f'inputs.{name}'), 1)
+    steps = jobs['build']['steps']
+    index = next(i for i, step in enumerate(steps) if step.get('id') == 'names')
+    self.assertIn('build-trial-arm.sh', steps[index + 1]['run'])
+
+    def resolve(text, **known):
+      return re.sub(r'\$\{\{ (\S+) \}\}', lambda match: known.get(match[1], match[0]), text)
+
+    for kind, number, stage, tag in (('release', ' 17 ', '', 'rivpilot-1.0-build-17'), ('rc', '17 ', ' 2', 'rivpilot-1.0-build-17-rc2'), ('trial', '', '', '')):
+      with self.subTest(kind=kind), tempfile.TemporaryDirectory() as directory:
+        output = Path(directory) / 'output'
+        (Path(directory) / 'CHANGELOG.md').write_text(NOTES + '\n\nolder\n')
+        typed = {f'inputs.{name}': value for name, value in (('build_number', number), ('stage_number', stage), ('publish_release', 'false'))}
+        env = {name: resolve(value, **typed) for name, value in steps[index]['env'].items()}
+        script = steps[index]['run'].replace('validate-inputs', f"validate-inputs --changelog '{directory}/CHANGELOG.md'")
+        subprocess.run(['bash', '-ec', script], cwd=ROOT, check=True, capture_output=True,
+                       env={**os.environ, **env, 'RIVPILOT_RELEASE_KIND': kind, 'PYTHONPATH': str(ROOT), 'GITHUB_OUTPUT': str(output)})
+        outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
+        self.assertEqual((outputs['build_number'], outputs['stage_number'], outputs['tag']), (number.strip(), stage.strip(), tag))
+
+        # through the jobs, as GitHub hands the values on
+        known = {f'steps.names.outputs.{name}': value for name, value in outputs.items()}
+        for job, needs in (('build', 'build'), ('publish', 'publish')):
+          known |= {f'needs.{needs}.outputs.{name}': resolve(value, **known) for name, value in jobs[job]['outputs'].items()}
+        for step in (steps[index + 1], jobs['publish']['steps'][-1]):
+          env = {name: resolve(value, **known) for name, value in step['env'].items()}
+          inputs = parse_inputs(kind, env['RIVPILOT_BUILD_NUMBER'], env['RIVPILOT_STAGE_NUMBER'])
+          self.assertEqual([env['RIVPILOT_BUILD_NUMBER'], env['RIVPILOT_STAGE_NUMBER']], [str(value or '') for value in inputs[1:]])
+          if tag:
+            self.assertEqual(release_tag(build_stamp(ROOT, inputs, '1', '1')), tag)
+        self.assertEqual(resolve(jobs['promote-branch']['steps'][-1]['env']['TAG'], **known), tag)
 
 
 if __name__ == '__main__':

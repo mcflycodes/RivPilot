@@ -79,9 +79,7 @@ class TestPublishRelease(PackageTestCase):
         self.assertIn(f'Published and verified: https://github.com/mcflycodes/RivPilot/releases/tag/{TAG}{suffix}', self.publish())
         self.assert_published(TAG + suffix, TITLE + name, kind != 'release')
         # an empty draft, six uploads that replace nothing, and publishing last
-        writes = github.writes()
-        self.assertEqual([call[1] for call in writes], ['create', *['upload'] * 6, '-X'])
-        self.assertFalse(any('--clobber' in call for call in writes))
+        self.assertEqual(github.steps(), ['release create', *(f'upload {name}' for name in ASSETS), 'publish'])
 
   def test_refuses_a_checksum_file_that_vouches_for_something_else(self):
     checksum = self.directory / 'prebuilt.tar.gz.sha256'
@@ -145,17 +143,114 @@ class TestPublishRelease(PackageTestCase):
     self.publish()
 
   def test_the_branch_is_checked_again_before_publishing(self):
-    self.github.moves_to = 'f' * 40
+    self.before_publishing(lambda: setattr(self.github, 'head', 'f' * 40))
     self.refused('sp-1.0 moved')
     self.assertTrue(self.github.releases[0]['draft'])
     self.assertEqual(self.github.tags, {})
+
+  def before_publishing(self, change):
+    """Do this during the second check of the branch, the last thing before the draft is made public."""
+    self.github.branch_checks = [lambda: None, change]
+
+  def test_a_draft_that_changes_at_the_last_moment_is_not_published(self):
+    def drop(github):
+      del github.releases[0]['assets'][-1]
+
+    for change, message in ((lambda github: github.releases[0].update(body='edited'), 'notes differ'),
+                            (lambda github: github.releases[0].update(target_commitish='f' * 40), 'it is for commit'),
+                            (lambda github: github.releases[0].update(tag_name='x'), 'tag_name is'),
+                            (lambda github: github.tags.update({TAG: 'f' * 40}), 'already points at'),
+                            (lambda github: github.releases[0]['assets'][0].update(digest='sha256:' + '0' * 64), "files changed: \\['prebuilt.tar.gz'\\]"),
+                            (drop, "files changed: \\['receipt.json'\\]")):
+      with self.subTest(message=message):
+        github, after = self.package(), []
+        self.before_publishing(lambda github=github, change=change, after=after: (change(github), after.append(json.dumps(github.releases))))
+        self.refused(message)
+        self.assertNotIn('publish', github.steps())
+        self.assertEqual(github.steps()[-1], 'upload receipt.json')
+        self.assertEqual([json.dumps(github.releases)], after)  # left as it was found
+        self.assertTrue(github.releases[0]['draft'])
+
+  def test_a_release_that_goes_public_meanwhile_is_only_checked(self):
+    def go_public(**change):
+      self.github.releases[0].update(draft=False, **change)
+      self.github.tags[TAG] = self.sha
+
+    for change, message in (({}, ''), ({'body': 'edited'}, 'notes differ.*never overwritten'), ({'assets': []}, 'files that differ.*never overwritten')):
+      with self.subTest(change=change):
+        self.package()
+        self.before_publishing(lambda change=change: go_public(**change))
+        if message:
+          self.refused(message)
+        else:
+          self.assertIn('Release already published and verified', self.publish())
+        self.assertEqual(self.github.steps(), ['release create', *(f'upload {name}' for name in ASSETS)])
+
+    # in the middle of the uploads, also right before a wrong file would be replaced: nothing is written from then on
+    for writes in range(1, 9):
+      with self.subTest(writes=writes):
+        github = self.package()
+        release = github.add_release(TAG, TITLE, self.sha, 'edited', draft=True)
+        github.add_asset(release, 'prebuilt.tar.gz', b'wrong')
+        fake_write = github._write
+
+        def write(args, github=github, fake_write=fake_write, writes=writes):
+          result = fake_write(args)
+          if len(github.writes()) == writes:
+            go_public()
+          return result
+
+        github._write = write
+        if writes < 8:
+          self.refused('files that differ.*never overwritten')
+        else:
+          self.assertIn('Release already published and verified', self.publish())
+        self.assertEqual(github.steps(), ['notes', 'delete', *(f'upload {name}' for name in ASSETS)][:writes])
+
+  def test_changed_notes_are_put_back_only_on_a_draft(self):
+    files = [self.directory / name for name in ASSETS]
+    self.github.add_release(TAG, TITLE, self.sha, 'edited', draft=True, files=files)
+    self.publish()
+    self.assertEqual(self.github.steps(), ['notes', 'publish'])
+    self.assert_published()
+    self.assertEqual(self.github.releases[0]['body'], self.body())
+    # public by the time the draft is read again
+    github = self.package()
+    release = github.add_release(TAG, TITLE, self.sha, 'edited', draft=True, files=[self.directory / name for name in ASSETS])
+    github.branch_checks = [lambda: (release.update(draft=False), github.tags.update({TAG: self.sha}))]
+    self.refused('notes differ.*never overwritten')
+    self.assertEqual(github.writes(), [])
+
+  def test_files_only_go_to_this_draft(self):
+    for url in ('https://uploads.github.com/repos/mcflycodes/RivPilot/releases/1/assets{?name,label}',
+                'https://uploads.github.com.example.com/repos/mcflycodes/RivPilot/releases/2/assets{?name,label}',
+                'http://uploads.github.com/repos/mcflycodes/RivPilot/releases/2/assets', 'https://uploads.github.com/repos/x/RivPilot/releases/2/assets'):
+      with self.subTest(url=url):
+        release = self.package().add_release(TAG, TITLE, self.sha, self.body(), draft=True)
+        self.assertEqual(release['id'], 2)
+        release['upload_url'] = url
+        self.untouched('unexpected upload address')
+
+  def test_a_file_that_something_else_replaced_is_not_deleted(self):
+    release = self.github.add_release(TAG, TITLE, self.sha, self.body(), draft=True)
+    self.github.add_asset(release, 'prebuilt.tar.gz', b'wrong')
+
+    def replace():  # the files are listed once more after the notes are checked, and then once per write
+      reads = [call for call in self.github.calls if call[-1].endswith(f"releases/{release['id']}")]
+      if len(reads) == 2:
+        release['assets'][0]['id'] += 100
+
+    answer = self.github._answer
+    self.github._answer = lambda args, stdout: (replace(), answer(args, stdout))[1]
+    self.refused('changed by something else', GitHubError)
+    self.assertEqual(self.github.writes(), [])
 
   def test_an_interrupted_upload_is_resumed(self):
     for digests in (True, False):
       with self.subTest(digests=digests):
         github = self.package()
         github.digests = digests
-        github.broken.add('published-models.json')
+        github.broken.add('upload published-models.json')
         self.refused('Draft left unpublished', GitHubError)
         release, = github.releases
         self.assertTrue(release['draft'])
@@ -171,8 +266,8 @@ class TestPublishRelease(PackageTestCase):
         github.calls.clear()
         github.digests = True
         self.assertIn('Resuming the draft', self.publish())
-        uploads = {Path(call[3]).name: '--clobber' in call for call in github.writes() if call[1] == 'upload'}
-        self.assertEqual(uploads, {name: name in ('prebuilt.tar.gz.sha256', 'published-models.json') for name in ASSETS if name != 'prebuilt.tar.gz'})
+        # only the two bad files are deleted, each right before its replacement
+        self.assertEqual(github.steps(), ['delete', 'upload prebuilt.tar.gz.sha256', 'delete', *(f'upload {name}' for name in ASSETS[2:]), 'publish'])
         self.assertEqual(len(github.releases), 1)
         self.assertFalse(release['draft'])
 
@@ -194,7 +289,7 @@ class TestPublishRelease(PackageTestCase):
 
   def test_a_draft_of_something_else_is_left_alone(self):
     for change, message in (({'target_commitish': 'f' * 40}, 'it is for commit'), ({'name': 'x'}, 'name is'), ({'prerelease': True}, 'prerelease'),
-                            ({'body': 'edited'}, 'notes differ')):
+                            ({'target_commitish': 'f' * 40, 'body': 'edited'}, 'it is for commit')):
       with self.subTest(change=change):
         github = self.package()
         github.add_release(TAG, TITLE, self.sha, self.body(), draft=True).update(change)
@@ -241,7 +336,7 @@ class TestPublishRelease(PackageTestCase):
     self.untouched('the tag points at')
 
   def test_lost_answers(self):
-    for step in ('release create', 'receipt.json', 'publish'):
+    for step in ('release create', 'upload receipt.json', 'publish'):
       with self.subTest(step=step):
         github = self.package()
         github.lost.add(step)

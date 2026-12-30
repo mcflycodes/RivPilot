@@ -4,8 +4,8 @@
 DIRECTORY holds the six files of the build's workflow artifact. They are all verified before GitHub is contacted. The
 release is prepared as a draft, its files are checked again as GitHub stored them, and only then is it made public.
 
-Running it again on the same files is always safe. A draft it left behind is resumed; a release that is already out is
-only checked. It never edits a published release, never moves or deletes a tag, and never deletes a draft.
+Running it again on the same files is always safe. A draft it left behind is resumed, with the approved notes put back if
+they were changed; a release that is already out is only checked. It never edits a published release, never moves or deletes a tag, and never deletes a draft.
 
 Outside GitHub Actions, from a clean checkout of the build's commit, with a gh login that has the workflow scope:
 
@@ -31,10 +31,11 @@ import tempfile
 import time
 from pathlib import Path
 from typing import NamedTuple
+from urllib.parse import quote
 
 from openpilot.system.ui.lib.rivpilot_brand import format_version
 from tools.rivpilot import trial_manifest
-from tools.rivpilot.release_notes import ASSETS, RELEASE_REF, ROOT, build_stamp, parse_inputs, read_human_notes, render_github_notes
+from tools.rivpilot.release_notes import ASSETS, RELEASE_REF, ROOT, build_stamp, parse_inputs, read_human_notes, release_tag, render_github_notes
 
 REPO = 'mcflycodes/RivPilot'
 ARCHIVE, CHECKSUM, RECEIPT = 'prebuilt.tar.gz', 'prebuilt.tar.gz.sha256', 'receipt.json'
@@ -162,10 +163,14 @@ def find_release(plan) -> dict | None:
   return found[0] if found else None
 
 
+def notes_differ(release, plan) -> bool:
+  return (release['body'] or '').replace('\r\n', '\n').strip() != plan.body.strip()
+
+
 def differences(release, plan) -> list[str]:
   expected = {'tag_name': plan.tag, 'name': plan.title, 'prerelease': plan.prerelease}
   problems = [f'{key} is {release[key]!r}, not {value!r}' for key, value in expected.items() if release[key] != value]
-  if (release['body'] or '').replace('\r\n', '\n').strip() != plan.body.strip():
+  if notes_differ(release, plan):
     problems.append('the notes differ from the rendered notes')
   return problems
 
@@ -204,6 +209,11 @@ def check_branch(plan) -> None:
     raise ValueError(f'sp-1.0 moved to {head}: release that commit instead of {plan.sha}')
 
 
+def check_tag(commit, plan) -> None:
+  if commit not in (None, plan.sha):
+    raise ValueError(f'the tag {plan.tag} already points at {commit}, not {plan.sha}')
+
+
 def create_draft(plan, notes) -> dict:
   """Create the draft, without files. The answer may get lost, so what GitHub holds afterwards decides."""
   failure = None
@@ -220,51 +230,106 @@ def create_draft(plan, notes) -> dict:
   raise failure or GitHubError(f'the draft of {plan.tag} does not show up')
 
 
-def upload(release, plan) -> dict:
-  """Fill the draft with the files it lacks, then check all six as GitHub stored them."""
-  failures = []
-  for name in wrong_assets(release, plan.files):
-    # right before each write: only ever replace a file inside a draft
-    release = api(f"releases/{release['id']}")
-    check_draft(release, plan)
-    replace = ['--clobber'] if any(asset['name'] == name for asset in release['assets']) else []
-    print(f'Uploading {name}', flush=True)
-    try:
-      gh('release', 'upload', plan.tag, str(plan.files[name].path), '--repo', REPO, *replace, timeout=UPLOAD_TIMEOUT)
-    except GitHubError as e:
-      failures.append(str(e))
-      break
-  release = api(f"releases/{release['id']}")
-  if wrong := wrong_assets(release, plan.files):
-    raise GitHubError('; '.join([f'Draft left unpublished, GitHub does not hold these files yet: {wrong}', *failures]))
+def read_release(release_id) -> dict:
+  """The release as it is now. Everything is written by this ID: a tag name could resolve to another release a moment later."""
+  release = api(f'releases/{release_id}')
+  if release['id'] != release_id:
+    raise ValueError(f"asked GitHub for release {release_id}, got {release['id']}")
   return release
+
+
+def upload_url(release, name) -> str:
+  url = f"https://uploads.github.com/repos/{REPO}/releases/{release['id']}/assets"
+  if release['upload_url'].partition('{')[0] != url:
+    raise ValueError(f"unexpected upload address for release {release['id']}: {release['upload_url']}")
+  return f'{url}?name={quote(name, safe="")}'
+
+
+def restore_notes(release, plan, notes) -> dict:
+  """Put the approved notes back on a draft that is this build's in every other way."""
+  release = read_release(release['id'])
+  if not release['draft'] or not notes_differ(release, plan):
+    return release
+  check_draft({**release, 'body': plan.body}, plan)
+  print(f'Putting the approved notes back on the draft of {plan.tag}')
+  gh('api', '-X', 'PATCH', f"repos/{REPO}/releases/{release['id']}", '-F', f'body=@{notes}')
+  return read_release(release['id'])
+
+
+def store(release_id, name, plan, wrong_id) -> None:
+  """Put one file on the draft, in place of the wrong one with this ID, if any. The draft is read again right before each write."""
+  while True:
+    release = read_release(release_id)
+    if not release['draft']:
+      return
+    check_draft(release, plan)
+    stored = next((asset['id'] for asset in release['assets'] if asset['name'] == name), None)
+    if stored is None:
+      break
+    if stored != wrong_id:
+      raise GitHubError(f'{name} on the draft was changed by something else')
+    gh('api', '-X', 'DELETE', f'repos/{REPO}/releases/assets/{wrong_id}')
+    wrong_id = None
+  print(f'Uploading {name}', flush=True)
+  gh('api', '-X', 'POST', '-H', 'Content-Type: application/octet-stream', '--input', str(plan.files[name].path), upload_url(release, name),
+     timeout=UPLOAD_TIMEOUT)
+
+
+def upload(release, plan) -> dict:
+  """Fill the draft with the files it lacks, then check all six as GitHub stored them. Stops writing once it is public."""
+  failure = ''
+  stored = {asset['name']: asset['id'] for asset in release['assets']}
+  for name in wrong_assets(release, plan.files):
+    try:
+      store(release['id'], name, plan, stored.get(name))
+    except GitHubError as e:
+      failure = f'; {e}'
+      break
+  release = read_release(release['id'])
+  if release['draft'] and (wrong := wrong_assets(release, plan.files)):
+    raise GitHubError(f'Draft left unpublished, GitHub does not hold these files yet: {wrong}{failure}')
+  return release
+
+
+def published(release, plan) -> str:
+  check_published(release, plan)
+  return 'Release already published and verified'
 
 
 def publish(plan, notes) -> str:
   release, commit = find_release(plan), tag_commit(plan.tag)
   if release and not release['draft']:
-    check_published(release, plan)
-    return 'Release already published and verified'
+    return published(release, plan)
   if commit and not release:
     raise ValueError(f'the tag {plan.tag} exists without a release. Tags are permanent: use the next number, or find out where it came from.')
-  if commit not in (None, plan.sha):
-    raise ValueError(f'the tag {plan.tag} already points at {commit}, not {plan.sha}')
+  check_tag(commit, plan)
   check_branch(plan)
   if release:
-    check_draft(release, plan)
-    print(f'Resuming the draft of {plan.tag}')
+    release = restore_notes(release, plan, notes)
+    if release['draft']:
+      check_draft(release, plan)
+      print(f'Resuming the draft of {plan.tag}')
   else:
     release = create_draft(plan, notes)
   release = upload(release, plan)
 
-  check_branch(plan)
+  # The draft is read last, after every other check, and must be right in full. GitHub has no conditional update, so this
+  # leaves only the moment between this read and the PATCH; the check after it would report a change made just then.
+  if release['draft']:
+    check_branch(plan)
+    check_tag(tag_commit(plan.tag), plan)
+    release = read_release(release['id'])
+  if not release['draft']:
+    return published(release, plan)
   check_draft(release, plan)
+  if wrong := wrong_assets(release, plan.files):
+    raise ValueError(f'Draft left unpublished, its files changed: {wrong}')
   failure = None
   try:
     gh('api', '-X', 'PATCH', f"repos/{REPO}/releases/{release['id']}", '-F', 'draft=false', '-f', f'make_latest={json.dumps(not plan.prerelease)}')
   except GitHubError as e:
     failure = e
-  release = api(f"releases/{release['id']}")
+  release = read_release(release['id'])
   if release['draft']:
     raise GitHubError(f"Draft left unpublished: {failure or 'GitHub kept it a draft'}")
   check_published(release, plan)
@@ -305,7 +370,7 @@ def main():
     body = render_github_notes(read_human_notes(package.tree / 'CHANGELOG.md', inputs.number), sha, version=title)
     notes = Path(work) / 'notes.md'
     notes.write_text(body)
-    plan = Plan(f'rivpilot-{stamp}', title, sha, body, inputs.kind != 'release', package.files)
+    plan = Plan(release_tag(stamp), title, sha, body, inputs.kind != 'release', package.files)
     print(f'{publish(plan, notes)}: https://github.com/{REPO}/releases/tag/{plan.tag}')
 
 

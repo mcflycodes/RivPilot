@@ -93,6 +93,10 @@ def build_stamp(root, inputs, run_id, run_attempt) -> str:
   return stamp
 
 
+def release_tag(stamp) -> str:
+  return f'rivpilot-{stamp}'
+
+
 def read_changelog_top_block(changelog_path) -> str:
   """The part of CHANGELOG.md the device shows: everything before the first blank line, sliced as updated.py does."""
   return Path(changelog_path).read_bytes().split(b'\n\n', 1)[0].decode('utf-8')
@@ -183,8 +187,8 @@ def main():
       artifact = f'rivpilot-{stamp}-{run_id}-{run_attempt}'
     # KEY=value lines for $GITHUB_OUTPUT; every value is built from validated inputs
     print(f'artifact_name={artifact}\nstamp={stamp}\nversion={version}')
-    if inputs.kind != 'trial':
-      print(f'tag=rivpilot-{stamp}')
+    # the later steps and jobs use these, never the inputs as they were typed; all three are empty for a trial
+    print(f'build_number={inputs.number or ""}\nstage_number={inputs.stage_number or ""}\ntag={release_tag(stamp) if inputs.number else ""}')
   else:
     args.out.write_text(render_github_notes(read_human_notes(args.changelog, inputs.number), args.source_sha, version=version))
 

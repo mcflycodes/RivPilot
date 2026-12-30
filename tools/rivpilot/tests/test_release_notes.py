@@ -193,5 +193,28 @@ RivPilot 1.0 Build 17 RC1 · Source commit `01234567` · Built for comma four
         rn.render_github_notes(*args)
 
 
+class TestDocs(unittest.TestCase):
+  def test_links(self):
+    docs = rn.ROOT / 'docs'
+    for name in ('RELEASING.md', 'RIVPILOT_1_0_TRIAL.md'):
+      text = re.sub(r'^ *```.*?^ *```', '', (docs / name).read_text(), flags=re.M | re.S)
+      links = re.findall(r'\]\(([^)\s]+)\)', text)
+      self.assertTrue(links)
+      for link in links:
+        if link.startswith('https://'):
+          continue
+        with self.subTest(file=name, link=link):
+          path, _, anchor = link.partition('#')
+          if path.endswith('INSTALLING.md'):  # the install guide is written in its own pull request, next to this file
+            self.assertEqual(link, 'INSTALLING.md')
+            continue
+          target = docs / (path or name)
+          self.assertTrue(target.is_file(), link)
+          if anchor:
+            headings = re.findall(r'^#+ (.+)$', target.read_text(), re.M)
+            self.assertIn(anchor, [re.sub(r'[^\w\- ]', '', heading.lower()).replace(' ', '-') for heading in headings])
+    self.assertIn('(INSTALLING.md)', (docs / 'RELEASING.md').read_text())
+
+
 if __name__ == '__main__':
   unittest.main()
