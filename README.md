@@ -26,8 +26,8 @@ Stock openpilot lists Rivian as a supported car. RivPilot exists for Rivian owne
 What you actually notice on the road, compared with running stock openpilot 1.0 or stock sunnypilot on a Gen 1 Rivian:
 
 ### 1. Rivian stalk and engagement behavior built around Rivian's hardware
-- **Staged stalk mode (introduced in Build 17, on by default from Build 18 on supported setups):** designed to **closely mimic the stock Rivian stalk**, so you use familiar stalk pulls instead of learning a new button routine. If you prefer Unified Engagement Mode, as in Build 16, turn staged mode off while parked and the change applies on your next drive. See the gesture guide below.
-- **MADS steering/cruise separation tuned for Gen 1 angle steering:** MADS is on by default and works with staged stalk mode (on by default on supported setups) or with Unified Engagement Mode when staged mode is off. You can steer without cruise, run cruise without steering, or run both — and press the brake without necessarily losing steering (see brake behavior below).
+- **Rivian stalk engagement (introduced in Build 17, on by default from Build 18 on supported setups):** designed to **closely mimic the stock Rivian stalk**, so you use familiar stalk pulls instead of learning a new button routine. If you prefer Unified Engagement Mode, as in Build 16, turn it off while parked and the change applies on your next drive. See the gesture guide below.
+- **MADS steering/cruise separation tuned for Gen 1 angle steering:** MADS is on by default and works with Rivian stalk engagement (on by default on supported setups) or with Unified Engagement Mode when stalk engagement is off. You can steer without cruise, run cruise without steering, or run both — and press the brake without necessarily losing steering (see brake behavior below).
 - **Angle-harness handling and limits made for Rivian:** angle steering works down to low speed, with Rivian-specific calibration, automatic harness detection, and low-speed steering smoothing.
 
 ### 2. Optional Blendful lane centering — on by default for compatible models
@@ -61,13 +61,13 @@ These are built into Rivian's integration and work automatically when you have t
 
 ---
 
-## Staged stalk mode (introduced in Build 17, on by default from Build 18)
+## Rivian stalk engagement (introduced in Build 17, on by default from Build 18)
 
-Staged stalk mode is designed to feel close to the **stock Rivian stalk**. On supported setups it is **on by default from Build 18**. If you change the setting while parked, it applies on your **next drive**.
+Rivian stalk engagement is designed to feel close to the **stock Rivian stalk**. On supported setups it is **on by default from Build 18**. If you change the setting while parked, it applies on your **next drive**.
 
-**Updating from Build 17?** On your first start of Build 18, staged stalk mode is turned on once, even if it was off in Build 17 — and takes effect on your next drive. After that your choice is saved: if you turn it off afterwards, it stays off. If you boot Build 17 again and then return to Build 18, staged mode turns on once more.
+**Updating from Build 17?** On your first start of Build 18, Rivian stalk engagement is turned on once, even if it was off in Build 17 — and takes effect on your next drive. After that your choice is saved: if you turn it off afterwards, it stays off. If you boot Build 17 again and then return to Build 18, it turns on once more.
 
-**Requirements:** Gen 1 Rivian with **angle steering** and the **longitudinal (radar) kit**, with MADS enabled and **RivPilot speed control** (`alpha longitudinal` in **Settings → Developer**) turned on. When staged mode is enabled it replaces Unified Engagement Mode on your next drive. If you turn it off, the stalk uses Unified Engagement Mode if you have it enabled (as in Build 16).
+**Requirements:** Gen 1 Rivian with **angle steering** and the **longitudinal (radar) kit**, with MADS enabled and **RivPilot speed control** (`alpha longitudinal` in **Settings → Developer**) turned on. When Rivian stalk engagement is enabled it replaces Unified Engagement Mode on your next drive. If you turn it off, the stalk uses Unified Engagement Mode if you have it enabled (as in Build 16).
 
 | What you do with the stalk | What the truck does |
 |---|---|
@@ -88,17 +88,17 @@ Staged stalk mode is designed to feel close to the **stock Rivian stalk**. On su
 - Let the stalk return to center between separate moves (pause briefly between taps; leave it centered for about **0.75 s** after a full pull-up cancel).
 - Because it is new, **try it first on a quiet road** where you have room to react.
 
-**How to turn staged stalk mode off (or back on) — parked / offroad only, applies next drive:**
-- **On a larger comma screen:** turn it off or on in **Settings → Steering → Customize MADS → Rivian Staged Stalk Engagement** while parked.
-- **On comma four:** there is no native on-screen row. Turn it off or on in **Sunnylink → Steering → MADS Settings → Rivian Staged Stalk Engagement** while parked (Sunnylink itself is off by default — enable and pair it in **Settings → Sunnylink** first).
-- While in MADS settings you can also choose what the brake pedal does to steering: **Remain Active** (default on angle), **Pause**, or **Disengage**. Staged steering pulls require the brake released.
+**How to turn Rivian stalk engagement off (or back on) — parked / offroad only, applies next drive:**
+- **On a larger comma screen:** turn it off or on in **Settings → Steering → Customize MADS → Rivian Stalk Engagement** while parked.
+- **On comma four:** there is no native on-screen row. Turn it off or on in **Sunnylink → Steering → MADS Settings → Rivian Stalk Engagement** while parked (Sunnylink itself is off by default — enable and pair it in **Settings → Sunnylink** first).
+- While in MADS settings you can also choose what the brake pedal does to steering: **Remain Active** (default on angle), **Pause**, or **Disengage**. Steering pull gestures require the brake released.
 
 ---
 
 ## Hardware and vehicle decisions: what works on your Rivian?
 
 ### Vehicle and harness compatibility
-- **Highly recommended harness:** for full compatibility with this build, we **highly recommend the [XNOR Extreme Dev Kit](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit)** for 2022–2024 Gen 1 R1T and R1S. It combines angle steering control and all the features of XNOR's Longitudinal Upgrade in one box, which is the hardware staged stalk mode and RivPilot speed control need. The [table below](#steering-and-speed-control-setups-detected-automatically) compares it with other setups.
+- **Highly recommended harness:** for full compatibility with this build, we **highly recommend the [XNOR Extreme Dev Kit](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit)** for 2022–2024 Gen 1 R1T and R1S. It combines angle steering control and all the features of XNOR's Longitudinal Upgrade in one box, which is the hardware stalk engagement and RivPilot speed control need. The [table below](#steering-and-speed-control-setups-detected-automatically) compares it with other setups.
   - **What's in the kit:** the car harness, the integrated harness box, a fuse tap for power and an OBD-C extension cable (about 8 ft / 2.5 m). It connects to a comma four or comma 3X over a single USB-C cable, with no second device to install or power. A second USB-C cable is only needed in rare cases, to update its firmware from a PC or phone.
   - **Angle or torque:** angle control commands the steering position directly, while torque control only requests a force on the wheel. The kit also stays compatible with torque control, and RivPilot detects your hardware automatically.
   - **Before you order:** XNOR sells it as a development and research kit, not certified automotive safety equipment. See the [product page](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit) for its intended use and terms. XNOR's [Rivian guide](https://wiki.xnor.shop/docs/rivian) and [installation instructions](https://wiki.xnor.shop/docs/rivian/installation) cover fitting a harness.
@@ -113,7 +113,7 @@ RivPilot detects your harness type and options from CAN automatically (`angle` v
 |---|---|---|---|
 | **Torque harness** | Truck's native torque steering | Stock truck ACC normally; limited alpha longitudinal can be opted into on supported setups (**Settings → Developer → alpha longitudinal**, parked; off/unset by default) | Simplest hardware path. Torque steering has limited torque authority; limited torque uses brake-to-disengage behavior. |
 | **Angle harness** | Angle steering (strong low-speed steering, independent steering/cruise via MADS) | Stock truck ACC | Enables MADS steering/cruise separation and angle steering benefits. Without the longitudinal kit you do not get RivPilot throttle/brake control. |
-| **Angle harness + longitudinal (radar) kit** | Angle steering with MADS | RivPilot speed control when alpha longitudinal is enabled | Required for **staged stalk mode** and full RivPilot longitudinal control. **Depends on live radar:** fresh radar is required to engage and to apply positive acceleration; if radar data is lost while engaged, braking remains available until you disengage. |
+| **Angle harness + longitudinal (radar) kit** | Angle steering with MADS | RivPilot speed control when alpha longitudinal is enabled | Required for **Rivian stalk engagement** and full RivPilot longitudinal control. **Depends on live radar:** fresh radar is required to engage and to apply positive acceleration; if radar data is lost while engaged, braking remains available until you disengage. |
 
 ---
 
@@ -135,7 +135,7 @@ Be clear on these tradeoffs — they matter more than feature lists.
    - Model choice changes real driving feel — including corners and pull-away acceleration. Larger or external models are not automatically better on every road.
 4. **Where settings live on comma four (some are only in Sunnylink).**
    - On comma four's own screen you get **Driving** (speed limits, limit offset, following/stop gap), **Models** (including model selection and Blendful), **Developer** (alpha longitudinal), **Software**, and **Sunnylink**.
-   - Several steering/MADS and JetLink toggles do **not** have a native comma four menu row — including **staged stalk**, **MADS brake mode**, **Lane Turn Desire**, and **JetLink**. On comma four those live in **Sunnylink** (while parked), which is off by default until you enable and pair it.
+   - Several steering/MADS and JetLink toggles do **not** have a native comma four menu row — including **Rivian Stalk Engagement**, **MADS brake mode**, **Lane Turn Desire**, and **JetLink**. On comma four those live in **Sunnylink** (while parked), which is off by default until you enable and pair it.
 5. **Known driving limitations — plan to stay engaged:**
    - Braking can still be **late or gentle at red lights with no lead vehicle**, and **late or harder than expected approaching slowing queues**.
    - Tight corners, complex intersections, poor lane markings, rain, glare, and stopped vehicles all remain situations where you must be ready to steer and brake.
@@ -179,7 +179,8 @@ It will appear the next time the screen saver starts. Remove the file to restore
 - [docs/INSTALLING.md](docs/INSTALLING.md) — step-by-step parked install, verification, update and rollback procedure
 - [GitHub Issues](https://github.com/mcflycodes/RivPilot/issues) — bug reports (GitHub Discussions is not enabled)
 - [ATTRIBUTION.md](ATTRIBUTION.md): what RivPilot is built from, at which commits, under which licenses.
-- [docs/RIVIAN_HARNESSES.md](docs/RIVIAN_HARNESSES.md) — detailed harness, MADS, and staged stalk behavior
+- [docs/RIVIAN_HARNESSES.md](docs/RIVIAN_HARNESSES.md) — detailed harness, MADS, and stalk engagement behavior
+- [docs/WIREGUARD.md](docs/WIREGUARD.md) — optional WireGuard userspace tools (off by default, no tunnel preconfigured; set up and enable your own tunnel yourself).
 - [docs/RIVIAN_SPEED_LIMITS.md](docs/RIVIAN_SPEED_LIMITS.md) — camera speed-limit modes and Assist rules
 - [docs/CARS.md](docs/CARS.md), [docs/SAFETY.md](docs/SAFETY.md), [docs/LIMITATIONS.md](docs/LIMITATIONS.md)
 - [docs/RIVPILOT_SYNC.md](docs/RIVPILOT_SYNC.md): how RivPilot takes a new sunnypilot master.
