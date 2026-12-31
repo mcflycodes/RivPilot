@@ -123,7 +123,7 @@ Be clear on these tradeoffs — they matter more than feature lists.
 
 1. **Which release channel am I actually installing?**
    - RivPilot 1.0 builds (Build 17+) are **GitHub Releases** published from **`main`** (Build 15 and Build 16 were built on the former `sp-1.0` branch, now merged into `main`) with attached archives and checksums named after the release tag for new builds.
-   - The legacy `rivpilot` OTA branch is **Build 11** (an older AGNOS `20.6` lineage), separate from `main`. Classic two-part `installer.comma.ai/<owner>/<branch>` URLs target `<owner>/openpilot.git` and are **not** the install path for RivPilot 1.0 releases. Follow [Installing and updating](#installing-and-updating) below so you get the build you intend.
+   - The legacy `rivpilot` OTA branch is **Build 11** on AGNOS `20.6`. For RivPilot 1.0, follow [Installing and updating](#installing-and-updating) and use the `release` branch for official updates.
 2. **OS version (AGNOS) and Panda firmware tradeoffs.**
    - RivPilot 1.0 expects **AGNOS `20.8-sunnypilot.1`** (sunnypilot's system image), not Build 11's AGNOS `20.6`. Moving between RivPilot 1.0 and Build 11 or another branch can involve an OS image change. The manual install guide requires matching AGNOS before swapping trees and stops on a mismatch.
    - The bundled internal **Panda firmware is debug-signed** (with matching debug-capable bootstub) so Rivian openpilot alpha longitudinal control is permitted; on stock release-signed firmware that Rivian longitudinal flag is refused. **Rivian safety limits still apply:** message allowlists, relay checks, and acceleration limits remain enforced.
@@ -146,7 +146,20 @@ Be clear on these tradeoffs — they matter more than feature lists.
 
 > **Parked and offroad only.** Never install, uninstall, or switch branches while driving. Do this with the truck parked, ignition off / offroad, on stable power (and enough 12 V charge for the full procedure). Back up your settings and know your rollback plan before you start.
 
-There are two ways to get a RivPilot 1.0 release from [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases). **For most people we recommend the `release` branch install**, because it also supports built-in automatic updates.
+For built-in updates, install the `release` branch on-screen or over SSH. You can also install a release archive manually.
+
+### Install release with comma's on-screen installer
+
+Use this for a fresh install on comma four with AGNOS `20.8-sunnypilot.1` and a [supported Gen 1 Rivian harness](#vehicle-and-harness-compatibility). If you're already on the `release` branch, update through **Settings → Software**. Build 11 devices on AGNOS `20.6` need a supported OS upgrade first.
+
+The installer replaces the openpilot software folder. Back up custom files and scripts off-device and record your settings and SSH key setup. On an existing RivPilot install, **Settings → Software → uninstall RivPilot** opens the factory-reset flow. If you see **factory reset**, choose **cancel** to keep your data. To move an existing archive install to `release` while keeping your data, use the [SSH branch install](#option-1--release-branch-install-supports-automatic-updates).
+
+1. With the truck parked and offroad, keep the device on stable power and have Wi-Fi ready. On the setup screen, use **slide to install custom software**.
+2. Read the warning, tap **next**, connect to Wi-Fi, and tap **choose software**. In **custom software URL...**, enter `mcflycodes/release` or [https://installer.comma.ai/mcflycodes/release](https://installer.comma.ai/mcflycodes/release). Both install the official `release` branch from RivPilot.
+3. Confirm the URL and let the download and install finish. Stay parked and keep power and Wi-Fi connected until the device boots.
+4. On Build 19 or later, check **Settings → Software** for the RivPilot 1.0 build and `release` branch. Keep **Target Branch** on `release` for official builds. While parked, the selector shows whichever of `release` and `dev` the updater finds. Automatic updates are on by default. If you use Sunnylink, leave **Disable Updates** off in its Software settings to keep getting official updates while parked.
+
+See [RivPilot Releases](https://github.com/mcflycodes/RivPilot/releases) for published builds or [Option 2](#option-2--download-a-github-release-archive-manual-install) for manual archive installation.
 
 ### Option 1 — Release branch install (supports automatic updates)
 - The **`release`** branch carries official builds. It contains the same verified files as the promoted release archive, plus the Git history the built-in updater needs.
