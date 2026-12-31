@@ -8,16 +8,16 @@ devices tracked, is history: RivPilot 1.0 does not use it, and nothing described
 A numbered build has an immutable tag and GitHub Release. [OTA channels](#ota-channels) receive the same verified
 files. Official builds advance both `release` and `dev`. Development builds and release candidates advance `dev`.
 
-## The owner approves every release
+## The owner approves official releases
 
-**Standing rule (Marty, 2026-12-29): Marty, the owner, must review and explicitly sign off on the exact first block of
-`CHANGELOG.md` and the exact rendered GitHub Release body before any release is published. For Build 17 that also covers
-the full rewritten `README.md`.**
+**Standing rule: Marty, the owner, must explicitly sign off on the exact first block of `CHANGELOG.md`, its rendered
+GitHub Release body and on-device notes, and any changed `README.md` before an official build is published.** Only the
+source commit in the GitHub body footer is filled in at publication. Changes to the approved text require new sign-off.
 
-Permission to merge pull requests, such as `agent-merges`, is not permission to publish. Until Marty has signed off on that
-release's exact texts, nobody creates its tag, creates or publishes a GitHub Release, runs the workflow with
-`publish_release=true` for an official build, or promotes that build to an OTA channel. If either text changes afterwards, it needs a new
-sign-off. Only an explicit instruction from Marty relaxes this rule.
+Permission to merge pull requests does not include permission to publish. Until Marty signs off, do not create the
+official build's tag or GitHub Release, dispatch its workflow with `publish_release=true`, or promote it to OTA.
+Development builds and release candidates do not need per-build owner sign-off. They still need reviewed, human-written
+notes that pass the same release-note checks.
 
 ## Release notes are written for people
 
@@ -91,7 +91,7 @@ AdventurePilot, BluePilot, EVPilot and ZoomPilot also ship `0`. Turning it on wh
 Before you start:
 
 1. The changes are merged to `main` and CI is green on that commit.
-2. Marty has signed off on the notes and the rendered release body, [as above](#the-owner-approves-every-release).
+2. For an official build, Marty has signed off on the [release text and any changed README](#the-owner-approves-official-releases).
 3. The first block of `CHANGELOG.md` is written for this build number. To check it and preview the page:
 
    ```sh
