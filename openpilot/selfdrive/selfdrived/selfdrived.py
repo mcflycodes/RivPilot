@@ -583,6 +583,8 @@ class SelfdriveD:
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
 
   def update_personality(self, CS: car.CarState) -> None:
+    if CS is self.CS_prev:
+      return
     if not self.CP.openpilotLongitudinalControl or not CS.buttonEvents:
       return
     if self.CP.brand == "rivian":

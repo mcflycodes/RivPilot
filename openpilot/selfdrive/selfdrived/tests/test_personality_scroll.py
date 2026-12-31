@@ -70,6 +70,7 @@ class TestPersonalityScroll(OpenpilotTestCase):
     selfdrive.params = Mock(wraps=Params())
     selfdrive.events = Events()
     selfdrive.personality = selfdrive._personality_param = RELAXED
+    selfdrive.CS_prev = car.CarState.new_message()
     selfdrive._personality_lock = threading.Lock()
     selfdrive._personality_pending = None
     return selfdrive
@@ -108,14 +109,57 @@ class TestPersonalityScroll(OpenpilotTestCase):
     assert other.personality == RELAXED
     other.params.put.assert_called_once_with("LongitudinalPersonality", RELAXED)
 
+  def test_redelivered_scroll_does_not_step_write_or_alert_twice(self):
+    selfdrive = self.make_selfdrive("rivian", True)
+    cs = car.CarState.new_message(buttonEvents=[{"type": UP, "pressed": False}])
+    selfdrive.update_personality(cs)
+    self.assertEqual(selfdrive.personality, STANDARD)
+    assert selfdrive.events.names == [log.OnroadEvent.EventName.personalityChanged]
+
+    selfdrive.CS_prev = cs
+    selfdrive.events.clear()
+    selfdrive.update_personality(cs)
+    self.assertEqual(selfdrive.personality, STANDARD)
+    assert not selfdrive.events.names
+    selfdrive.params.put.assert_called_once_with("LongitudinalPersonality", STANDARD, block=False)
+
+  def test_distinct_fresh_scroll_messages_step_twice(self):
+    selfdrive = self.make_selfdrive("rivian", True)
+    for expected in (STANDARD, AGGRESSIVE):
+      cs = car.CarState.new_message(buttonEvents=[{"type": UP, "pressed": False}])
+      selfdrive.events.clear()
+      selfdrive.update_personality(cs)
+      self.assertEqual(selfdrive.personality, expected)
+      assert selfdrive.events.names == [log.OnroadEvent.EventName.personalityChanged]
+      selfdrive.CS_prev = cs
+    assert selfdrive.params.put.call_args_list == [
+      call("LongitudinalPersonality", STANDARD, block=False),
+      call("LongitudinalPersonality", AGGRESSIVE, block=False),
+    ]
+
+  def test_redelivered_gap_button_does_not_step_twice(self):
+    selfdrive = self.make_selfdrive("toyota", True)
+    cs = car.CarState.new_message(buttonEvents=[{"type": ButtonType.gapAdjustCruise, "pressed": False}])
+    selfdrive.update_personality(cs)
+    self.assertEqual(selfdrive.personality, STANDARD)
+    selfdrive.CS_prev = cs
+    selfdrive.events.clear()
+    selfdrive.update_personality(cs)
+    self.assertEqual(selfdrive.personality, STANDARD)
+    assert not selfdrive.events.names
+    selfdrive.params.put.assert_called_once_with("LongitudinalPersonality", STANDARD)
+
   def test_new_detent_during_a_param_read_wins(self):
     selfdrive = self.make_selfdrive("rivian", True)
     cs = car.CarState.new_message(buttonEvents=[{"type": UP}])
     selfdrive.update_personality(cs)
     assert selfdrive.personality == STANDARD
 
+    selfdrive.CS_prev = cs
+
     def read_old_value(*args, **kwargs):
-      selfdrive.update_personality(cs)
+      fresh = car.CarState.new_message(buttonEvents=[{"type": UP}])
+      selfdrive.update_personality(fresh)
       return STANDARD
 
     selfdrive.params.get.side_effect = read_old_value
