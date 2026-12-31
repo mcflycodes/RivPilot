@@ -1,4 +1,5 @@
-from openpilot.cereal import log, custom
+from opendbc.car.structs import car
+from openpilot.cereal import log, custom, messaging
 from openpilot.common.constants import CV
 from openpilot.common.realtime import DT_MDL
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode
@@ -11,6 +12,7 @@ TurnDirection = custom.ModelDataV2SP.TurnDirection
 LANE_CHANGE_SPEED_MIN = 20 * CV.MPH_TO_MS
 LANE_CHANGE_TIME_MAX = 10.
 LANE_CHANGE_START_TIME = 0.5
+LANE_CHANGE_NUDGE_TORQUE = 0.8  # Nm torsion bar torque for Rivian lane changes
 
 TURN_DESIRES = {
   TurnDirection.none: log.Desire.none,
@@ -28,8 +30,14 @@ class DesireHelper:
     self.prev_one_blinker = False
     self.prev_steering_pressed = False
     self.steering_pressed = False
+    self._lc_nudge_cnt = 0
+    self._lc_nudge_pressed = False
+    self._prev_raw_lc_nudge = False
     self.desire = log.Desire.none
     self.alc = AutoLaneChangeController(self)
+    # Both model processes already wait for CarParams before creating DesireHelper.
+    car_params = self.alc.params.get("CarParams")
+    self._rivian = bool(car_params and messaging.log_from_bytes(car_params, car.CarParams).brand == "rivian")
     self.lane_turn_controller = LaneTurnController(self)
     self.lane_turn_direction = TurnDirection.none
     self.turn_frames = 0
@@ -57,6 +65,17 @@ class DesireHelper:
     self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
     self.prev_steering_pressed = carstate.steeringPressed
 
+    if self._rivian:
+      # One 20 Hz sample starts a nudge. A sustained press survives one dip.
+      above_nudge_threshold = abs(carstate.steeringTorque) > LANE_CHANGE_NUDGE_TORQUE
+      self._lc_nudge_cnt = max(0, min(2, self._lc_nudge_cnt + (1 if above_nudge_threshold else -1))) if lateral_active else 0
+      raw_lc_nudge = self._lc_nudge_cnt >= 1
+      self._lc_nudge_pressed = raw_lc_nudge and (self._lc_nudge_pressed or not self._prev_raw_lc_nudge)
+      # Remember a press while lateral control is inactive so it must be released after engagement.
+      self._prev_raw_lc_nudge = raw_lc_nudge if lateral_active else above_nudge_threshold
+    else:
+      self._lc_nudge_pressed = self.steering_pressed
+
     # Lane turn controller update
     self.lane_turn_controller.update_lane_turn(blindspot_left=carstate.leftBlindspot, blindspot_right=carstate.rightBlindspot,
                                                left_blinker=carstate.leftBlinker, right_blinker=carstate.rightBlinker, v_ego=v_ego)
@@ -77,7 +96,7 @@ class DesireHelper:
         # Update lane change direction
         self.lane_change_direction = self.get_lane_change_direction(carstate)
 
-        torque_applied = self.steering_pressed and \
+        torque_applied = self._lc_nudge_pressed and \
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
@@ -110,7 +129,7 @@ class DesireHelper:
             self.lane_change_direction = LaneChangeDirection.none
 
     # Use the final direction so a nudge can suppress the warning on the frame preLaneChange is entered.
-    self._lc_torque_applied_now = self.steering_pressed and (
+    self._lc_torque_applied_now = self._lc_nudge_pressed and (
       (carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
       (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right)
     )
