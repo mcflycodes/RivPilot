@@ -4,7 +4,13 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+from itertools import product
+
+from opendbc.car import structs
+from openpilot.cereal import log
+from openpilot.common.constants import CV
 from openpilot.common.parameterized import parameterized
+from openpilot.common.params import Params
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper, LaneChangeState, LaneChangeDirection
 from openpilot.sunnypilot.selfdrive.controls.lib.auto_lane_change import AutoLaneChangeController, AutoLaneChangeMode, \
@@ -289,3 +295,103 @@ class TestAutoLaneChangeController(OpenpilotTestCase):
     # BSM detected with nudge - should still be blocked
     self.alc.update_lane_change(blindspot_detected=True, edge_detected=False, brake_pressed=False, torque_applied=True)
     assert self.alc.lane_change_blocked
+
+
+class TestRoadEdgeLaneChangeWarningSignal(OpenpilotTestCase):
+  @staticmethod
+  def make_helper(mode: int) -> DesireHelper:
+    params = Params()
+    params.put("AutoLaneChangeTimer", mode, block=True)
+    params.put_bool("LaneTurnDesire", False, block=True)
+    return DesireHelper()
+
+  @parameterized.expand(list(product((AutoLaneChangeMode.NUDGE, AutoLaneChangeMode.HALF_SECOND, AutoLaneChangeMode.ONE_SECOND),
+                                     (False, True))))
+  def test_warning_before_start_and_through_blinker_tail(self, mode: int, left: bool):
+    dh = self.make_helper(mode)
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=left, rightBlinker=not left)
+    edges = (left, not left)
+    waiting = (False, False) if mode == AutoLaneChangeMode.NUDGE else edges
+
+    for _ in range(25):
+      dh.update(cs, True, 1.0, *edges)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+      assert dh.road_edge_lane_change_blocks(*edges) == waiting
+    assert dh.alc.lane_change_blocked
+    assert not dh.alc.auto_lane_change_allowed
+
+    cs.steeringPressed = True
+    cs.steeringTorque = 1.0 if left else -1.0
+    dh.update(cs, True, 1.0, *edges)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+    assert dh.desire == (log.Desire.laneChangeLeft if left else log.Desire.laneChangeRight)
+    assert dh.road_edge_lane_change_blocks(*edges) == (False, False)
+
+    cs.steeringPressed = False
+    for _ in range(15):
+      dh.update(cs, True, 0.0, *edges)
+      assert dh.road_edge_lane_change_blocks(*edges) == (False, False)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+
+    cs.leftBlinker = cs.rightBlinker = False
+    dh.update(cs, True, 0.0, *edges)
+    assert dh.lane_change_state == LaneChangeState.off
+    assert dh.road_edge_lane_change_blocks(*edges) == (False, False)
+
+    cs.leftBlinker, cs.rightBlinker = edges
+    dh.update(cs, True, 1.0, *edges)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    assert dh.road_edge_lane_change_blocks(*edges) == waiting
+
+  def test_side_selectivity_and_inactive_or_off(self):
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True)
+    dh = self.make_helper(AutoLaneChangeMode.HALF_SECOND)
+    dh.update(cs, True, 1.0, False, True)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    assert dh.road_edge_lane_change_blocks(False, True) == (False, True)
+
+    dh.update(cs, False, 1.0, False, True)
+    assert dh.lane_change_state == LaneChangeState.off
+    assert dh.road_edge_lane_change_blocks(False, True) == (False, False)
+
+    dh = self.make_helper(AutoLaneChangeMode.OFF)
+    dh.update(cs, True, 1.0, True, False)
+    assert dh.lane_change_state == LaneChangeState.off
+    assert dh.road_edge_lane_change_blocks(True, False) == (False, False)
+
+  def test_nudge_clears_edge_warning_while_blindspot_still_blocks(self):
+    dh = self.make_helper(AutoLaneChangeMode.HALF_SECOND)
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True, leftBlindspot=True)
+    dh.update(cs, True, 1.0, True, False)
+    assert dh.road_edge_lane_change_blocks(True, False) == (True, False)
+
+    cs.steeringPressed = True
+    cs.steeringTorque = 1.0
+    dh.update(cs, True, 1.0, True, False)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    assert dh.alc.lane_change_blocked
+    assert dh.road_edge_lane_change_blocks(True, False) == (False, False)
+
+    cs.steeringPressed = False
+    dh.update(cs, True, 1.0, True, False)
+    assert dh.road_edge_lane_change_blocks(True, False) == (True, False)
+
+  @parameterized.expand([(AutoLaneChangeMode.NUDGE,), (AutoLaneChangeMode.ONE_SECOND,)])
+  def test_reading_warning_does_not_change_lane_change_controls(self, mode: int):
+    observed = self.make_helper(mode)
+    control = self.make_helper(mode)
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, rightBlinker=True, steeringTorque=-1.0)
+
+    for frame in range(65):
+      cs.steeringPressed = frame == 5
+      cs.rightBlinker = frame != 25
+      probability = 1.0 if frame < 10 else 0.0
+      observed.update(cs, True, probability, False, True)
+      control.update(cs, True, probability, False, True)
+      observed.road_edge_lane_change_blocks(False, True)
+      assert observed.lane_change_state == control.lane_change_state
+      assert observed.lane_change_direction == control.lane_change_direction
+      assert observed.lane_change_timer == control.lane_change_timer
+      assert observed.desire == control.desire
+      assert observed.alc.lane_change_blocked == control.alc.lane_change_blocked
+      assert observed.alc.auto_lane_change_allowed == control.alc.auto_lane_change_allowed

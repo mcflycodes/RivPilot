@@ -23,6 +23,8 @@ class DesireHelper:
     self.lane_change_state = LaneChangeState.off
     self.lane_change_direction = LaneChangeDirection.none
     self.lane_change_timer = 0.0
+    self._lc_started_this_blinker = False
+    self._lc_torque_applied_now = False
     self.prev_one_blinker = False
     self.prev_steering_pressed = False
     self.steering_pressed = False
@@ -37,12 +39,19 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
+  def road_edge_lane_change_blocks(self, left_edge: bool, right_edge: bool) -> tuple[bool, bool]:
+    show_edge_block = (self.alc.lane_change_set_timer not in (AutoLaneChangeMode.OFF, AutoLaneChangeMode.NUDGE) and
+                       self.lane_change_state == LaneChangeState.preLaneChange and
+                       not self._lc_started_this_blinker and not self._lc_torque_applied_now)
+    return bool(left_edge and show_edge_block), bool(right_edge and show_edge_block)
+
   def update(self, carstate, lateral_active, lane_change_prob, left_edge_detected=False, right_edge_detected=False):
     self.alc.update_params()
     self.lane_turn_controller.update_params()
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
+    self._lc_torque_applied_now = False
 
     # only count steering presses that start after engaging
     self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
@@ -72,6 +81,8 @@ class DesireHelper:
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
+        self._lc_torque_applied_now = torque_applied
+
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
 
@@ -99,6 +110,12 @@ class DesireHelper:
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
+
+    # The turn signal can stay on after the lane change returns to preLaneChange.
+    if not one_blinker or not lateral_active:
+      self._lc_started_this_blinker = False
+    elif self.lane_change_state in (LaneChangeState.laneChangeStarting, LaneChangeState.laneChangeFinishing):
+      self._lc_started_this_blinker = True
 
     self.prev_one_blinker = one_blinker and lateral_active
 
