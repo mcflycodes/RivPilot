@@ -1,0 +1,253 @@
+{
+  "cpu_parity": false,
+  "device": "a630",
+  "files": {
+    "dm_warp_1344x760_tinygrad.pkl": {
+      "atol": 1,
+      "input_shapes": {
+        "M_inv": [
+          3,
+          3
+        ],
+        "input_frame": [
+          2428928
+        ]
+      },
+      "output_shape": [
+        1,
+        1382400
+      ],
+      "parked_reference": "tinygrad_cpu",
+      "sha256": "2dd6981ffe3939e090ad105024c285a65ec8b61b1e911d158d7f6a49e1595def",
+      "tinygrad_cpu": {
+        "warp": {
+          "elements": 1382400,
+          "max_abs_error": 0,
+          "mismatched": 0
+        }
+      }
+    },
+    "dm_warp_1928x1208_tinygrad.pkl": {
+      "atol": 1,
+      "input_shapes": {
+        "M_inv": [
+          3,
+          3
+        ],
+        "input_frame": [
+          4804608
+        ]
+      },
+      "output_shape": [
+        1,
+        1382400
+      ],
+      "parked_reference": "tinygrad_cpu",
+      "sha256": "8a23e14a387df63976d691305df6988fffb53f4d54a59a6241bea5bdbb18fb11",
+      "tinygrad_cpu": {
+        "warp": {
+          "elements": 1382400,
+          "max_abs_error": 0,
+          "mismatched": 0
+        }
+      }
+    },
+    "dmonitoring_model_tinygrad.pkl": {
+      "atol": 0.08,
+      "input_shapes": {
+        "calib": [
+          1,
+          3
+        ],
+        "input_img": [
+          1,
+          1382400
+        ]
+      },
+      "onnx_sha256": "107163fb8f7846310db4e4b1a2354dd9cd19ef707647463225c8049c3b5c2af0",
+      "output_shapes": {
+        "outputs": [
+          1,
+          553
+        ]
+      },
+      "parked_reference": "mock",
+      "rtol": 0.06,
+      "sha256": "4fee69e4069c77a8e1cc41e1b39105c0de1e313cc9dfe02b8605c0137dee5329",
+      "tinygrad_cpu": {
+        "outputs": {
+          "elements": 553,
+          "max_abs_error": 0.17859554290771484,
+          "mismatched": 0
+        }
+      }
+    },
+    "driving_tinygrad.pkl": {
+      "atol": 0.08,
+      "input_shapes": {
+        "action_t": [
+          1,
+          2
+        ],
+        "desire": [
+          8
+        ],
+        "new_img": [
+          2,
+          6,
+          128,
+          256
+        ],
+        "state_desire_q": [
+          132,
+          1,
+          8
+        ],
+        "state_feat_q": [
+          128,
+          1,
+          512
+        ],
+        "state_img_q": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ],
+        "traffic_convention": [
+          1,
+          2
+        ]
+      },
+      "onnx_sha256": "586696c9557db8523c1bf47d21e6dcb6bfd7a6076eab39e550dbaa21cf80840c",
+      "output_shapes": {
+        "next_state_desire_q": [
+          132,
+          1,
+          8
+        ],
+        "next_state_feat_q": [
+          128,
+          1,
+          512
+        ],
+        "next_state_img_q": [
+          2,
+          5,
+          6,
+          128,
+          256
+        ],
+        "outputs": [
+          1,
+          2580
+        ]
+      },
+      "parked_reference": "mock",
+      "rtol": 0.06,
+      "sha256": "6345693ac91e1234e938b0527ba8c65e64a24dd47bf98528b962de95437020ab",
+      "tinygrad_cpu": {
+        "next_state_desire_q": {
+          "elements": 1056,
+          "max_abs_error": 0.0,
+          "mismatched": 0
+        },
+        "next_state_feat_q": {
+          "elements": 65536,
+          "max_abs_error": 0.10200905799865723,
+          "mismatched": 0
+        },
+        "next_state_img_q": {
+          "elements": 1966080,
+          "max_abs_error": 0.0,
+          "mismatched": 0
+        },
+        "outputs": {
+          "elements": 2580,
+          "max_abs_error": 4.298919677734375,
+          "mismatched": 62
+        }
+      }
+    },
+    "driving_warp_1344x760_tinygrad.pkl": {
+      "atol": 1,
+      "input_shapes": {
+        "M_inv": [
+          2,
+          3,
+          3
+        ],
+        "input_frame": [
+          2,
+          1622016
+        ]
+      },
+      "output_shape": [
+        2,
+        6,
+        128,
+        256
+      ],
+      "parked_reference": "tinygrad_cpu",
+      "sha256": "f6856c5215fd1c65bf1548b04ce559e5c292ec8fe1cc9ad8e2ecbcad749fc3db",
+      "tinygrad_cpu": {
+        "warp": {
+          "elements": 393216,
+          "max_abs_error": 0,
+          "mismatched": 0
+        }
+      }
+    },
+    "driving_warp_1928x1208_tinygrad.pkl": {
+      "atol": 1,
+      "input_shapes": {
+        "M_inv": [
+          2,
+          3,
+          3
+        ],
+        "input_frame": [
+          2,
+          3735552
+        ]
+      },
+      "output_shape": [
+        2,
+        6,
+        128,
+        256
+      ],
+      "parked_reference": "tinygrad_cpu",
+      "sha256": "f1553e8d5d69018f0e88ae236f50d86bfa00f367e58bc790b7ab0af20c8d4cfa",
+      "tinygrad_cpu": {
+        "warp": {
+          "elements": 393216,
+          "max_abs_error": 0,
+          "mismatched": 0
+        }
+      }
+    }
+  },
+  "host_target": "CPU:LLVM:arm64,cortex-a75,fp-armv8,sha2,lse,neon,crc,aes",
+  "interface": "MOCKIface",
+  "model_manager_runtime": {
+    "artifact": "driving_ch_driving_november_05_2026_tinygrad.pkl",
+    "check_frame_parity": true,
+    "modeld_v2": {
+      "1344x760": "warmup",
+      "1928x1208": "warmup"
+    },
+    "sha256": "24fa1b3e67b64a1531d564aeca672969e4fcb8c120866325ff6eb71a31bb7f20"
+  },
+  "stock_runtime": {
+    "1344x760": {
+      "dmonitoringmodeld": "loaded",
+      "modeld": "warmup and one frame"
+    },
+    "1928x1208": {
+      "dmonitoringmodeld": "loaded",
+      "modeld": "warmup and one frame"
+    }
+  }
+}
