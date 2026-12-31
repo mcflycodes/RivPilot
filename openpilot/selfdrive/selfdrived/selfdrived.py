@@ -2,11 +2,13 @@
 import os
 import time
 import threading
+from collections.abc import Iterable
 
 import openpilot.cereal.messaging as messaging
 
 from openpilot import jetlink_adapter
 from openpilot.cereal import log, custom
+from opendbc.car.rivian.values import SCROLL_PROFILE_UP_BUTTON, SCROLL_PROFILE_DOWN_BUTTON
 from opendbc.car.structs import car
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient
@@ -40,6 +42,9 @@ SIMULATION = "SIMULATION" in os.environ
 TESTING_CLOSET = "TESTING_CLOSET" in os.environ
 
 LONGITUDINAL_PERSONALITY_MAP = {v: k for k, v in log.LongitudinalPersonality.schema.enumerants.items()}
+PERSONALITY_SLOW_TO_FAST = (int(log.LongitudinalPersonality.relaxed), int(log.LongitudinalPersonality.standard),
+                            int(log.LongitudinalPersonality.aggressive))
+PERSONALITY_WRITE_HOLD = 1.0
 
 ThermalStatus = log.DeviceState.ThermalStatus
 State = log.SelfdriveState.OpenpilotState
@@ -54,6 +59,38 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 TurnDirection = custom.ModelDataV2SP.TurnDirection
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
+
+
+def step_personality_for_wheel(current_personality: int, direction: int) -> int:
+  """Move one profile faster for positive direction or slower for negative direction."""
+  if current_personality not in PERSONALITY_SLOW_TO_FAST or direction == 0:
+    return current_personality
+  index = PERSONALITY_SLOW_TO_FAST.index(current_personality) + (1 if direction > 0 else -1)
+  return PERSONALITY_SLOW_TO_FAST[max(0, min(len(PERSONALITY_SLOW_TO_FAST) - 1, index))]
+
+
+def apply_profile_scroll_events(current_personality: int, button_events: Iterable[car.CarState.ButtonEvent]) -> tuple[int, bool]:
+  personality = current_personality
+  for event in button_events:
+    if event.pressed:
+      continue
+    if event.type == SCROLL_PROFILE_UP_BUTTON:
+      personality = step_personality_for_wheel(personality, 1)
+    elif event.type == SCROLL_PROFILE_DOWN_BUTTON:
+      personality = step_personality_for_wheel(personality, -1)
+  return personality, personality != current_personality
+
+
+def resolve_thread_personality(stored: int, current: int, current_param: int, pending: int | None, elapsed: float,
+                               earlier_values: frozenset[int] = frozenset()) -> tuple[int, int, int | None]:
+  if pending is not None:
+    # A repeated value may still be from an earlier write. Wait out the hold unless the read uniquely confirms the latest write.
+    if elapsed < PERSONALITY_WRITE_HOLD and (stored != pending or stored in earlier_values):
+      return current, current_param, pending
+    return stored, stored, None
+  if stored != current_param:
+    return stored, stored, None
+  return current, current_param, None
 
 
 class SelfdriveD:
@@ -149,6 +186,9 @@ class SelfdriveD:
       max(log.LongitudinalPersonality.schema.enumerants.values()),
       self.params
     )
+    self._personality_lock = threading.Lock()
+    # Latest queued value, queue time and values an older read could still see.
+    self._personality_pending: tuple[int, float, frozenset[int]] | None = None
     self.recalibrating_seen = False
     self.startup_cruise_checked = False
     self.dm_lockout_set = False
@@ -539,14 +579,27 @@ class SelfdriveD:
     if CS.gearShifter == car.CarState.GearShifter.park and self.mads.enabled:
       self.events.remove(EventName.canBusMissing)
 
-    # Decrement personality on distance button press
-    if self.CP.openpilotLongitudinalControl:
-      if any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
-        self.personality = (self.personality - 1) % 3
-        self.params.put('LongitudinalPersonality', self.personality)
-        self.events.add(EventName.personalityChanged)
-
+    self.update_personality(CS)
     self.icbm.run(CS, self.sm['carControl'], self.sm['longitudinalPlanSP'], self.is_metric)
+
+  def update_personality(self, CS: car.CarState) -> None:
+    if not self.CP.openpilotLongitudinalControl or not CS.buttonEvents:
+      return
+    if self.CP.brand == "rivian":
+      with self._personality_lock:
+        personality, changed = apply_profile_scroll_events(self.personality, CS.buttonEvents)
+        if changed:
+          pending = self._personality_pending
+          earlier_values = frozenset((self._personality_param,)) if pending is None else pending[2] | {pending[0]}
+          self.params.put("LongitudinalPersonality", personality, block=False)
+          self.personality = personality
+          self._personality_pending = (personality, time.monotonic(), earlier_values)
+      if changed:
+        self.events.add(EventName.personalityChanged)
+    elif any(not be.pressed and be.type == ButtonType.gapAdjustCruise for be in CS.buttonEvents):
+      self.personality = (self.personality - 1) % 3
+      self.params.put('LongitudinalPersonality', self.personality)
+      self.events.add(EventName.personalityChanged)
 
   def data_sample(self):
     _car_state = messaging.recv_one(self.car_state_sock)
@@ -693,12 +746,29 @@ class SelfdriveD:
       self.is_metric = self.params.get_bool("IsMetric")
       self.is_ldw_enabled = self.params.get_bool("IsLdwEnabled")
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
-      personality = self.params.get("LongitudinalPersonality", return_default=True)
-      if personality != self._personality_param:
-        self.personality = self._personality_param = personality
+      if self.CP.brand == "rivian" and self.CP.openpilotLongitudinalControl:
+        self.sync_personality_param()
+      else:
+        personality = self.params.get("LongitudinalPersonality", return_default=True)
+        if personality != self._personality_param:
+          self.personality = self._personality_param = personality
 
       self.mads.read_params()
       time.sleep(0.1)
+
+  def sync_personality_param(self) -> None:
+    with self._personality_lock:
+      pending = self._personality_pending
+    stored = self.params.get("LongitudinalPersonality", return_default=True)
+    with self._personality_lock:
+      # The read can race a newer wheel input. Avoid holding the control loop lock across disk I/O.
+      if pending is not self._personality_pending:
+        return
+      value, since, earlier_values = (None, 0., frozenset()) if pending is None else pending
+      self.personality, self._personality_param, remaining = resolve_thread_personality(
+        stored, self.personality, self._personality_param, value, time.monotonic() - since, earlier_values)
+      if remaining is None:
+        self._personality_pending = None
 
   def run(self):
     e = threading.Event()
