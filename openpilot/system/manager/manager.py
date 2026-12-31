@@ -79,10 +79,11 @@ def manager_init() -> None:
 
   # set params
   serial = HARDWARE.get_serial()
+  display_branch = get_display_branch(build_metadata.channel)
   params.put("Version", build_metadata.openpilot.version, block=True)
   params.put("GitCommit", build_metadata.openpilot.git_commit, block=True)
   params.put("GitCommitDate", build_metadata.openpilot.git_commit_date, block=True)
-  params.put("GitBranch", get_display_branch(build_metadata.channel), block=True)
+  params.put("GitBranch", display_branch, block=True)
   params.put("GitRemote", build_metadata.openpilot.git_origin, block=True)
   params.put_bool("IsDevelopmentBranch", build_metadata.development_channel, block=True)
   params.put_bool("IsTestedBranch", build_metadata.tested_channel, block=True)
@@ -90,7 +91,7 @@ def manager_init() -> None:
   params.put_bool("IsReleaseSpBranch", build_metadata.release_sp_channel, block=True)
   params.put("HardwareSerial", serial, block=True)
   try:
-    put_installed_info(params, build_metadata)
+    put_installed_info(params, build_metadata, display_branch=display_branch)
   except Exception:
     cloudlog.exception("Could not describe the installed build")
 
