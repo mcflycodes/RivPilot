@@ -7,6 +7,7 @@ import pathlib
 import subprocess
 
 from openpilot.common.basedir import BASEDIR
+from openpilot.common.rivpilot_channels import LEGACY_PREBUILT_BRANCH
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.git import get_commit, get_origin, get_branch, get_short_branch, get_commit_date
 
@@ -37,6 +38,7 @@ SP_BRANCH_MIGRATIONS = {
   ("tizi", "release3-staging"): "release-tizi-staging",
   ("mici", "release3"): "release-mici",
   ("mici", "release3-staging"): "release-mici-staging",
+  ("mici", LEGACY_PREBUILT_BRANCH): "release",
 }
 
 BUILD_METADATA_FILENAME = "build.json"
@@ -52,6 +54,15 @@ def get_version(path: str = BASEDIR) -> str:
   with open(os.path.join(path, "openpilot", "sunnypilot", "common", "version.h")) as _versionf:
     version = _versionf.read().split('"')[1]
   return version
+
+
+def get_display_branch(channel: str, path: str = BASEDIR) -> str:
+  """Use the checked-out branch for Git installs and packaged metadata for archive installs."""
+  if (pathlib.Path(path) / ".git").exists():
+    branch = get_short_branch(path)
+    if branch and branch != "HEAD":
+      return branch
+  return channel
 
 
 def get_release_notes(path: str = BASEDIR) -> str:

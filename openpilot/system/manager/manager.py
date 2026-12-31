@@ -17,7 +17,7 @@ from openpilot.system.manager.process import ensure_running
 from openpilot.system.manager.process_config import managed_processes
 from openpilot.system.athena.registration import register, UNREGISTERED_DONGLE_ID
 from openpilot.common.swaglog import cloudlog, add_file_handler
-from openpilot.common.version import get_build_metadata
+from openpilot.common.version import get_build_metadata, get_display_branch
 from openpilot.common.software_info import put_installed_info
 from openpilot.common.hardware.hw import Paths
 
@@ -82,7 +82,7 @@ def manager_init() -> None:
   params.put("Version", build_metadata.openpilot.version, block=True)
   params.put("GitCommit", build_metadata.openpilot.git_commit, block=True)
   params.put("GitCommitDate", build_metadata.openpilot.git_commit_date, block=True)
-  params.put("GitBranch", build_metadata.channel, block=True)
+  params.put("GitBranch", get_display_branch(build_metadata.channel), block=True)
   params.put("GitRemote", build_metadata.openpilot.git_origin, block=True)
   params.put_bool("IsDevelopmentBranch", build_metadata.development_channel, block=True)
   params.put_bool("IsTestedBranch", build_metadata.tested_channel, block=True)

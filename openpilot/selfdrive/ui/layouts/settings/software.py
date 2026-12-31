@@ -1,6 +1,7 @@
 import subprocess
 import time
 import datetime
+from openpilot.common.rivpilot_channels import available_channels
 from openpilot.common.software_info import current_description
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.ui_state import ui_state
@@ -138,8 +139,9 @@ class SoftwareLayout(Widget):
       self._download_btn.action_item.set_enabled(not self._waiting_for_updater)
 
     # Update target branch button value
-    current_branch = ui_state.params.get("UpdaterTargetBranch") or ""
+    current_branch = ui_state.params.get("UpdaterTargetBranch") or ui_state.params.get("GitBranch") or ""
     self._branch_btn.action_item.set_value(current_branch)
+    self._branch_btn.action_item.set_enabled(ui_state.is_offroad())
 
     # Update install button
     self._install_btn.set_visible(ui_state.is_offroad() and update_available)
@@ -182,22 +184,18 @@ class SoftwareLayout(Widget):
     ui_state.params.put_bool("DoReboot", True, block=True)
 
   def _on_select_branch(self):
-    # Get available branches and order
-    current_git_branch = ui_state.params.get("GitBranch") or ""
-    branches_str = ui_state.params.get("UpdaterAvailableBranches") or ""
-    branches = [b for b in branches_str.split(",") if b]
-
-    for b in [current_git_branch, "devel-staging", "devel", "nightly", "nightly-dev", "master"]:
-      if b in branches:
-        branches.remove(b)
-        branches.insert(0, b)
-
-    current_target = ui_state.params.get("UpdaterTargetBranch") or ""
+    if not ui_state.is_offroad():
+      return
+    branches = available_channels(ui_state.params.get("UpdaterAvailableBranches"))
+    if not branches:
+      gui_app.push_widget(ConfirmDialog(tr("Failed to get available branches. Ensure you're connected to the internet and try again."), tr("OK")))
+      return
+    current_target = ui_state.params.get("UpdaterTargetBranch") or ui_state.params.get("GitBranch") or ""
 
     def handle_selection(result: DialogResult):
-      # Confirmed selection
-      if result == DialogResult.CONFIRM and self._branch_dialog is not None and self._branch_dialog.selection:
-        selection = self._branch_dialog.selection
+      selection = self._branch_dialog.selection if self._branch_dialog is not None else None
+      if (result == DialogResult.CONFIRM and ui_state.is_offroad() and
+          selection is not None and selection in available_channels(ui_state.params.get("UpdaterAvailableBranches"))):
         ui_state.params.put("UpdaterTargetBranch", selection, block=True)
         self._branch_btn.action_item.set_value(selection)
         self._download_btn.action_item.set_enabled(False)

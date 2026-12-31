@@ -5,20 +5,19 @@ it lived on a separate branch, `sp-1.0`. The old promotion flow of Builds 1 to 1
 devices tracked, is history: RivPilot 1.0 does not use it, and nothing described here changes `rivpilot`,
 `rivpilot-staging` or `rivpilot-builds`, or pushes to `main`.
 
-An official release is two things with the same content: a tag with a GitHub Release, which never changes, and a new
-commit on the [`rivpilot-1.0-prebuilt`](#the-rivpilot-10-prebuilt-branch) branch, which devices update from. Release
-candidates and development builds are GitHub prereleases only.
+A numbered build has an immutable tag and GitHub Release. [OTA channels](#ota-channels) receive the same verified
+files. Official builds advance both `release` and `dev`. Development builds and release candidates advance `dev`.
 
-## The owner approves every release
+## The owner approves official releases
 
-**Standing rule (Marty, 2026-12-29): Marty, the owner, must review and explicitly sign off on the exact first block of
-`CHANGELOG.md` and the exact rendered GitHub Release body before any release is published. For Build 17 that also covers
-the full rewritten `README.md`.**
+**Standing rule: Marty, the owner, must explicitly sign off on the exact first block of `CHANGELOG.md`, its rendered
+GitHub Release body and on-device notes, and any changed `README.md` before an official build is published.** Only the
+source commit in the GitHub body footer is filled in at publication. Changes to the approved text require new sign-off.
 
-Permission to merge pull requests, such as `agent-merges`, is not permission to publish. Until Marty has signed off on that
-release's exact texts, nobody creates its tag, creates or publishes a GitHub Release, runs the workflow with
-`publish_release=true`, or updates the `rivpilot-1.0-prebuilt` branch. If either text changes afterwards, it needs a new
-sign-off. Only an explicit instruction from Marty relaxes this rule.
+Permission to merge pull requests does not include permission to publish. Until Marty signs off, do not create the
+official build's tag or GitHub Release, dispatch its workflow with `publish_release=true`, or promote it to OTA.
+Development builds and release candidates do not need per-build owner sign-off. They still need reviewed, human-written
+notes that pass the same release-note checks.
 
 ## Release notes are written for people
 
@@ -92,11 +91,11 @@ AdventurePilot, BluePilot, EVPilot and ZoomPilot also ship `0`. Turning it on wh
 Before you start:
 
 1. The changes are merged to `main` and CI is green on that commit.
-2. Marty has signed off on the notes and the rendered release body, [as above](#the-owner-approves-every-release).
+2. For an official build, Marty has signed off on the [release text and any changed README](#the-owner-approves-official-releases).
 3. The first block of `CHANGELOG.md` is written for this build number. To check it and preview the page:
 
    ```sh
-   export PYTHONPATH=$PWD RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=17
+   export PYTHONPATH=$PWD RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=19
    python3 tools/rivpilot/release_notes.py validate-inputs
    python3 tools/rivpilot/release_notes.py render-github --changelog CHANGELOG.md --source-sha "$(git rev-parse HEAD)" --out notes.md
    ```
@@ -110,23 +109,23 @@ Build and publish in one run. A `release` is published only from `refs/heads/mai
 
 ```sh
 gh workflow run build-prebuilt-arm.yaml --repo mcflycodes/RivPilot --ref main \
-  -f release_kind=release -f build_number=17 -f publish_release=true
+  -f release_kind=release -f build_number=19 -f publish_release=true
 ```
 
 Other kinds:
 
 ```sh
-# release candidate and development build
+# development build, then release candidate
 gh workflow run build-prebuilt-arm.yaml --repo mcflycodes/RivPilot --ref main \
-  -f release_kind=rc -f build_number=17 -f stage_number=1 -f publish_release=true
+  -f release_kind=dev -f build_number=19 -f stage_number=1 -f publish_release=true
 gh workflow run build-prebuilt-arm.yaml --repo mcflycodes/RivPilot --ref main \
-  -f release_kind=dev -f build_number=17 -f stage_number=1 -f publish_release=true
+  -f release_kind=rc -f build_number=19 -f stage_number=1 -f publish_release=true
 # unnumbered trial artifact, never published
 gh workflow run build-prebuilt-arm.yaml --repo mcflycodes/RivPilot --ref main
 ```
 
 To look at the package first, leave out `publish_release`. The run then keeps it for 14 days as the artifact
-`rivpilot-1.0-build-17-<run-id>-<attempt>`. Publish that exact package as a maintainer, below, or dispatch again with
+`rivpilot-1.0-build-19-<run-id>-<attempt>`. Publish that exact package as a maintainer, below, or dispatch again with
 `publish_release=true`, which builds a new one.
 
 ### Prepare WireGuard updates
@@ -149,7 +148,8 @@ WireGuard only on a maintainer host or in the manual bump workflow.
 
 [publish-release.sh](../tools/rivpilot/publish-release.sh) does the publishing. Before it contacts GitHub, it checks that:
 
-- all six files are there, and `prebuilt.tar.gz.sha256` names `prebuilt.tar.gz` and nothing else, with its real digest;
+- all six files are there, and the checksum names exactly the archive with its real digest. New numbered builds use
+  `${TAG}.tar.gz` and `${TAG}.tar.gz.sha256`. The published Build 17 and 18 assets retain their original `prebuilt.tar.gz` names;
 - the archive unpacks and verifies against its manifest and receipt, and the receipt names this exact commit, and in the
   workflow this run;
 - the package has the stamp and the notes this checkout expects, and the notes pass the rule above.
@@ -213,42 +213,40 @@ maintainer whose `gh` login has the `workflow` scope publishes the same package.
 with the six files and repeats every check; `--help` lists its settings:
 
 ```sh
-gh run download RUN_ID --repo mcflycodes/RivPilot --name rivpilot-1.0-build-17-RUN_ID-ATTEMPT --dir candidate
-RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=17 tools/rivpilot/publish-release.sh candidate
-tools/rivpilot/promote-prebuilt-branch.sh rivpilot-1.0-build-17
+TAG=rivpilot-1.0-build-19
+gh run download RUN_ID --repo mcflycodes/RivPilot --name "$TAG-RUN_ID-ATTEMPT" --dir candidate
+RIVPILOT_RELEASE_KIND=release RIVPILOT_BUILD_NUMBER=19 tools/rivpilot/publish-release.sh candidate
+tools/rivpilot/promote-prebuilt-branch.sh "$TAG"
 ```
 
-The last line is needed because the workflow updates the branch only after its own publish job succeeds. For an `rc` or
-`dev` build, set `RIVPILOT_STAGE_NUMBER` too and leave the last line out.
+The last line advances the channels after a manual publish. For an `rc` or `dev` build, set the matching kind and
+`RIVPILOT_STAGE_NUMBER` when publishing and pass the exact prerelease tag to the promoter.
 
-## The `rivpilot-1.0-prebuilt` branch
+## OTA channels
 
-This branch holds the files of the latest official release, byte for byte as in `prebuilt.tar.gz`, with Git metadata
-around them. A comma four that has the branch cloned gets later releases through its built-in updater. The updater
-follows the branch that is checked out; the `channel` in `build.json` is only shown, so that file is the same in both
-places. How to install from the branch is in [INSTALLING.md](INSTALLING.md).
+- `release` carries approved official builds only. `dev` carries development builds, release candidates, and official
+  builds. Unnumbered trials stay workflow artifacts.
+- Both branches advance by ordinary commits. Within a build number, `dev1` precedes `dev2`, which precedes any RC,
+  and the official build comes last. A higher build number follows all stages of the lower number. Equal and older
+  builds are refused. Promote an official build before advancing `dev` to the next build number.
+- Each commit holds the same verified files as its archive. The Git checkout determines the displayed branch, and
+  installing or promoting an archive leaves its packaged `build.json` untouched.
 
-After an official release is public, the workflow's `promote-branch` job runs
-[promote-prebuilt-branch.sh](../tools/rivpilot/promote-prebuilt-branch.sh). It downloads the published files and verifies
-them again, checks that the tag points at the commit they were built from, commits them on top of the branch, exports
-that commit and runs the full package check on the export, and only then pushes.
+The serial promotion job runs after publication. It downloads and verifies the published assets, checks the source tag,
+and verifies each channel commit against the archive manifest. An official promotion pushes both refs atomically. A
+missing, divergent, or ahead-of-release channel can prevent promotion even after GitHub publication succeeds.
 
-- Only an approved `Build N` release goes on it, never an `rc`, `dev` or `trial` build.
-- Each release is one commit on top of the last. It is never force-pushed, and it only goes forward: an older build is
-  refused, because every device would follow it back. A bad release is fixed by the next build number.
-- Running it again for the release the branch already holds pushes nothing.
+To seed the channels, a maintainer can use an already published, approved official release. Create missing channels
+explicitly with `tools/rivpilot/promote-prebuilt-branch.sh "$TAG" --allow-create`. Existing tips must still advance.
+For the migration from `rivpilot-1.0-prebuilt`, first promote the rollout build to `release`, then mirror that same
+official build once with `tools/rivpilot/promote-prebuilt-branch.sh "$TAG" --branch rivpilot-1.0-prebuilt`. A comma four
+on the old branch needs that build before its updater knows to target `release`. Keep the legacy ref available for
+devices that have yet to migrate.
 
-If the release is public but the branch was not updated, re-run the failed job, or run it from a Linux machine:
-
-```sh
-tools/rivpilot/promote-prebuilt-branch.sh rivpilot-1.0-build-17
-```
-
-It downloads the release's files itself; `--artifact-dir DIR` uses a folder that already has all six, if they match the
-release. It pushes with `GH_TOKEN` if that is set, otherwise with the credentials Git is set up with (`gh auth setup-git`).
-Pushing needs write access to the repository. As of 2026-12-30 no ruleset covers this branch, so nothing blocks the
-workflow's token, but nothing protects the branch from deletion or a force-push either. A rule against both would not
-get in the way of this script.
+A maintainer can rerun a failed promotion or run the script directly with the published tag. Use `--artifact-dir DIR`
+to supply locally downloaded copies of all six assets. The promoter uses `GH_TOKEN` when set and Git credentials
+otherwise. Use `--branch release` or `--branch dev` only for deliberate single-channel recovery after verifying both
+remote tips. An already promoted build is refused without a push.
 
 ## Installing
 
@@ -256,7 +254,7 @@ get in the way of this script.
 with a backup and a way back. Releases need AGNOS `20.8-sunnypilot.1`;
 [RIVPILOT_1_0_TRIAL.md](RIVPILOT_1_0_TRIAL.md#os-and-updates) covers the OS and the panda firmware.
 
-A package unpacked from `prebuilt.tar.gz` has no Git metadata, so it never updates itself: the updater's first Git
+A package unpacked from a release archive has no Git metadata, so it never updates itself: the updater's first Git
 command fails and it installs nothing, even with updates allowed. Clone the branch to get updates.
 
 ## Checking Builds 15 and 16

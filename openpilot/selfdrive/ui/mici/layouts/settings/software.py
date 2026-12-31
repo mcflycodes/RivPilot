@@ -4,6 +4,7 @@ import raylib_nb as rl
 from enum import IntEnum
 from collections.abc import Callable
 
+from openpilot.common.rivpilot_channels import available_channels, show_target_branch
 from openpilot.common.software_info import current_description
 from openpilot.common.time_helpers import system_time_valid
 from openpilot.selfdrive.ui.mici.layouts.settings.device.device_layout import EngagedConfirmationButton
@@ -222,20 +223,11 @@ class InstallUpdateButton(BigButton):
 
 
 class BranchSelectPage(NavScroller):
-  def __init__(self, on_select: Callable[[str], None]):
+  def __init__(self, branches: list[str], on_select: Callable[[str], None]):
     super().__init__()
 
     params = ui_state.params
-    current_git_branch = params.get("GitBranch") or ""
-    branches_str = params.get("UpdaterAvailableBranches") or ""
-    branches = [b for b in branches_str.split(",") if b]
-
-    for b in [current_git_branch, "devel-staging", "devel", "nightly", "nightly-dev", "master"]:
-      if b in branches:
-        branches.remove(b)
-        branches.insert(0, b)
-
-    current_target = params.get("UpdaterTargetBranch") or ""
+    current_target = params.get("UpdaterTargetBranch") or params.get("GitBranch") or ""
     check_icon = gui_app.texture("icons_mici/settings/device/up_to_date.png", 64, 64)
 
     buttons = []
@@ -252,23 +244,28 @@ class TargetBranchButton(BigButton):
                      description="Select the software branch to download on the next update check.")
     self._check_update_btn = check_update_btn
     self.set_click_callback(self._on_click)
-    self.set_visible(not ui_state.params.get_bool("IsTestedBranch"))
+    self.set_visible(lambda: show_target_branch(ui_state.params.get("GitBranch"), ui_state.params.get_bool("IsTestedBranch")))
     self.set_enabled(lambda: ui_state.is_offroad())
 
   def _update_state(self):
     super()._update_state()
 
-    target = ui_state.params.get("UpdaterTargetBranch") or ""
+    target = ui_state.params.get("UpdaterTargetBranch") or ui_state.params.get("GitBranch") or ""
     if self.get_value() != target:
       self.set_value(target)
 
   def _on_click(self):
-    if not ui_state.params.get("UpdaterAvailableBranches"):
+    if not ui_state.is_offroad():
+      return
+    branches = available_channels(ui_state.params.get("UpdaterAvailableBranches"))
+    if not branches:
       gui_app.push_widget(BigDialog("", tr("Failed to get available branches. Ensure you're connected to the internet and try again.")))
       return
-    gui_app.push_widget(BranchSelectPage(self._on_select))
+    gui_app.push_widget(BranchSelectPage(branches, self._on_select))
 
   def _on_select(self, branch: str):
+    if not ui_state.is_offroad() or branch not in available_channels(ui_state.params.get("UpdaterAvailableBranches")):
+      return
     ui_state.params.put("UpdaterTargetBranch", branch, block=True)
     self.set_value(branch)
     self._check_update_btn.check_for_update()
