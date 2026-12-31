@@ -1,11 +1,11 @@
 RivPilot 1.0 Build 19
 =====================
-* On Rivians using RivPilot speed control, roll the right steering-wheel scroll wheel up for a faster driving profile or down for a slower one. Each notch moves one step between Relaxed, Standard, and Aggressive. The wheel no longer skips steps or wraps to the other end. You'll see the Driving Personality banner when the profile changes, and your choice is saved.
-* A signaled lane change on Rivian now takes a slightly gentler steering-wheel nudge. Hold the nudge briefly so a quick bump won't start a lane change. You still need the turn signal, and blind-spot detection still blocks the move.
+* On Rivians using RivPilot speed control, roll the right steering-wheel scroll wheel up for a faster driving profile or down for a slower one. Each notch moves one step between Relaxed, Standard, and Aggressive. The wheel no longer skips steps or wraps to the other end. The new profile's name appears briefly on screen, and your choice is saved.
+* A signaled lane change on Rivian now takes a steering-wheel nudge about 20% lighter than in Build 18, with about the same brief press. You still need the turn signal, and blind-spot detection still blocks the move.
 * Fixed the brief "Lane Change Unavailable: Road Edge" warning and chime that could appear during a nudge lane change or just after it finished with the turn signal still on. You'll still get that warning when a road edge blocks an automatic lane change before it starts. The blind-spot warning still takes priority.
 * With Rivian stalk engagement on, adding steering with the stalk while cruise is already running now plays the normal engagement chime. If you turn steering off and quickly back on, the engagement chime finishes without an extra turn-off sound.
 * The `release` update channel carries official builds only. The `dev` channel carries development builds, release candidates, and official builds.
-* On a branch install, choose between the available `release` and `dev` channels under Settings, Software, Target Branch while parked. Software settings show the branch you are actually running. On comma four, installs on the older `rivpilot-1.0-prebuilt` branch target `release` once they receive the migration build.
+* On a branch install, choose between the available `release` and `dev` channels under Settings, Software, Target Branch while parked. Software settings show the branch you are actually running. On comma four, installs still on the older `rivpilot-1.0-prebuilt` branch follow `release` for later updates once Build 19 is installed.
 * Blendful and automatic updates are on by default. JetLink is off by default. Rivian stalk engagement stays on by default on supported setups. Your saved choices carry over from Build 18.
 * Camera speed limit handling is unchanged from Build 18. Normal updates keep custom files and scripts on persistent storage outside the openpilot software folder.
 

@@ -150,9 +150,9 @@ For built-in updates, install the `release` branch on-screen or over SSH. You ca
 
 ### Install release with comma's on-screen installer
 
-Use this for a fresh install on comma four with AGNOS `20.8-sunnypilot.1` and a [supported Gen 1 Rivian harness](#vehicle-and-harness-compatibility). If you're already on the `release` branch, update through **Settings → Software**. Build 11 devices on AGNOS `20.6` need a supported OS upgrade first.
+Use this for a fresh install on comma four with AGNOS `20.8-sunnypilot.1` and a [supported Gen 1 Rivian harness](#vehicle-and-harness-compatibility). If you're already on the `release` branch, update through **Settings → Software**. Build 11 devices on AGNOS `20.6` need a supported OS upgrade first. On any other OS version, RivPilot starts its own OS update at first boot, which this guide doesn't cover.
 
-The installer replaces the openpilot software folder. Back up custom files and scripts off-device and record your settings and SSH key setup. On an existing RivPilot install, **Settings → Software → uninstall RivPilot** opens the factory-reset flow. If you see **factory reset**, choose **cancel** to keep your data. To move an existing archive install to `release` while keeping your data, use the [SSH branch install](#option-1--release-branch-install-supports-automatic-updates).
+**Already running RivPilot? Don't use Settings → Software → uninstall RivPilot to switch to `release`.** It restarts the device into a factory reset, and confirming **reset & erase** deletes everything stored on it, including settings, SSH keys, custom files and saved drives. If you reach **factory reset** by mistake, choose **cancel**. To move to `release` and keep your data, use the [SSH branch install](#option-1--release-branch-install-supports-automatic-updates).
 
 1. With the truck parked and offroad, keep the device on stable power and have Wi-Fi ready. On the setup screen, use **slide to install custom software**.
 2. Read the warning, tap **next**, connect to Wi-Fi, and tap **choose software**. In **custom software URL...**, enter `mcflycodes/release` or [https://installer.comma.ai/mcflycodes/release](https://installer.comma.ai/mcflycodes/release). Both install the official `release` branch from RivPilot.
