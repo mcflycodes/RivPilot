@@ -40,6 +40,7 @@ class DesireHelper:
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
   def road_edge_lane_change_blocks(self, left_edge: bool, right_edge: bool) -> tuple[bool, bool]:
+    # The published edge-block fields drive the selfdrived warning. Control uses the raw RELC edges passed to update().
     show_edge_block = (self.alc.lane_change_set_timer not in (AutoLaneChangeMode.OFF, AutoLaneChangeMode.NUDGE) and
                        self.lane_change_state == LaneChangeState.preLaneChange and
                        not self._lc_started_this_blinker and not self._lc_torque_applied_now)
@@ -51,7 +52,6 @@ class DesireHelper:
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
-    self._lc_torque_applied_now = False
 
     # only count steering presses that start after engaging
     self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
@@ -81,8 +81,6 @@ class DesireHelper:
                          ((carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
                           (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right))
 
-        self._lc_torque_applied_now = torque_applied
-
         blindspot_detected = ((carstate.leftBlindspot and self.lane_change_direction == LaneChangeDirection.left) or
                               (carstate.rightBlindspot and self.lane_change_direction == LaneChangeDirection.right))
 
@@ -110,6 +108,12 @@ class DesireHelper:
           else:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
+
+    # Use the final direction so a nudge can suppress the warning on the frame preLaneChange is entered.
+    self._lc_torque_applied_now = self.steering_pressed and (
+      (carstate.steeringTorque > 0 and self.lane_change_direction == LaneChangeDirection.left) or
+      (carstate.steeringTorque < 0 and self.lane_change_direction == LaneChangeDirection.right)
+    )
 
     # The turn signal can stay on after the lane change returns to preLaneChange.
     if not one_blinker or not lateral_active:
