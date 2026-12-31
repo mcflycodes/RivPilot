@@ -116,9 +116,11 @@ class ModularAssistiveDrivingSystem:
     self.events_sp.add(new_event)
 
   def update_rivian_alerts(self, alerts, clear_types):
-    # An earlier silent resume may already have an alert entry and win a tie.
     if self.rivian_angle and self.staged_stalk and any(alert.alert_type == "lkasEnable/enable" for alert in alerts):
+      # Defend against a manual engagement overlapping an otherwise separate silent resume.
       alerts[:] = [alert for alert in alerts if alert.alert_type != "silentLkasEnable/enable"]
+      # Expire the steering-off alert so it cannot return after the engagement alert ends.
+      clear_types.add(ET.USER_DISABLE)
 
     # Keep the native manual-speed warning and cancel chime together. End it immediately
     # when steering pauses, disengages, or ACC returns. EventsSP shares alert instances.

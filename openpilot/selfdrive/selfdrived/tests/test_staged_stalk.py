@@ -27,7 +27,7 @@ from openpilot.selfdrive.selfdrived.events import ET, Events
 from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.tests.test_mads_ext import Rig, Samples
-from openpilot.selfdrive.ui.soundd import sound_list
+from openpilot.selfdrive.ui.soundd import SAMPLE_RATE, Soundd, sound_list
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience
 from openpilot.sunnypilot.mads.mads import EventName as E, EventNameSP as SP, ModularAssistiveDrivingSystem, State
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
@@ -663,6 +663,7 @@ class TestStagedStalk(unittest.TestCase):
       r.step()
     self.assertEqual(r.mode(), (True, False))
 
+    # Force an overlap that the normal manual and paused-resume paths do not emit.
     r.events_sp.add(SP.silentLkasEnable, static=True)
     r.step(4)
     self.assertEqual(r.mode(), (True, True))
@@ -670,6 +671,81 @@ class TestStagedStalk(unittest.TestCase):
     self.assertTrue(r.events_sp.has(SP.lkasEnable))
     self.assertEqual(r.AM.current_alert.alert_type, "lkasEnable/enable")
     self.assertEqual(r.alert_sounds[-1], AudibleAlert.engage)
+
+  def test_quick_steering_reengagement_finishes_chime_without_disengage(self):
+    samples_per_frame = round(SAMPLE_RATE * DT_CTRL)
+    for gap_seconds in (0.2, 0.5, 0.7):
+      with self.subTest(gap_seconds=gap_seconds):
+        r = StagedRig()
+        sound = Soundd()
+        sound.enabled = False  # Quiet Mode is off.
+        r.start(3)
+        self.assertEqual(r.mode(), (True, True))
+
+        r.step(3)
+        r.step()  # Release the first detent to turn steering off while keeping cruise.
+        self.assertEqual(r.mode(), (True, False))
+        off_alert = r.AM.current_alert
+        self.assertEqual(off_alert.alert_type, "manualSteeringRequired/userDisable")
+        self.assertEqual(off_alert.audible_alert, AudibleAlert.disengage)
+
+        for frame in range(round(gap_seconds / DT_CTRL)):
+          if frame:
+            r.step()
+          sound.update_alert(r.AM.current_alert.audible_alert)
+          sound.get_sound_data(samples_per_frame)
+        self.assertEqual(r.mode(), (True, False))
+        self.assertEqual(sound.current_alert, AudibleAlert.disengage)
+
+        played = []
+        false_disengage = []
+        stale_off_text = []
+        for frame in range(round(2.0 / DT_CTRL)):
+          r.step(4 if frame == 0 else 0)
+          self.assertEqual(r.mode(), (True, True))
+          self.assertFalse(r.events_sp.has(SP.manualSteeringRequired))
+          alert = r.AM.current_alert
+          sound.update_alert(alert.audible_alert)
+          if frame == 0:
+            self.assertEqual(alert.audible_alert, AudibleAlert.engage)
+            self.assertEqual(sound.current_alert, AudibleAlert.engage)
+            self.assertEqual(sound.current_sound_frame, 0)
+            self.assertEqual(sound_list[sound.current_alert][0], "engage.wav")
+          sound.get_sound_data(samples_per_frame)
+          played.append((sound.current_alert, sound.current_sound_frame))
+          if alert.audible_alert == AudibleAlert.disengage or sound.current_alert == AudibleAlert.disengage:
+            false_disengage.append((frame, alert.audible_alert == AudibleAlert.disengage, sound.current_alert == AudibleAlert.disengage))
+          if alert.alert_type == off_alert.alert_type or alert.alert_text_1 == off_alert.alert_text_1:
+            stale_off_text.append(frame)
+
+        self.assertEqual(false_disengage[:3], [], "(frame, selected disengage, played disengage)")
+        self.assertFalse(stale_off_text)
+        engage_length = len(sound.loaded_sounds[AudibleAlert.engage])
+        expected_playback = [(AudibleAlert.engage, min(samples, engage_length))
+                             for samples in range(samples_per_frame, engage_length + samples_per_frame, samples_per_frame)]
+        self.assertEqual(played[:len(expected_playback)], expected_playback)
+        self.assertEqual(played[len(expected_playback)], (AudibleAlert.none, 0))
+
+  def test_reengagement_clears_existing_user_disable_alert(self):
+    r = StagedRig()
+    r.start(2)
+    r.events_sp.add(SP.manualSteeringRequired)
+    r.AM.add_many(r.sm.frame, r.events_sp.create_alerts([ET.USER_DISABLE]))
+    r.AM.process_alerts(r.sm.frame, set())
+    off_entry = r.AM.alerts["manualSteeringRequired/userDisable"]
+    self.assertEqual(r.AM.current_alert.event_type, ET.USER_DISABLE)
+
+    r.events_sp.clear()
+    r.events_sp.add(SP.lkasEnable)
+    r.state_machine.current_alert_types = [ET.ENABLE]
+    r.sm.frame += 10
+    self.assertTrue(off_entry.active(r.sm.frame))
+    update_test_alerts(r, r.CS_prev, r.AM)
+    self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.engage)
+    self.assertFalse(off_entry.active(r.sm.frame))
+
+    r.AM.process_alerts(r.sm.frame + r.AM.current_alert.duration + 1, set())
+    self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.none)
 
   def test_silent_steering_resume_does_not_chime(self):
     r = StagedRig(brake_mode=1)
