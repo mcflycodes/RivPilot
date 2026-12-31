@@ -459,3 +459,168 @@ class TestRoadEdgeLaneChangeWarningSignal(OpenpilotTestCase):
       assert observed.desire == control.desire
       assert observed.alc.lane_change_blocked == control.alc.lane_change_blocked
       assert observed.alc.auto_lane_change_allowed == control.alc.auto_lane_change_allowed
+
+
+class TestLaneChangeNudgeTorqueThreshold(OpenpilotTestCase):
+  @staticmethod
+  def make_helper(brand: str = "rivian", mode: int = AutoLaneChangeMode.NUDGE) -> DesireHelper:
+    params = Params()
+    params.put("CarParams", structs.CarParams(brand=brand).to_bytes(), block=True)
+    return TestRoadEdgeLaneChangeWarningSignal.make_helper(mode)
+
+  @parameterized.expand([(True,), (False,)])
+  def test_light_nudge_starts_within_two_model_frames(self, left: bool):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=left, rightBlinker=not left,
+                          steeringPressed=False, steeringTorque=0.85 if left else -0.85)
+    assert dh.alc.lane_change_set_timer == AutoLaneChangeMode.NUDGE
+    dh.update(cs, True, 1.0)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    dh.update(cs, True, 1.0)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.laneChangeStarting)
+    assert dh.desire == (log.Desire.laneChangeLeft if left else log.Desire.laneChangeRight)
+    assert not dh.steering_pressed
+
+  @parameterized.expand(list(product((True, False), (0.6, -0.85))))
+  def test_light_touch_or_opposite_torque_does_not_start(self, left: bool, signed_torque: float):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=left, rightBlinker=not left,
+                          steeringPressed=False, steeringTorque=signed_torque if left else -signed_torque)
+    for _ in range(20):
+      dh.update(cs, True, 1.0)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+      assert dh.desire == log.Desire.none
+
+  def test_strong_torque_without_blinker_does_not_start(self):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, steeringPressed=False, steeringTorque=1.5)
+    for _ in range(10):
+      dh.update(cs, True, 1.0)
+      assert dh.lane_change_state == LaneChangeState.off
+      assert dh.desire == log.Desire.none
+
+  def test_warning_and_nudge_share_model_rate_hysteresis(self):
+    dh = self.make_helper(mode=AutoLaneChangeMode.HALF_SECOND)
+    # Keep the lane change pending so each update exposes the warning decision.
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True, leftBlindspot=True, steeringPressed=False)
+    samples = (
+      (0.85, False, True),  # One sample does not latch.
+      (0.6, False, True),
+      (0.85, False, True),
+      (0.85, True, False),
+      (0.6, True, True),  # The latch survives one dip, but current torque cannot request a nudge.
+      (0.6, False, True),
+    )
+    for torque, latched, warns in samples:
+      cs.steeringTorque = torque
+      dh.update(cs, True, 1.0, True, False)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+      assert dh._lc_nudge_pressed == latched
+      self.assertEqual(dh.road_edge_lane_change_blocks(True, False), (warns, False))
+
+    cs.leftBlindspot = False
+    cs.steeringTorque = 0.85
+    dh.update(cs, True, 1.0, True, False)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    dh.update(cs, True, 1.0, True, False)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
+
+  def test_held_torque_at_engagement_requires_release_and_repress(self):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True, steeringPressed=False, steeringTorque=0.85)
+    for _ in range(5):
+      dh.update(cs, False, 1.0)
+      assert dh.lane_change_state == LaneChangeState.off
+    dh.update(cs, True, 1.0)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+
+    # Isolated dips immediately after engagement do not release the held press.
+    for torque in (0.75, 0.85, 0.85, 0.75, 0.85, 0.85):
+      cs.steeringTorque = torque
+      dh.update(cs, True, 1.0)
+      self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+
+    cs.steeringTorque = 0.75
+    for _ in range(2):
+      dh.update(cs, True, 1.0)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+    cs.steeringTorque = 0.85
+    dh.update(cs, True, 1.0)
+    assert dh.lane_change_state == LaneChangeState.preLaneChange
+    dh.update(cs, True, 1.0)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.laneChangeStarting)
+
+  @parameterized.expand(list(product((True, False), (0.85, 1.5, 3.0))))
+  def test_single_model_sample_spike_does_not_start(self, left: bool, torque: float):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=left, rightBlinker=not left, steeringPressed=False)
+    dh.update(cs, True, 1.0)
+    for value in (torque if left else -torque, *([0.0] * 10)):
+      cs.steeringTorque = value
+      dh.update(cs, True, 1.0)
+      self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+      assert dh.desire == log.Desire.none
+
+  @parameterized.expand(list(product((1, 3, 5), range(5))))
+  def test_short_physical_pulse_does_not_start_at_any_phase(self, pulse_ticks: int, phase: int):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True, steeringPressed=False)
+    dh.update(cs, True, 1.0)
+    # card updates at 100 Hz. Modeld takes one sample every five card ticks.
+    card_tick = 0.01
+    model_ticks = round(DT_MDL / card_tick)
+    pulse_start = model_ticks
+    for tick in range(50):
+      cs.steeringTorque = 3.0 if pulse_start <= tick < pulse_start + pulse_ticks else 0.0
+      if tick % model_ticks == phase:
+        dh.update(cs, True, 1.0)
+        self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+        assert dh.desire == log.Desire.none
+
+  @parameterized.expand([(phase,) for phase in range(5)])
+  def test_sustained_light_press_starts_on_second_sample(self, phase: int):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True, steeringPressed=False)
+    dh.update(cs, True, 1.0)
+    model_ticks = round(DT_MDL / 0.01)
+    press_start = model_ticks
+    high_samples = 0
+    start_delay_ticks = None
+    for tick in range(20):
+      cs.steeringTorque = 0.85 if tick >= press_start else 0.0
+      if tick % model_ticks == phase:
+        high_samples += int(tick >= press_start)
+        dh.update(cs, True, 1.0)
+        if dh.lane_change_state == LaneChangeState.laneChangeStarting:
+          start_delay_ticks = tick - press_start
+          break
+    self.assertEqual(high_samples, 2)
+    self.assertEqual(start_delay_ticks, model_ticks + phase)
+
+  @parameterized.expand([(0.3,), (0.85,)])
+  def test_opposite_torque_does_not_carry_into_new_direction(self, rebound: float):
+    dh = self.make_helper()
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, leftBlinker=True, steeringPressed=False, steeringTorque=-0.85)
+    for _ in range(3):
+      dh.update(cs, True, 1.0)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+    assert dh._lc_nudge_pressed
+
+    cs.steeringTorque = rebound
+    dh.update(cs, True, 1.0)
+    self.assertEqual(dh.lane_change_state, LaneChangeState.preLaneChange)
+    assert dh.desire == log.Desire.none
+    dh.update(cs, True, 1.0)
+    expected = LaneChangeState.laneChangeStarting if rebound == 0.85 else LaneChangeState.preLaneChange
+    self.assertEqual(dh.lane_change_state, expected)
+
+  def test_other_brands_keep_the_global_steering_pressed_gate(self):
+    dh = self.make_helper(brand="toyota")
+    cs = structs.CarState(vEgo=65 * CV.MPH_TO_MS, rightBlinker=True, steeringPressed=False, steeringTorque=-1.5)
+    for _ in range(10):
+      dh.update(cs, True, 1.0)
+      assert dh.lane_change_state == LaneChangeState.preLaneChange
+
+    cs.steeringPressed = True
+    dh.update(cs, True, 1.0)
+    assert dh.lane_change_state == LaneChangeState.laneChangeStarting
