@@ -1,7 +1,7 @@
 name: Build Prebuilt (ARM)
 
 # RivPilot 1.0 comma four builds: an unnumbered trial artifact, or a numbered dev, rc or release build that can also be
-# published as a GitHub Release. An official release then also goes on the rivpilot-1.0-prebuilt branch. See docs/RELEASING.md and docs/RIVPILOT_1_0_TRIAL.md.
+# published as a GitHub Release and promoted to the appropriate OTA channels. See docs/RELEASING.md.
 on:
   workflow_dispatch:
     inputs:
@@ -26,7 +26,7 @@ on:
         default: ''
         type: string
       publish_release:
-        description: "Publish a GitHub Release from the verified artifact; a release also updates rivpilot-1.0-prebuilt. release must run from main. Never for trial."
+        description: "Publish a verified build and update its OTA channels. Official releases must run from main. Never for trial."
         required: false
         default: false
         type: boolean
@@ -118,24 +118,24 @@ jobs:
         RIVPILOT_STAGE_NUMBER: ${{ needs.build.outputs.stage_number }}
       run: tools/rivpilot/publish-release.sh "$RUNNER_TEMP/publish-in"
 
-  # Official releases only: devices that cloned this branch update from it.
+  # Serialize promotion across both channels so a stable build can advance both together.
   promote-branch:
-    name: Update rivpilot-1.0-prebuilt
+    name: Update OTA channels
     needs: publish
-    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind == 'release' && needs.publish.result == 'success' }}
+    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: write
     concurrency:
-      group: rivpilot-1.0-prebuilt-promote
+      group: rivpilot-channel-promote
       cancel-in-progress: false
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       with:
         submodules: false
         persist-credentials: false
-    - name: Put the published release on the branch
+    - name: Promote the published build
       env:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ needs.publish.outputs.tag }}

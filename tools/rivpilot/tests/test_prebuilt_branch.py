@@ -13,10 +13,13 @@ from unittest.mock import patch
 
 import yaml
 
+from openpilot.common.rivpilot_channels import LEGACY_PREBUILT_BRANCH
+
 from tools.rivpilot import prebuilt_branch, publish_github, trial_manifest
 from tools.rivpilot.prebuilt_branch import BRANCH, Repository, promote
 from tools.rivpilot.publish_github import GitHubError
-from tools.rivpilot.release_notes import ASSETS, ROOT, build_stamp, parse_inputs, release_tag
+from tools.rivpilot.release_assets import archive_names, asset_names
+from tools.rivpilot.release_notes import ROOT, build_stamp, parse_inputs, release_tag
 from tools.rivpilot.tests.fake_github import FakeGitHub
 from tools.rivpilot.tests.package import NOTES, PackageTestCase, git
 
@@ -53,24 +56,26 @@ class TestPromote(PackageTestCase):
     artifact = self.artifact(self.package, kind, number, stage, add=add)
     stamp = (self.package / 'tree/RIVPILOT_BUILD').read_text().strip()
     self.sha = json.loads((artifact / 'receipt.json').read_text())['source_sha']
-    self.github.add_release(f'rivpilot-{stamp}', trial_manifest.format_version(stamp), self.sha, '', draft=False, prerelease=kind != 'release',
-                            files=[artifact / name for name in ASSETS])
-    return f'rivpilot-{stamp}'
+    tag = f'rivpilot-{stamp}'
+    self.github.add_release(tag, trial_manifest.format_version(stamp), self.sha, '', draft=False, prerelease=kind != 'release',
+                            files=[artifact / name for name in asset_names(tag)])
+    return tag
 
-  def promote(self, tag, directory=None, remote=None):
+  def promote(self, tag, directory=None, remote=None, *, branch=BRANCH, allow_create=True):
     output = io.StringIO()
     with redirect_stdout(output):
-      promote(tag, remote or str(self.remote), directory)
+      promote(tag, remote or str(self.remote), directory, branch=branch, allow_create=allow_create)
     return output.getvalue()
 
-  def head(self):
-    return subprocess.run(['git', 'rev-parse', '-q', '--verify', REF], cwd=self.remote, capture_output=True, text=True, check=False).stdout.strip()
+  def head(self, branch=BRANCH):
+    return subprocess.run(['git', 'rev-parse', '-q', '--verify', f'refs/heads/{branch}'], cwd=self.remote, capture_output=True, text=True,
+                          check=False, timeout=30).stdout.strip()
 
   def refused(self, message, tag, error=ValueError, **kwargs):
-    before = self.head()
+    before = [self.head(branch) for branch in prebuilt_branch.PROMOTION_BRANCHES]
     with self.assertRaisesRegex(error, message):
       self.promote(tag, **kwargs)
-    self.assertEqual(self.head(), before)
+    self.assertEqual([self.head(branch) for branch in prebuilt_branch.PROMOTION_BRANCHES], before)
 
   def test_a_clone_is_the_package(self):
     for url in (str(self.remote), f'file://{self.remote}'):
@@ -116,10 +121,8 @@ class TestPromote(PackageTestCase):
   def test_a_second_run_pushes_nothing(self):
     tag = self.release()
     self.promote(tag)
-    before = self.head()
-    self.assertIn('Branch already matches this release', self.promote(tag))
-    self.assertIn('Branch already matches this release', self.promote(tag, self.package / 'output'))
-    self.assertEqual(self.head(), before)
+    self.refused('is not newer', tag)
+    self.refused('is not newer', tag, directory=self.package / 'output')
 
   def test_the_branch_never_goes_back(self):
     old, new = self.release('17'), self.release('18')
@@ -137,23 +140,27 @@ class TestPromote(PackageTestCase):
         prebuilt_branch.version_order(stamp)
 
   def test_only_official_releases(self):
-    self.refused('only an official release', self.release(kind='rc', stage='1'))
-    self.refused('only an official release', self.release(kind='dev', stage='1'))
+    self.refused('cannot go on release', self.release(kind='rc', stage='1'))
+    self.refused('cannot go on release', self.release(kind='dev', stage='1'))
     for tag in ('rivpilot-1.0-trial-123-2', 'rivpilot-1.0-build-0', 'rivpilot-1.0-build-17\n', 'rivpilot-1x0-build-17', '--help', ''):
-      self.refused('only an official release', tag)
+      self.refused('not a numbered RivPilot', tag)
     tag = self.release()
     for kind in ('rc', 'dev', 'trial'):
       with patch.dict(os.environ, {'RIVPILOT_RELEASE_KIND': kind}):
-        self.refused('only an official release', tag)
+        self.refused('does not match the requested release kind', tag)
     # the package decides too, not just the tag
     for change in ({'prerelease': True}, {'name': 'RivPilot 1.0 Build 17 RC1'}):
       with patch.dict(self.github.by_tag(tag), change):
-        self.refused('not a published official release', tag)
+        self.refused('not a matching published GitHub Release', tag)
     with patch.dict(self.github.by_tag(tag), draft=True):
       self.refused('404', tag, GitHubError)
     candidate = self.release('17', 'rc', '2')
-    self.github.by_tag(tag)['assets'] = self.github.by_tag(candidate)['assets']
-    self.refused('the package is 1.0-build-17-rc2', tag)
+    directory = self.package / 'output'
+    candidate_archive, candidate_checksum = archive_names(candidate)
+    archive, checksum = archive_names(tag)
+    (directory / candidate_archive).rename(directory / archive)
+    (directory / checksum).write_text((directory / candidate_checksum).read_text().replace(candidate_archive, archive))
+    self.refused('the package is 1.0-build-17-rc2', tag, directory=directory)
 
   def test_files_must_be_the_published_ones(self):
     tag = self.release()
@@ -202,11 +209,11 @@ class TestPromote(PackageTestCase):
     git(other, *(['clone', '-q', '--branch', BRANCH, str(self.remote), '.'] if exists else ['init', '-q']))
     git(other, 'commit', '-q', '--allow-empty', '-m', 'someone else')
 
-    def read(repository):
+    def read(repository, branch=BRANCH):
       calls.append(1)
       if len(calls) == at:
         git(other, 'push', '-q', str(self.remote), f'HEAD:{REF}')
-      return head(repository)
+      return head(repository, branch)
 
     self.enterContext(patch.object(Repository, 'head', read))
     return git(other, 'rev-parse', 'HEAD')
@@ -259,6 +266,82 @@ class TestPromote(PackageTestCase):
       self.assertIn('now holds', self.promote(self.release()))
     self.assertTrue(self.head())
 
+  def test_explicit_channel_seed_and_default_official_promotion(self):
+    tag = self.release('18')
+    self.refused('release does not exist', tag, branch=None, allow_create=False)
+    self.promote(tag, branch='release', allow_create=True)
+    self.assertFalse(self.head('dev'))
+    stable = self.head()
+    tag = self.release('19')
+    self.refused('dev does not exist', tag, branch=None, allow_create=False)
+    self.promote(self.release('18', kind='rc', stage='1'), branch='dev', allow_create=True)
+    older_dev = self.head('dev')
+    output = self.promote(tag, branch=None, allow_create=False)
+    self.assertLess(output.index('release now holds'), output.index('dev now holds'))
+    self.assertEqual(git(self.remote, 'rev-parse', 'release^'), stable)
+    self.assertEqual(git(self.remote, 'rev-parse', 'dev^'), older_dev)
+    self.assertEqual(git(self.remote, 'rev-parse', 'release^{tree}'), git(self.remote, 'rev-parse', 'dev^{tree}'))
+    version = json.loads(git(self.remote, 'show', 'dev:build.json'))
+    self.assertEqual((version['channel'], version['openpilot']['version']), ('main', 'RivPilot 1.0 Build 19'))
+
+  def test_dev_channel_order_and_prerelease_flags(self):
+    tags = {}
+    for number, kind, stage in (('18', 'release', ''), ('19', 'dev', '1'), ('19', 'dev', '2'), ('19', 'rc', '1'),
+                                ('19', 'rc', '2'), ('19', 'release', ''), ('20', 'dev', '1')):
+      tag = self.release(number, kind, stage)
+      if kind != 'release':
+        self.refused('cannot go on release', tag)
+        with patch.dict(self.github.by_tag(tag), prerelease=False):
+          self.refused('not a matching published GitHub Release', tag, branch=None)
+      previous_stable = self.head()
+      self.promote(tag, branch=None)
+      if kind != 'release':
+        self.assertEqual(self.head(), previous_stable)
+      self.assertEqual(json.loads(git(self.remote, 'show', 'dev:build.json'))['rivpilot']['stamp'], tag.removeprefix('rivpilot-'))
+      for earlier in tags.values():
+        self.refused('is not newer', earlier, branch='dev')
+      self.refused('is not newer', tag, branch='dev')
+      tags[number, kind, stage] = tag
+
+  def test_ahead_dev_prevents_partial_stable_update(self):
+    self.promote(self.release('18'), branch=None)
+    self.promote(self.release('20', 'dev', '1'), branch=None)
+    self.refused('dev holds 1.0-build-20-dev1', self.release('19'), branch=None)
+
+  def test_a_racing_dev_push_cannot_partially_advance_release(self):
+    self.promote(self.release('18'), branch=None)
+    stable = self.head()
+    other = self.base / 'other'
+    git(self.base, 'clone', '-q', '--branch', 'dev', str(self.remote), str(other))
+    git(other, 'commit', '-q', '--allow-empty', '-m', 'someone else')
+    network = Repository.git_remote
+
+    def push(repository, *args):
+      if args[0] == 'push':
+        self.assertIn('--atomic', args)
+        self.assertFalse(any('force' in arg or arg.startswith('+') for arg in args))
+        git(other, 'push', '-q', str(self.remote), 'HEAD:refs/heads/dev')
+      return network(repository, *args)
+
+    with patch.object(Repository, 'git_remote', push), self.assertRaisesRegex(GitHubError, 'rejected'):
+      self.promote(self.release('19'), branch=None)
+    self.assertEqual(self.head(), stable)
+    self.assertEqual(self.head('dev'), git(other, 'rev-parse', 'HEAD'))
+
+  def test_legacy_mirror_is_explicit_official_and_append_only(self):
+    tag = self.release('18')
+    self.promote(tag, branch=None)
+    self.assertFalse(self.head(LEGACY_PREBUILT_BRANCH))
+    self.refused('existing legacy branch', tag, branch=LEGACY_PREBUILT_BRANCH)
+    git(self.remote, 'update-ref', f'refs/heads/{LEGACY_PREBUILT_BRANCH}', self.head())
+    legacy, stable, dev = self.head(LEGACY_PREBUILT_BRANCH), self.head(), self.head('dev')
+    self.refused('cannot go on', self.release('19', 'rc', '1'), branch=LEGACY_PREBUILT_BRANCH)
+    self.refused('cannot go on', tag, branch='rivpilot')
+    self.promote(self.release('19'), branch=LEGACY_PREBUILT_BRANCH)
+    self.assertEqual(git(self.remote, 'rev-parse', f'{LEGACY_PREBUILT_BRANCH}^'), legacy)
+    self.assertEqual((self.head(), self.head('dev')), (stable, dev))
+    self.refused('is not newer', tag, branch=LEGACY_PREBUILT_BRANCH)
+
   def test_the_token_stays_out_of_files_and_arguments(self):
     seen, run = [], subprocess.run
 
@@ -272,7 +355,7 @@ class TestPromote(PackageTestCase):
       askpass = Path(repository.network['GIT_ASKPASS'])
       self.assertEqual(stat.S_IMODE(askpass.stat().st_mode), 0o700)
       for prompt, answer in (("Username for 'https://github.com': ", 'x-access-token'), ("Password for 'https://x@github.com': ", 'not-a-real-token')):
-        self.assertEqual(run([askpass, prompt], env=repository.network, capture_output=True, text=True, check=True).stdout, answer)
+        self.assertEqual(run([askpass, prompt], env=repository.network, capture_output=True, text=True, check=True, timeout=30).stdout, answer)
       for path in Path(directory).rglob('*'):
         if path.is_file():
           self.assertNotIn(b'not-a-real-token', path.read_bytes())
@@ -286,13 +369,14 @@ class TestPromote(PackageTestCase):
 
   def test_command_line(self):
     script = ROOT / 'tools/rivpilot/promote-prebuilt-branch.sh'
-    result = subprocess.run([script, '--help'], cwd=self.base, capture_output=True, text=True, check=False)
+    result = subprocess.run([script, '--help'], cwd=self.base, capture_output=True, text=True, check=False, timeout=30)
     self.assertEqual(result.returncode, 0, result.stderr)
     self.assertIn('--artifact-dir', result.stdout)
-    self.assertIn('promote-prebuilt-branch.sh rivpilot-1.0-build-17', result.stdout)
-    result = subprocess.run([script, 'rivpilot-1.0-build-17-rc1'], cwd=self.base, capture_output=True, text=True, check=False)
+    self.assertIn('--allow-create', result.stdout)
+    self.assertIn('--branch {release,dev,rivpilot-1.0-prebuilt}', result.stdout)
+    result = subprocess.run([script, 'rivpilot-1.0-trial-17-1'], cwd=self.base, capture_output=True, text=True, check=False, timeout=30)
     self.assertNotEqual(result.returncode, 0)
-    self.assertIn('error: only an official release', result.stderr)
+    self.assertIn('is not a numbered RivPilot', result.stderr)
     self.assertNotIn('Traceback', result.stderr)
 
 
@@ -305,11 +389,11 @@ class TestWorkflow(unittest.TestCase):
                      {'build': {'contents': 'read'}, 'publish': {'contents': 'write'}, 'promote-branch': {'contents': 'write'}})
     common = "github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && "
     self.assertEqual(jobs['publish']['if'], '${{ ' + common + "inputs.release_kind != 'trial' && needs.build.result == 'success' }}")
-    # the branch: official releases only, once the release is out, one at a time
+    # Promotion is serialized and runs only once a numbered build is published.
     promote = jobs['promote-branch']
-    self.assertEqual(promote['if'], '${{ ' + common + "inputs.release_kind == 'release' && needs.publish.result == 'success' }}")
+    self.assertEqual(promote['if'], '${{ ' + common + "inputs.release_kind != 'trial' && needs.publish.result == 'success' }}")
     self.assertEqual(promote['needs'], 'publish')
-    self.assertEqual(promote['concurrency'], {'group': 'rivpilot-1.0-prebuilt-promote', 'cancel-in-progress': False})
+    self.assertEqual(promote['concurrency'], {'group': 'rivpilot-channel-promote', 'cancel-in-progress': False})
     self.assertEqual(promote['steps'][-1]['run'], 'tools/rivpilot/promote-prebuilt-branch.sh "$TAG"')
     self.assertEqual(promote['steps'][-1]['env']['TAG'], '${{ needs.publish.outputs.tag }}')
     for job in jobs.values():
@@ -339,7 +423,7 @@ class TestWorkflow(unittest.TestCase):
         typed = {f'inputs.{name}': value for name, value in (('build_number', number), ('stage_number', stage), ('publish_release', 'false'))}
         env = {name: resolve(value, **typed) for name, value in steps[index]['env'].items()}
         script = steps[index]['run'].replace('validate-inputs', f"validate-inputs --changelog '{directory}/CHANGELOG.md'")
-        subprocess.run(['bash', '-ec', script], cwd=ROOT, check=True, capture_output=True,
+        subprocess.run(['bash', '-ec', script], cwd=ROOT, check=True, capture_output=True, timeout=30,
                        env={**os.environ, **env, 'RIVPILOT_RELEASE_KIND': kind, 'PYTHONPATH': str(ROOT), 'GITHUB_OUTPUT': str(output)})
         outputs = dict(line.split('=', 1) for line in output.read_text().splitlines())
         self.assertEqual((outputs['build_number'], outputs['stage_number'], outputs['tag']), (number.strip(), stage.strip(), tag))

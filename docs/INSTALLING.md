@@ -2,10 +2,10 @@
 
 Use this guide on a **comma four** in a supported **Gen 1 Rivian R1T or R1S** (primarily 2022–2024). See the [Rivian harness guide](RIVIAN_HARNESSES.md) for the hardware options. The prebuilt releases target comma four. If you have a comma 3 or 3X, check for a release that explicitly supports it.
 
-- **Choose the prebuilt branch** for built-in updates. It tracks the latest promoted official release.
+- **Choose the `release` branch** for built-in updates. It tracks official releases. The `dev` channel also receives development builds and release candidates.
 - **Choose the release archive** for a manual install of a specific official release. The archive has no Git history, so future updates are manual too.
 
-Both procedures are manual SSH installs for **Build 17 and later**. Use a published official build and its assets from [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases). Build 17 is the example throughout. Builds 15 and 16 used older version metadata and are outside this procedure. Release candidates and development builds stay off the prebuilt update branch.
+Both procedures are manual SSH installs for **Build 17 and later**. Use a published official build and its assets from [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases). Build 17 is the archive example. For a branch install, select the official release currently on `release`. Builds 15 and 16 used older version metadata and are outside this procedure.
 
 ## Before you start
 
@@ -51,7 +51,7 @@ RP_PYTHON="${RP_PYTHON:-/usr/local/venv/bin/python}"
 RP_VERIFY_PYTHON="${RP_VERIFY_PYTHON:-$(command -v python3 || command -v /usr/local/venv/bin/python)}"
 read -r -a RP_CTL <<< "${RP_SYSTEMCTL:-sudo systemctl}"
 read -r -a RP_RESTART <<< "${RP_REBOOT:-sudo reboot}"
-RP_BRANCH=rivpilot-1.0-prebuilt
+RP_BRANCH=release
 RP_LIVE="$RP_DATA_ROOT/openpilot"
 RP_STAGING="$RP_DATA_ROOT/safe_staging"
 RP_STATE="$RP_DATA_ROOT/.rivpilot-install"
@@ -74,6 +74,10 @@ rp_release() {
   [[ "$EXPECTED_VERSION" == "RivPilot 1.0 Build ${BASH_REMATCH[1]}" ]] ||
     rp_die "Set the expected version to match the release tag."
   [[ "$BUILD_STAMP" =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || rp_die "Invalid staging label."
+  case "$RELEASE_TAG" in
+    rivpilot-1.0-build-17|rivpilot-1.0-build-18) RP_ARCHIVE=prebuilt.tar.gz ;;
+    *) RP_ARCHIVE="$RELEASE_TAG.tar.gz" ;;
+  esac
   STAGE_DIR="$RP_DATA_ROOT/rp-stage-$BUILD_STAMP"
   RELEASE_DIR="$RP_DATA_ROOT/rp-release-$BUILD_STAMP"
 }
@@ -93,9 +97,10 @@ rp_download() {
 }
 
 rp_checksum_record() {
-  [[ $(awk 'END {print NR}' "$1") -eq 1 ]] &&
-    grep -Exiq '[0-9a-f]{64} [ *]prebuilt\.tar\.gz' "$1" ||
-    rp_die "The checksum must list exactly prebuilt.tar.gz."
+  local record pattern='^[0-9a-f]{64} [ *](.+)$'
+  record=$(cat -- "$1")
+  [[ $(awk 'END {print NR}' "$1") -eq 1 && "$record" =~ $pattern && "${BASH_REMATCH[1]}" == "$RP_ARCHIVE" ]] ||
+    rp_die "The checksum must list exactly $RP_ARCHIVE."
 }
 
 rp_verify() {
@@ -373,7 +378,7 @@ rp_check_candidate() {
     [[ $(rp_tree_branch "$tree") == "$RP_BRANCH" &&
        $(git -C "$tree" rev-parse HEAD) == "$BRANCH_SHA" &&
        $(git -C "$tree" remote get-url origin) == "$RP_REPO_URL" ]] ||
-      rp_die "The clone differs from the current prebuilt branch. Start fresh or use the exact release archive."
+      rp_die "The clone differs from the current release branch. Start fresh or use the exact release archive."
     flavor=branch-check
     if [[ "${2:-}" == create-empty-dirs ]]; then
       flavor=branch
@@ -444,9 +449,9 @@ mv -fT -- "$temp" "$helper"
 )
 ```
 
-## Option A — Stage the prebuilt branch on the comma
+## Option A — Stage the release branch on the comma
 
-Use this option for future built-in updates. In this and the swap block, set `RELEASE_TAG` and `EXPECTED_VERSION` to the same published official release. Set `BUILD_STAMP` to a fresh short label if you have already used `b17`. The tag names the source commit used to build the release. The prebuilt branch has its own commit containing the packaged files. The receipt and manifest link those files to the tagged source.
+Use this option for future built-in updates. In this and the swap block, set `RELEASE_TAG` and `EXPECTED_VERSION` to the published official build currently on `release`. Set `BUILD_STAMP` to a fresh short label if you have already used `b17`. The tag names the source commit used to build the release. The release branch has its own commit containing the packaged files. The receipt and manifest link those files to the tagged source.
 
 This step downloads a shallow clone with the packaged dependencies already included. A first disk check budgets three copies of the larger of the current tree or 1 GiB, one settings backup, and 1 GiB of margin. The swap step measures the staged tree again.
 
@@ -500,16 +505,16 @@ download="${RP_DOWNLOAD_DIR:-$HOME/rivpilot-download-$RELEASE_TAG}"
 rp_fresh "$download"
 mkdir -- "$download"
 source_sha=$(rp_tag_sha)
-for asset in prebuilt.tar.gz prebuilt.tar.gz.sha256 receipt.json; do
+for asset in "$RP_ARCHIVE" "$RP_ARCHIVE.sha256" receipt.json; do
   rp_download "$download" "$asset"
 done
-rp_checksum_record "$download/prebuilt.tar.gz.sha256"
-(cd "$download" && sha256sum --strict -c prebuilt.tar.gz.sha256)
+rp_checksum_record "$download/$RP_ARCHIVE.sha256"
+(cd "$download" && sha256sum --strict -c "$RP_ARCHIVE.sha256")
 GIT_LFS_SKIP_SMUDGE=1 git -c filter.lfs.process= -c filter.lfs.required=false \
   clone --depth 1 --branch "$RELEASE_TAG" "$RP_REPO_URL" "$download/tools-src"
 [[ $(git -C "$download/tools-src" rev-parse HEAD) == "$source_sha" ]] || rp_die "Source checkout differs from the tag."
 PYTHONPATH="$download/tools-src" "$RP_VERIFY_PYTHON" -B \
-  "$download/tools-src/tools/rivpilot/trial_manifest.py" extract "$download/prebuilt.tar.gz" "$download/prebuilt-tree"
+  "$download/tools-src/tools/rivpilot/trial_manifest.py" extract "$download/$RP_ARCHIVE" "$download/prebuilt-tree"
 rp_verify "$download/prebuilt-tree" "$download/receipt.json" "$source_sha" archive
 printf 'Copy this payload size (KiB) into the next block: %s\n' "$(rp_size "$download/prebuilt-tree")"
 )
@@ -599,13 +604,13 @@ rp_fresh "$RELEASE_DIR"
 mkdir -- "$RELEASE_DIR"
 SOURCE_SHA=$(rp_tag_sha)
 rp_download "$RELEASE_DIR" receipt.json
-rp_download "$RELEASE_DIR" prebuilt.tar.gz.sha256
-rp_checksum_record "$RELEASE_DIR/prebuilt.tar.gz.sha256"
+rp_download "$RELEASE_DIR" "$RP_ARCHIVE.sha256"
+rp_checksum_record "$RELEASE_DIR/$RP_ARCHIVE.sha256"
 BRANCH_SHA=archive
 EXPECTED_GIT_BRANCH=archive
 if [[ "$INSTALL_KIND" == branch ]]; then
   BRANCH_SHA=$(git ls-remote --exit-code "$RP_REPO_URL" "refs/heads/$RP_BRANCH" | cut -f1)
-  [[ "$BRANCH_SHA" =~ ^[0-9a-f]{40}$ ]] || rp_die "Cannot resolve the prebuilt branch tip."
+  [[ "$BRANCH_SHA" =~ ^[0-9a-f]{40}$ ]] || rp_die "Cannot resolve the release branch tip."
   EXPECTED_GIT_BRANCH=$RP_BRANCH
 fi
 rp_check_candidate "$STAGE_DIR" create-empty-dirs
@@ -710,7 +715,7 @@ rp_reboot_verified install
 
 ## Verify after reboot
 
-Reconnect over SSH once the device finishes starting. This same block works after install or rollback. The helper and expected version come from `/data`, so you can use a fresh SSH session without setting the earlier variables again. The checks compare the running version and its reported channel to `build.json`. The Git branch check is separate.
+Reconnect over SSH once the device finishes starting. This same block works after install or rollback. The helper and expected version come from `/data`, so you can use a fresh SSH session without setting the earlier variables again. The checks verify the running version and reported branch. Older builds report the channel from `build.json`.
 
 ```bash
 (
@@ -728,6 +733,7 @@ PYTHONPATH="$RP_LIVE" "$RP_PYTHON" -B - "$EXPECTED_VERSION" <<'PYBOOT'
 import json
 import sys
 from pathlib import Path
+from openpilot.common import version as version_info
 from openpilot.common.params import Params
 
 metadata = json.loads(Path("build.json").read_text())
@@ -735,7 +741,10 @@ params = Params()
 expected = sys.argv[1]
 version = params.get("Version")
 channel = params.get("GitBranch")
-if metadata["openpilot"]["version"] != expected or version != expected or channel != metadata["channel"]:
+expected_channel = metadata["channel"]
+if hasattr(version_info, "get_display_branch"):
+    expected_channel = version_info.get_display_branch(expected_channel)
+if metadata["openpilot"]["version"] != expected or version != expected or channel != expected_channel:
     raise SystemExit(f"Expected {expected}; running version is {version!r}, channel is {channel!r}.")
 print(f"Running {version} ({channel})")
 PYBOOT
@@ -744,11 +753,11 @@ PYBOOT
 )
 ```
 
-For an archive install, pair **Settings → Sunnylink** on the comma if needed. While parked, turn on **Sunnylink → Developer → Show Advanced Controls**, then **Sunnylink → Software → Disable Updates**, and restart while parked. The comma four's native **Settings → Software** panel has update actions. The **Disable Updates** toggle is in Sunnylink. With updates enabled, the archive can run, but the updater will try Git commands and report errors. Choose the prebuilt branch if you want OTA or the toggle is unavailable.
+For an archive install, pair **Settings → Sunnylink** on the comma if needed. While parked, turn on **Sunnylink → Developer → Show Advanced Controls**, then **Sunnylink → Software → Disable Updates**, and restart while parked. The comma four's native **Settings → Software** panel has update actions. The **Disable Updates** toggle is in Sunnylink. With updates enabled, the archive can run, but the updater will try Git commands and report errors. Choose the release branch if you want OTA or the toggle is unavailable.
 
 ## Update or switch an existing install
 
-- **Prebuilt branch.** Updates are enabled by default. If you previously disabled them, turn on **Sunnylink → Developer → Show Advanced Controls**, turn **Sunnylink → Software → Disable Updates** off and restart parked. While parked and connected to Wi-Fi, open **Settings → Software**. Use **Check for update**, then **Download update** when offered. When **Install now** appears, keep the vehicle parked and let the device restart to apply the staged update. Keep the update target on `rivpilot-1.0-prebuilt` to receive official releases. An OTA update can also prepare an AGNOS upgrade if a future release needs one.
+- **Channel branch.** Updates are enabled by default. If you previously disabled them, turn on **Sunnylink → Developer → Show Advanced Controls**, turn **Sunnylink → Software → Disable Updates** off and restart parked. While parked and connected to Wi-Fi, open **Settings → Software**. Use **Check for update**, then **Download update** when offered. When **Install now** appears, keep the vehicle parked and let the device restart to apply the staged update. Use **Target Branch** to stay on `release` for official builds or choose `dev` to also receive prereleases. An OTA update can also prepare an AGNOS upgrade if a future release needs one.
 - **Archive.** Repeat Option B with the newer release, a fresh staging label and a new rollback backup.
 - **Switch between branch and archive.** Use the destination method and the same verified tree swap. Keep the Git directory on a branch install. After switching, set **Disable Updates** for the install type as described above.
 

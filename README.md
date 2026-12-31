@@ -19,7 +19,7 @@ Stock openpilot lists Rivian as a supported car. RivPilot exists for Rivian owne
 
 - **Base:** openpilot → sunnypilot → RivPilot. RivPilot is a sibling of [AdventurePilot](https://github.com/AdventurePilotDev/AdventurePilot), not a downstream fork of it — Rivian 1.0 builds on sunnypilot 1.0 directly and ports selected AdventurePilot ideas with credit (see [ATTRIBUTION.md](ATTRIBUTION.md)).
 - **Scope:** comma four first. Larger-screen layouts exist for inherited sunnypilot settings, but RivPilot's releases and testing target **comma four**.
-- **Where builds come from:** RivPilot 1.0 is developed on the repository's **`main`** branch and released on **[GitHub Releases](https://github.com/mcflycodes/RivPilot/releases)** (with official releases also promoted to the `rivpilot-1.0-prebuilt` update branch). The legacy `rivpilot` OTA branch is older Build 11 lineage — see [Decisions to weigh before installing](#decisions-to-weigh-before-installing-rivpilot) so you get the build you intend.
+- **Where builds come from:** RivPilot 1.0 is developed on the repository's **`main`** branch and released on **[GitHub Releases](https://github.com/mcflycodes/RivPilot/releases)** (with official releases also promoted to the `release` and `dev` update branches). The legacy `rivpilot` OTA branch is older Build 11 lineage — see [Decisions to weigh before installing](#decisions-to-weigh-before-installing-rivpilot) so you get the build you intend.
 
 ## What sets RivPilot apart?
 
@@ -122,7 +122,7 @@ RivPilot detects your harness type and options from CAN automatically (`angle` v
 Be clear on these tradeoffs — they matter more than feature lists.
 
 1. **Which release channel am I actually installing?**
-   - RivPilot 1.0 builds (Build 17+) are **GitHub Releases** published from **`main`** (Build 15 and Build 16 were built on the former `sp-1.0` branch, now merged into `main`) with attached `prebuilt.tar.gz` archives and checksums.
+   - RivPilot 1.0 builds (Build 17+) are **GitHub Releases** published from **`main`** (Build 15 and Build 16 were built on the former `sp-1.0` branch, now merged into `main`) with attached archives and checksums named after the release tag for new builds.
    - The legacy `rivpilot` OTA branch is **Build 11** (an older AGNOS `20.6` lineage), separate from `main`. Classic two-part `installer.comma.ai/<owner>/<branch>` URLs target `<owner>/openpilot.git` and are **not** the install path for RivPilot 1.0 releases. Follow [Installing and updating](#installing-and-updating) below so you get the build you intend.
 2. **OS version (AGNOS) and Panda firmware tradeoffs.**
    - RivPilot 1.0 expects **AGNOS `20.8-sunnypilot.1`** (sunnypilot's system image), not Build 11's AGNOS `20.6`. Moving between RivPilot 1.0 and Build 11 or another branch can involve an OS image change. The manual install guide requires matching AGNOS before swapping trees and stops on a mismatch.
@@ -146,27 +146,32 @@ Be clear on these tradeoffs — they matter more than feature lists.
 
 > **Parked and offroad only.** Never install, uninstall, or switch branches while driving. Do this with the truck parked, ignition off / offroad, on stable power (and enough 12 V charge for the full procedure). Back up your settings and know your rollback plan before you start.
 
-There are two ways to get a RivPilot 1.0 release from [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases). **For most people we recommend the prebuilt branch install**, because it also supports built-in automatic updates.
+There are two ways to get a RivPilot 1.0 release from [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases). **For most people we recommend the `release` branch install**, because it also supports built-in automatic updates.
 
-### Option 1 — Prebuilt branch install (supports automatic updates)
-- **Starting with Build 17**, official RivPilot 1.0 releases are published to the **`rivpilot-1.0-prebuilt`** branch as well as to GitHub Releases (earlier Build 15 and Build 16 releases are archive-only on GitHub Releases). The branch contains the **exact same verified files** as that release's `prebuilt.tar.gz` archive (plus `.git` history from Git so the normal updater works).
+### Option 1 — Release branch install (supports automatic updates)
+- The **`release`** branch carries official builds. It contains the same verified files as the promoted release archive, plus the Git history the built-in updater needs.
 - **Before using this method:** you need an existing install at `/data/openpilot` already running AGNOS `20.8-sunnypilot.1` (for example Build 15 or Build 16) plus SSH access (SSH keys configured in **Settings → Developer**). Older Build 11 installs on AGNOS `20.6` need an OS update path outside this guide first.
 - **What you get:** install the branch once on a parked comma four, and from then on **Settings → Software** can download and apply future promoted releases over the air while offroad (updates are allowed by default).
-- **Only official releases are promoted to this branch.** Development builds and release candidates (`dev1`, `RC1`, etc.) are published only as separate GitHub pre-releases/tags and are **not** pushed to `rivpilot-1.0-prebuilt`.
+- The **`dev`** branch also carries development builds and release candidates with their own GitHub prereleases and tags.
 - Full step-by-step parked install, verification, and rollback commands are in **[docs/INSTALLING.md](docs/INSTALLING.md)**.
 
-### Option 2 — Download `prebuilt.tar.gz` from GitHub Releases (manual install)
-- Every release attaches `prebuilt.tar.gz`, `prebuilt.tar.gz.sha256`, and `receipt.json` (plus model/verification metadata files).
+### Option 2 — Download a GitHub release archive (manual install)
+- New releases attach an archive and checksum named after the tag, plus `receipt.json` and verification files. Builds 17 and 18 keep their original `prebuilt.tar.gz` and `prebuilt.tar.gz.sha256` assets.
 - Before using the archive, verify the download on a Linux computer from the directory containing both files:
 
   ```sh
-  sha256sum -c prebuilt.tar.gz.sha256
+  read -r -p "Release tag: " TAG
+  case "$TAG" in
+    rivpilot-1.0-build-17|rivpilot-1.0-build-18) ARCHIVE=prebuilt.tar.gz ;;
+    *) ARCHIVE="$TAG.tar.gz" ;;
+  esac
+  sha256sum -c "$ARCHIVE.sha256"
   ```
 
 - **Important:** a manually unpacked archive is a **git-less tree** (no `.git` directory). It runs normally (the `prebuilt` marker skips compilation), **but the built-in updater cannot fetch branch updates without Git** and will log updater errors if left trying to update it. Choose the branch install above if you want built-in updates. Future builds installed by archive require manually installing the new release archive (see [docs/INSTALLING.md](docs/INSTALLING.md)).
 
 ### Updating and rolling back
-- **On a branch install (`rivpilot-1.0-prebuilt`):** the built-in updater checks that branch while offroad and stages updates for restart. Switching to a staged update happens on a parked restart, and new versions appear on this branch only after an official release is published — never for unreviewed test builds.
+- **On a branch install:** the built-in updater checks the chosen channel while offroad and stages updates for a parked restart. Select `release` or `dev` under **Settings → Software → Target Branch**.
 - **Switching OS / firmware / branches:** moving between AGNOS versions (for example Build 11's AGNOS `20.6` vs RivPilot 1.0's AGNOS `20.8-sunnypilot.1`) carries real risk if interrupted. The install guide covers same-AGNOS installs only and stops on a mismatch.
 - **Rollback:** keep your pre-install settings backup and rollback tree. Rolling back on prebuilt installs is a parked same-AGNOS tree restore procedure, not a one-click settings button — full steps in [docs/INSTALLING.md](docs/INSTALLING.md).
 
