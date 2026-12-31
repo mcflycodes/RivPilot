@@ -5,6 +5,7 @@ import re
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from unittest.mock import Mock, patch
 
 from opendbc.car import DT_CTRL, structs
@@ -16,6 +17,7 @@ from opendbc.car.rivian.tests.harness_sim import DT_NS, Truck, decode
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
 from opendbc.safety.tests.libsafety import libsafety_py
 from openpilot.cereal import custom, log
+from openpilot.cereal.messaging import SubMaster
 from openpilot.common.params import ParamKeyFlag, Params
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.rivian_ext import RivianHarness
@@ -66,8 +68,6 @@ class StagedRig:
     self.deliver_stalk = True
     self.accel = 0.0
     self.AM = AlertManager()
-    self.personality = log.LongitudinalPersonality.schema.enumerants['standard']
-    self.is_metric = False
     self.alert_sounds: list[int] = []
     self.alerts: list[str] = []
     self.alert_reasons: list[str] = []
@@ -154,7 +154,7 @@ class StagedRig:
       alerts += self.events.create_alerts(types, args)
       self.alerts = [alert.alert_text_1 for alert in alerts if alert.alert_text_1]
       self.alert_reasons = [alert.alert_text_2 for alert in alerts if alert.alert_text_2]
-      SelfdriveD.update_alerts(self, cs)
+      update_test_alerts(self, cs, self.AM)
       self.alert_sounds.append(self.AM.current_alert.audible_alert)
       self.CS_prev = cs
       t.CC.openpilot_engageable = not (self.events.contains(ET.NO_ENTRY) or self.events_sp.contains(ET.NO_ENTRY))
@@ -221,6 +221,22 @@ class StagedRig:
   def eac_enabled(self):
     values = self.truck.sent_values("ACM_SteeringControl")
     return bool(values and values["ACM_EacEnabled"] and (0x110, 0) not in self.truck.refused)
+
+
+def update_test_alerts(rig: StagedRig | Rig, cs: structs.CarState, alert_manager: AlertManager) -> None:
+  # Run the production alert method without opening SelfdriveD's messaging sockets.
+  selfdrive = SelfdriveD.__new__(SelfdriveD)
+  selfdrive.CP = rig.CP
+  selfdrive.enabled = rig.enabled
+  selfdrive.state_machine = rig.state_machine
+  selfdrive.events, selfdrive.events_sp = rig.events, rig.events_sp
+  selfdrive.mads = rig.mads
+  # Samples supplies the frame and message access used by alert callbacks.
+  selfdrive.sm = cast(SubMaster, rig.sm)
+  selfdrive.personality = log.LongitudinalPersonality.schema.enumerants['standard']
+  selfdrive.is_metric = False
+  selfdrive.AM = alert_manager
+  selfdrive.update_alerts(cs)
 
 
 class TestStagedStalk(unittest.TestCase):
@@ -640,7 +656,7 @@ class TestStagedStalk(unittest.TestCase):
     # entry would otherwise win a same-frame tie even though lkasEnable sorts first.
     r.events_sp.add(SP.silentLkasEnable)
     r.state_machine.current_alert_types.append(ET.ENABLE)
-    SelfdriveD.update_alerts(r, r.CS_prev)
+    update_test_alerts(r, r.CS_prev, r.AM)
     self.assertEqual(r.AM.current_alert.alert_type, "silentLkasEnable/enable")
     self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.none)
     for _ in range(r.AM.current_alert.duration + 1):
@@ -674,16 +690,14 @@ class TestStagedStalk(unittest.TestCase):
 
   def test_non_angle_mads_engagement_over_cruise_does_not_chime(self):
     r = Rig(angle=False)
-    r.AM = AlertManager()
-    r.personality = log.LongitudinalPersonality.schema.enumerants['standard']
-    r.is_metric = False
+    alert_manager = AlertManager()
     r.enabled = True
     r.events_sp.add(SP.lkasEnable)
     r.mads.update(r.CS_prev)
-    SelfdriveD.update_alerts(r, r.CS_prev)
+    update_test_alerts(r, r.CS_prev, alert_manager)
     self.assertTrue(r.mads.active)
     self.assertNotIn(ET.ENABLE, r.state_machine.current_alert_types)
-    self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.none)
+    self.assertEqual(alert_manager.current_alert.audible_alert, AudibleAlert.none)
 
   def test_initial_full_engagement_selects_one_chime(self):
     r = StagedRig()
