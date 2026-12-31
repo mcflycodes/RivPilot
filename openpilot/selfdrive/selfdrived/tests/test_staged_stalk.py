@@ -5,6 +5,7 @@ import re
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import cast
 from unittest.mock import Mock, patch
 
 from opendbc.car import DT_CTRL, structs
@@ -16,18 +17,24 @@ from opendbc.car.rivian.tests.harness_sim import DT_NS, Truck, decode
 from opendbc.safety import ALTERNATIVE_EXPERIENCE as AE
 from opendbc.safety.tests.libsafety import libsafety_py
 from openpilot.cereal import custom, log
+from openpilot.cereal.messaging import SubMaster
 from openpilot.common.params import ParamKeyFlag, Params
 from openpilot.selfdrive.car.car_events import CarEvents
 from openpilot.selfdrive.car.rivian_ext import RivianHarness
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
+from openpilot.selfdrive.selfdrived.alertmanager import AlertManager
 from openpilot.selfdrive.selfdrived.events import ET, Events
+from openpilot.selfdrive.selfdrived.selfdrived import SelfdriveD
 from openpilot.selfdrive.selfdrived.state import StateMachine
-from openpilot.selfdrive.selfdrived.tests.test_mads_ext import Samples
+from openpilot.selfdrive.selfdrived.tests.test_mads_ext import Rig, Samples
+from openpilot.selfdrive.ui.soundd import SAMPLE_RATE, Soundd, sound_list
 from openpilot.sunnypilot.mads.helpers import set_alternative_experience
-from openpilot.sunnypilot.mads.mads import EventName as E, ModularAssistiveDrivingSystem, State
+from openpilot.sunnypilot.mads.mads import EventName as E, EventNameSP as SP, ModularAssistiveDrivingSystem, State
 from openpilot.sunnypilot.selfdrive.selfdrived.events import EventsSP
 from openpilot.sunnypilot.system.params_migration import migrate_staged_stalk_default
 from openpilot.system.manager import manager
+
+AudibleAlert = log.SelfdriveState.AudibleAlert
 
 STAGED_KEY = "RivianStagedStalkEngagement"
 MIGRATED_KEY = "RivianStagedStalkDefaultMigrated"
@@ -60,6 +67,8 @@ class StagedRig:
     self.relay = 0
     self.deliver_stalk = True
     self.accel = 0.0
+    self.AM = AlertManager()
+    self.alert_sounds: list[int] = []
     self.alerts: list[str] = []
     self.alert_reasons: list[str] = []
     t.run(20)
@@ -145,6 +154,8 @@ class StagedRig:
       alerts += self.events.create_alerts(types, args)
       self.alerts = [alert.alert_text_1 for alert in alerts if alert.alert_text_1]
       self.alert_reasons = [alert.alert_text_2 for alert in alerts if alert.alert_text_2]
+      update_test_alerts(self, cs, self.AM)
+      self.alert_sounds.append(self.AM.current_alert.audible_alert)
       self.CS_prev = cs
       t.CC.openpilot_engageable = not (self.events.contains(ET.NO_ENTRY) or self.events_sp.contains(ET.NO_ENTRY))
     if fresh:
@@ -210,6 +221,22 @@ class StagedRig:
   def eac_enabled(self):
     values = self.truck.sent_values("ACM_SteeringControl")
     return bool(values and values["ACM_EacEnabled"] and (0x110, 0) not in self.truck.refused)
+
+
+def update_test_alerts(rig: StagedRig | Rig, cs: structs.CarState, alert_manager: AlertManager) -> None:
+  # Run the production alert method without opening SelfdriveD's messaging sockets.
+  selfdrive = SelfdriveD.__new__(SelfdriveD)
+  selfdrive.CP = rig.CP
+  selfdrive.enabled = rig.enabled
+  selfdrive.state_machine = rig.state_machine
+  selfdrive.events, selfdrive.events_sp = rig.events, rig.events_sp
+  selfdrive.mads = rig.mads
+  # Samples supplies the frame and message access used by alert callbacks.
+  selfdrive.sm = cast(SubMaster, rig.sm)
+  selfdrive.personality = log.LongitudinalPersonality.schema.enumerants['standard']
+  selfdrive.is_metric = False
+  selfdrive.AM = alert_manager
+  selfdrive.update_alerts(cs)
 
 
 class TestStagedStalk(unittest.TestCase):
@@ -599,6 +626,162 @@ class TestStagedStalk(unittest.TestCase):
         self.assertEqual(t.CS.set_speed, 65 * CV.MPH_TO_MS)
       r.step()
       self.assertEqual(r.mode(), (True, True))
+
+  def test_manual_steering_engagement_chimes_over_running_cruise(self):
+    for requests in ((4,), (3, 4)):
+      with self.subTest(requests=requests):
+        r = StagedRig()
+        r.start(2)
+        self.assertEqual(r.mode(), (True, False))
+        for request in requests:
+          r.step(request)
+        self.assertEqual(r.mode(), (True, True))
+        self.assertTrue(r.events_sp.has(SP.lkasEnable))
+        self.assertEqual(r.alert_sounds[-1], AudibleAlert.engage)
+        self.assertEqual(sound_list[r.alert_sounds[-1]][:2], ("engage.wav", 1))
+
+  def test_manual_steering_engagement_chimes_in_overriding_state(self):
+    r = StagedRig()
+    r.start(2)
+    self.assertEqual(r.mode(), (True, False))
+    r.step(4, E.steerOverride)
+    self.assertEqual(r.mode(), (True, True))
+    self.assertEqual(r.mads.state_machine.state, State.overriding)
+    self.assertEqual(r.alert_sounds[-1], AudibleAlert.engage)
+
+  def test_manual_steering_chime_wins_over_silent_resume(self):
+    r = StagedRig()
+    r.start(2)
+    # Prime the real alert manager with an expired silent alert. Its existing
+    # entry would otherwise win a same-frame tie even though lkasEnable sorts first.
+    r.events_sp.add(SP.silentLkasEnable)
+    r.state_machine.current_alert_types.append(ET.ENABLE)
+    update_test_alerts(r, r.CS_prev, r.AM)
+    self.assertEqual(r.AM.current_alert.alert_type, "silentLkasEnable/enable")
+    self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.none)
+    for _ in range(r.AM.current_alert.duration + 1):
+      r.step()
+    self.assertEqual(r.mode(), (True, False))
+
+    # Force an overlap that the normal manual and paused-resume paths do not emit.
+    r.events_sp.add(SP.silentLkasEnable, static=True)
+    r.step(4)
+    self.assertEqual(r.mode(), (True, True))
+    self.assertTrue(r.events_sp.has(SP.silentLkasEnable))
+    self.assertTrue(r.events_sp.has(SP.lkasEnable))
+    self.assertEqual(r.AM.current_alert.alert_type, "lkasEnable/enable")
+    self.assertEqual(r.alert_sounds[-1], AudibleAlert.engage)
+
+  def test_quick_steering_reengagement_finishes_chime_without_disengage(self):
+    samples_per_frame = round(SAMPLE_RATE * DT_CTRL)
+    for gap_seconds in (0.2, 0.5, 0.7):
+      with self.subTest(gap_seconds=gap_seconds):
+        r = StagedRig()
+        sound = Soundd()
+        sound.enabled = False  # Quiet Mode is off.
+        r.start(3)
+        self.assertEqual(r.mode(), (True, True))
+
+        r.step(3)
+        r.step()  # Release the first detent to turn steering off while keeping cruise.
+        self.assertEqual(r.mode(), (True, False))
+        off_alert = r.AM.current_alert
+        self.assertEqual(off_alert.alert_type, "manualSteeringRequired/userDisable")
+        self.assertEqual(off_alert.audible_alert, AudibleAlert.disengage)
+
+        for frame in range(round(gap_seconds / DT_CTRL)):
+          if frame:
+            r.step()
+          sound.update_alert(r.AM.current_alert.audible_alert)
+          sound.get_sound_data(samples_per_frame)
+        self.assertEqual(r.mode(), (True, False))
+        self.assertEqual(sound.current_alert, AudibleAlert.disengage)
+
+        played = []
+        false_disengage = []
+        stale_off_text = []
+        for frame in range(round(2.0 / DT_CTRL)):
+          r.step(4 if frame == 0 else 0)
+          self.assertEqual(r.mode(), (True, True))
+          self.assertFalse(r.events_sp.has(SP.manualSteeringRequired))
+          alert = r.AM.current_alert
+          sound.update_alert(alert.audible_alert)
+          if frame == 0:
+            self.assertEqual(alert.audible_alert, AudibleAlert.engage)
+            self.assertEqual(sound.current_alert, AudibleAlert.engage)
+            self.assertEqual(sound.current_sound_frame, 0)
+            self.assertEqual(sound_list[sound.current_alert][0], "engage.wav")
+          sound.get_sound_data(samples_per_frame)
+          played.append((sound.current_alert, sound.current_sound_frame))
+          if alert.audible_alert == AudibleAlert.disengage or sound.current_alert == AudibleAlert.disengage:
+            false_disengage.append((frame, alert.audible_alert == AudibleAlert.disengage, sound.current_alert == AudibleAlert.disengage))
+          if alert.alert_type == off_alert.alert_type or alert.alert_text_1 == off_alert.alert_text_1:
+            stale_off_text.append(frame)
+
+        self.assertEqual(false_disengage[:3], [], "(frame, selected disengage, played disengage)")
+        self.assertFalse(stale_off_text)
+        engage_length = len(sound.loaded_sounds[AudibleAlert.engage])
+        expected_playback = [(AudibleAlert.engage, min(samples, engage_length))
+                             for samples in range(samples_per_frame, engage_length + samples_per_frame, samples_per_frame)]
+        self.assertEqual(played[:len(expected_playback)], expected_playback)
+        self.assertEqual(played[len(expected_playback)], (AudibleAlert.none, 0))
+
+  def test_reengagement_clears_existing_user_disable_alert(self):
+    r = StagedRig()
+    r.start(2)
+    r.events_sp.add(SP.manualSteeringRequired)
+    r.AM.add_many(r.sm.frame, r.events_sp.create_alerts([ET.USER_DISABLE]))
+    r.AM.process_alerts(r.sm.frame, set())
+    off_entry = r.AM.alerts["manualSteeringRequired/userDisable"]
+    self.assertEqual(r.AM.current_alert.event_type, ET.USER_DISABLE)
+
+    r.events_sp.clear()
+    r.events_sp.add(SP.lkasEnable)
+    r.state_machine.current_alert_types = [ET.ENABLE]
+    r.sm.frame += 10
+    self.assertTrue(off_entry.active(r.sm.frame))
+    update_test_alerts(r, r.CS_prev, r.AM)
+    self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.engage)
+    self.assertFalse(off_entry.active(r.sm.frame))
+
+    r.AM.process_alerts(r.sm.frame + r.AM.current_alert.duration + 1, set())
+    self.assertEqual(r.AM.current_alert.audible_alert, AudibleAlert.none)
+
+  def test_silent_steering_resume_does_not_chime(self):
+    r = StagedRig(brake_mode=1)
+    r.start(1)
+    self.assertEqual(r.mode(), (False, True))
+    r.truck.brake = True
+    r.step()
+    self.assertEqual(r.mads.state_machine.state, State.paused)
+    r.truck.brake = False
+    for _ in range(10):
+      r.step()
+      if r.mads.active:
+        break
+    self.assertTrue(r.mads.active)
+    self.assertTrue(r.events_sp.has(SP.silentLkasEnable))
+    self.assertFalse(r.events_sp.has(SP.lkasEnable))
+    self.assertEqual(r.alert_sounds[-1], AudibleAlert.none)
+
+  def test_non_angle_mads_engagement_over_cruise_does_not_chime(self):
+    r = Rig(angle=False)
+    alert_manager = AlertManager()
+    r.enabled = True
+    r.events_sp.add(SP.lkasEnable)
+    r.mads.update(r.CS_prev)
+    update_test_alerts(r, r.CS_prev, alert_manager)
+    self.assertTrue(r.mads.active)
+    self.assertNotIn(ET.ENABLE, r.state_machine.current_alert_types)
+    self.assertEqual(alert_manager.current_alert.audible_alert, AudibleAlert.none)
+
+  def test_initial_full_engagement_selects_one_chime(self):
+    r = StagedRig()
+    r.start(3)
+    self.assertEqual(r.mode(), (True, True))
+    chime_starts = sum(now == AudibleAlert.engage and prev != AudibleAlert.engage
+                       for prev, now in itertools.pairwise((AudibleAlert.none, *r.alert_sounds)))
+    self.assertEqual(chime_starts, 1)
 
   def test_stalk_constants_match_panda_header(self):
     header = (Path(stalk.__file__).resolve().parents[2] / "safety/modes/rivian.h").read_text()
