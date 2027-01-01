@@ -11,7 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from tools.rivpilot import trial_manifest
-from tools.rivpilot.release_notes import ASSETS
+from tools.rivpilot.release_assets import archive_names, asset_names
 
 NOTES = """RivPilot 1.0 Build 17
 =====================
@@ -23,7 +23,7 @@ NOTES = """RivPilot 1.0 Build 17
 def git(cwd, *args):
   env = {name: value for name, value in os.environ.items() if not name.startswith('GIT_')}
   return subprocess.check_output(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', *args],
-                                 cwd=cwd, text=True, stderr=subprocess.DEVNULL, env=env).strip()
+                                 cwd=cwd, text=True, stderr=subprocess.DEVNULL, env=env, timeout=30).strip()
 
 
 class PackageTestCase(unittest.TestCase):
@@ -80,8 +80,11 @@ class PackageTestCase(unittest.TestCase):
     tree, receipt = self.build(directory, notes, add, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
     output = receipt.parent
     shutil.copy(tree / trial_manifest.QCOM_REPORT, output)
-    with tarfile.open(output / 'prebuilt.tar.gz', 'w:gz') as tar:
+    stamp = (tree / 'RIVPILOT_BUILD').read_text().strip()
+    tag = f'rivpilot-{stamp}' if kind != 'trial' else None
+    archive, checksum = archive_names(tag)
+    with tarfile.open(output / archive, 'w:gz') as tar:
       tar.add(tree, arcname='.')
-    (output / 'prebuilt.tar.gz.sha256').write_text(f"{trial_manifest.digest(output / 'prebuilt.tar.gz')}  prebuilt.tar.gz\n")
-    assert sorted(path.name for path in output.iterdir()) == sorted(ASSETS)
+    (output / checksum).write_text(f"{trial_manifest.digest(output / archive)}  {archive}\n")
+    assert sorted(path.name for path in output.iterdir()) == sorted(asset_names(tag))
     return output

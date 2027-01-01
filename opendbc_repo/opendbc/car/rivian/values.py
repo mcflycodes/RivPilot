@@ -7,6 +7,12 @@ from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries,
 from opendbc.car.vin import Vin
 
 
+# Rivian profile detents use otherwise unused button-event slots, emitted only on release.
+# The slots are distinct from speed-limit assist's cruise-button toggle bits.
+SCROLL_PROFILE_UP_BUTTON = structs.CarState.ButtonEvent.Type.leftBlinker
+SCROLL_PROFILE_DOWN_BUTTON = structs.CarState.ButtonEvent.Type.rightBlinker
+
+
 class WMI(StrEnum):
   RIVIAN_TRUCK = "7FC"
   RIVIAN_MPV = "7PD"

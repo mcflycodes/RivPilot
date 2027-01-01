@@ -1,7 +1,7 @@
 """What the software screens say about the installed build.
 
 updated.py writes these params too, but only where its git commands work: on a package without Git metadata it never gets
-that far. manager.py writes them first on every boot, from the metadata of the running build and in updated.py's format.
+that far. manager.py writes them first on every boot in updated.py's format, using the branch it reports in GitBranch.
 """
 import datetime
 import json
@@ -19,10 +19,11 @@ def commit_day(git_commit_date: str) -> str:
     return "unknown date"
 
 
-def installed_description(build_metadata) -> str:
+def installed_description(build_metadata, *, display_branch: str | None = None) -> str:
   """'version / branch / commit / date', as updated.py describes a checkout."""
   build = build_metadata.openpilot
-  return " / ".join((build.version or "unknown", build_metadata.channel or "unknown", build.git_commit[:7] or "unknown", commit_day(build.git_commit_date)))
+  branch = display_branch if display_branch is not None else build_metadata.channel
+  return " / ".join((build.version or "unknown", branch or "unknown", build.git_commit[:7] or "unknown", commit_day(build.git_commit_date)))
 
 
 def installed_release_notes(build_metadata) -> bytes:
@@ -30,8 +31,8 @@ def installed_release_notes(build_metadata) -> bytes:
   return parse_markdown(build_metadata.openpilot.release_notes).encode()
 
 
-def put_installed_info(params, build_metadata) -> None:
-  params.put("UpdaterCurrentDescription", installed_description(build_metadata), block=True)
+def put_installed_info(params, build_metadata, *, display_branch: str | None = None) -> None:
+  params.put("UpdaterCurrentDescription", installed_description(build_metadata, display_branch=display_branch), block=True)
   params.put("UpdaterCurrentReleaseNotes", installed_release_notes(build_metadata), block=True)
 
 

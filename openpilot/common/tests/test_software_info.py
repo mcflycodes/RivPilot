@@ -2,11 +2,12 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.markdown import parse_markdown
 from openpilot.common.software_info import commit_day, current_description, package_version, put_installed_info, with_product
-from openpilot.common.version import get_build_metadata
+from openpilot.common.version import get_build_metadata, get_display_branch
 
 NOTES = """RivPilot 1.0 Build 17
 =====================
@@ -21,15 +22,19 @@ class FakeParams(dict):
 
 
 class TestSoftwareInfo(unittest.TestCase):
-  def installed(self, notes=NOTES, **changes):
-    """The params after a first boot of a package that has no Git metadata, with nothing written by the updater."""
+  def installed(self, notes=NOTES, *, checkout_branch=None, **changes):
+    """The installed info at boot before any writes from the updater."""
     build = {"version": "RivPilot 1.0 Build 17", "release_notes": notes, "git_commit": "0123456789abcdef0123456789abcdef01234567",
              "git_commit_date": "'1798270851 2026-12-26 00:40:51 -0700'", **changes}
+    params = FakeParams()
     with tempfile.TemporaryDirectory() as directory:
       (Path(directory) / "build.json").write_text(json.dumps({"channel": "main", "openpilot": build}))
       metadata = get_build_metadata(directory)
-    params = FakeParams()
-    put_installed_info(params, metadata)
+      if checkout_branch is not None:
+        (Path(directory) / ".git").mkdir()
+      with patch("openpilot.common.version.get_short_branch", return_value=checkout_branch):
+        display_branch = get_display_branch(metadata.channel, directory)
+      put_installed_info(params, metadata, display_branch=display_branch)
     return params
 
   def test_description_without_git(self):
@@ -40,6 +45,14 @@ class TestSoftwareInfo(unittest.TestCase):
     for date in ("", "unknown", "''"):
       self.assertEqual(self.installed(git_commit_date=date)["UpdaterCurrentDescription"], "RivPilot 1.0 Build 17 / main / 0123456 / unknown date")
     self.assertEqual(commit_day("'99999999999999999999 x'"), "unknown date")
+
+  def test_checkout_branch_in_installed_description(self):
+    archive = self.installed()
+    for checkout_branch, expected in (("release", "release"), ("dev", "dev"), ("HEAD", "main")):
+      with self.subTest(checkout_branch=checkout_branch):
+        params = self.installed(checkout_branch=checkout_branch)
+        self.assertEqual(params["UpdaterCurrentDescription"], archive["UpdaterCurrentDescription"].replace(" / main / ", f" / {expected} / "))
+        self.assertEqual(params["UpdaterCurrentReleaseNotes"], archive["UpdaterCurrentReleaseNotes"])
 
   def test_notes_are_what_the_updater_shows(self):
     changelog = (Path(BASEDIR) / "CHANGELOG.md").read_text().split("\n\n", 1)[0]
