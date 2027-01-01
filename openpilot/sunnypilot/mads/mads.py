@@ -116,6 +116,12 @@ class ModularAssistiveDrivingSystem:
     self.events_sp.add(new_event)
 
   def update_rivian_alerts(self, alerts, clear_types):
+    if self.rivian_angle and self.staged_stalk and any(alert.alert_type == "lkasEnable/enable" for alert in alerts):
+      # Defend against a manual engagement overlapping an otherwise separate silent resume.
+      alerts[:] = [alert for alert in alerts if alert.alert_type != "silentLkasEnable/enable"]
+      # Expire the steering-off alert so it cannot return after the engagement alert ends.
+      clear_types.add(ET.USER_DISABLE)
+
     # Keep the native manual-speed warning and cancel chime together. End it immediately
     # when steering pauses, disengages, or ACC returns. EventsSP shares alert instances.
     if self.selfdrive.enabled or self.enabled:
@@ -339,7 +345,14 @@ class ModularAssistiveDrivingSystem:
       return
 
     if not self.CP.passive and self.selfdrive.initialized:
+      was_active = self.active
       self.enabled, self.active = self.state_machine.update()
+      # The MADS state machine normally leaves engagement alerts to active cruise.
+      if (self.rivian_angle and self.staged_stalk and self.selfdrive.enabled and not was_active and self.active and
+          self.events_sp.has(EventNameSP.lkasEnable)):
+        alert_types = self.selfdrive.state_machine.current_alert_types
+        if ET.ENABLE not in alert_types:
+          alert_types.append(ET.ENABLE)
 
     if self.staged_stalk and CS is not self.selfdrive.CS_prev and CS.carNotReady:
       self.selfdrive.state_machine.current_alert_types.append(ET.NO_ENTRY)

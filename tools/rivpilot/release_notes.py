@@ -18,11 +18,11 @@ from typing import NamedTuple
 
 from openpilot.system.ui.lib.rivpilot_brand import comma_version, format_stamp, format_version, parse_stamp
 
+from tools.rivpilot.release_assets import archive_names
+
 ROOT = Path(__file__).resolve().parents[2]
 KINDS = ('trial', 'dev', 'rc', 'release')
 RELEASE_REF = 'refs/heads/main'
-ASSETS = ('prebuilt.tar.gz', 'prebuilt.tar.gz.sha256', 'published-models.json', 'published-tree.json',
-          'qcom-model-verification.json', 'receipt.json')
 
 MAX_CHARS, MAX_LINES, MAX_LINKS, MIN_BULLETS = 3500, 35, 2, 3
 MAX_BODY_CHARS = 4500
@@ -138,10 +138,11 @@ def validate_human_notes(text, build_number) -> None:
     raise ValueError('CHANGELOG.md release notes: ' + '; '.join(problems))
 
 
-def render_github_notes(text, source_sha, archive_name='prebuilt.tar.gz', version=None) -> str:
+def render_github_notes(text, source_sha, archive_name=None, version=None) -> str:
   """The GitHub Release body: the notes as Markdown and a standard footer. version defaults to the notes' heading."""
   if not re.fullmatch(r'[0-9a-f]{40}', source_sha):
     raise ValueError('source_sha must be a full commit SHA')
+  archive_name = archive_name or archive_names()[0]
   heading, _, *notes = text.splitlines()
   body = '\n'.join([f'## {heading}', '', *(BULLET.sub(r'\1- \2', line) for line in notes), '',
                     '## Download and verify', '',
@@ -190,7 +191,8 @@ def main():
     # the later steps and jobs use these, never the inputs as they were typed; all three are empty for a trial
     print(f'build_number={inputs.number or ""}\nstage_number={inputs.stage_number or ""}\ntag={release_tag(stamp) if inputs.number else ""}')
   else:
-    args.out.write_text(render_github_notes(read_human_notes(args.changelog, inputs.number), args.source_sha, version=version))
+    archive, _ = archive_names(release_tag(stamp))
+    args.out.write_text(render_github_notes(read_human_notes(args.changelog, inputs.number), args.source_sha, archive_name=archive, version=version))
 
 
 if __name__ == '__main__':

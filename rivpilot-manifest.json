@@ -5,7 +5,7 @@
     "system_sha256": "087171b3819a383bde6fc67b82d4c81bd3f54a66c2cef377c641e527ac325078",
     "version": "20.8-sunnypilot.1"
   },
-  "build": "1.0-build-18",
+  "build": "1.0-build-19",
   "channel": "main",
   "files": {
     ".codespellignore": {
@@ -77,12 +77,12 @@
     },
     "ATTRIBUTION.md": {
       "mode": "644",
-      "sha256": "4d738cbd5ddc018b18eb82b48844d038dfb15ede6f7d35029f3938423d089595",
+      "sha256": "52b6a1402d10279d614678cd53db90c3edd0fb4ed1f8a1dc3870c902c089e312",
       "type": "file"
     },
     "CHANGELOG.md": {
       "mode": "644",
-      "sha256": "aa48cad6c0046c8738cc661b53ee7a059fbb314056eb833553e46210d65f7b65",
+      "sha256": "d35393731935960176e53009df00497f071d33d2cf60373b9e83ca7573281a28",
       "type": "file"
     },
     "LICENSE": {
@@ -97,7 +97,7 @@
     },
     "README.md": {
       "mode": "644",
-      "sha256": "345c1958b3ee44ee6e0a3d631af984cc3e9e1738fc11d369ad5cdd4ea86e4766",
+      "sha256": "3fcc253840c0a99eac1ae196bcb0f55423701dcd00078533ee21acbc2649e099",
       "type": "file"
     },
     "RELEASES.md": {
@@ -107,7 +107,7 @@
     },
     "RIVPILOT_BUILD": {
       "mode": "644",
-      "sha256": "86132ccc6e65f8824f75667a33cc922110637be328b45be662de2c564a82f436",
+      "sha256": "dc7c67675bb3ce54b31ff9ee9a9e98b1608a1fa6b9e11e2dc5a265b85ce93d35",
       "type": "file"
     },
     "SECURITY.md": {
@@ -122,7 +122,7 @@
     },
     "build.json": {
       "mode": "644",
-      "sha256": "4a7e6cd890c5740b877920829c0ca33d5adf871f49c350b6fb52ed343e310282",
+      "sha256": "6b68837f82e34470c15081be91eebfae0b2f746053d10b8c1cb45d6f3795a49e",
       "type": "file"
     },
     "common": {
@@ -164,7 +164,7 @@
     },
     "docs/INSTALLING.md": {
       "mode": "644",
-      "sha256": "fb620a6baafcd4318c15679e2dc7a8739dbc1f54e5a4f2fb323036d4c0a6c767",
+      "sha256": "c0c7c0da999ba016afdb187e0c69b47c44d909bc6ea5e5028a87e28b3aec1e93",
       "type": "file"
     },
     "docs/INTEGRATION.md": {
@@ -184,7 +184,7 @@
     },
     "docs/RELEASING.md": {
       "mode": "644",
-      "sha256": "92b966394f1b0c71f91d60655595750a8f231026cade7d905404e61fbdf0676b",
+      "sha256": "7615a350969bc85d469eb0b316102739276e75bdfea62fd0d1b5d7d538ab0c99",
       "type": "file"
     },
     "docs/RIVIAN_HARNESSES.md": {
@@ -194,7 +194,7 @@
     },
     "docs/RIVIAN_SPEED_LIMITS.md": {
       "mode": "644",
-      "sha256": "f99aa2b7d09a936a3e9a9f43b24c6bde1c001a98435bb82c383cda573698ec58",
+      "sha256": "94317671b72b92a88165a9db564d540398a5311903fa812ee22ea067f60cfa67",
       "type": "file"
     },
     "docs/RIVPILOT_1_0_TRIAL.md": {
@@ -328,7 +328,7 @@
     },
     "git_src_commit": {
       "mode": "644",
-      "sha256": "31525326eb4e40ecd7a2209e59af29ac000a244fb8f0c300a1a07a72d164d81f",
+      "sha256": "0ece107ab182f9c6473253080f0a0a5d656948bb5f1f0306862b67e3939d11a1",
       "type": "file"
     },
     "jetlink_repo": {
@@ -6527,7 +6527,7 @@
     },
     "opendbc_repo/opendbc/car/rivian/harness_carstate.py": {
       "mode": "644",
-      "sha256": "1546a41d2abc3495b3e7ecd37c2d4547a2ecb7b4b3b794f15392bf9aab3dc69c",
+      "sha256": "a495a99ba6b1d7d4d495173588353b90f2ceef7acd591cebfccb4f2515fb2e6f",
       "type": "file"
     },
     "opendbc_repo/opendbc/car/rivian/harness_controller.py": {
@@ -6581,7 +6581,7 @@
     },
     "opendbc_repo/opendbc/car/rivian/tests/test_harness.py": {
       "mode": "644",
-      "sha256": "ced3a8e65ff80dbf726122454951dda868b045d80d636529bec66fcd76b6904d",
+      "sha256": "041984051700e1c6847b80f8fba8e7677c737bae76d6cce684b29eca7cd08500",
       "type": "file"
     },
     "opendbc_repo/opendbc/car/rivian/tests/test_output.py": {
@@ -6621,7 +6621,7 @@
     },
     "opendbc_repo/opendbc/car/rivian/values.py": {
       "mode": "644",
-      "sha256": "e135d4ffe614ec2bfffd0cee11946be633654417bcb62f3987c45d26d3934621",
+      "sha256": "3108477e443a509dc1d07e01e825b5f6895f36e83879074e518c75e20be78a87",
       "type": "file"
     },
     "opendbc_repo/opendbc/car/rlog.capnp": {
@@ -9216,6 +9216,11 @@
       "sha256": "8679fa938aeecd513a71f249845e35bd93aa012565730f5a7e1d7c6288e6c36b",
       "type": "file"
     },
+    "openpilot/common/rivpilot_channels.py": {
+      "mode": "644",
+      "sha256": "4df4d5dd20cfd92da517c3fd21ff738fe6f14c7bd2a60bf8c8c53100dfd60507",
+      "type": "file"
+    },
     "openpilot/common/serial.py": {
       "mode": "644",
       "sha256": "b7d21d962aa109d2813bb43d135c8a0342afa82fa9776872cce339b9e0ddd3f8",
@@ -9228,7 +9233,7 @@
     },
     "openpilot/common/software_info.py": {
       "mode": "644",
-      "sha256": "2f24138feed189b22bf5352c5b65b31ac09ad0f987f820f0e5d1b7f429312a71",
+      "sha256": "7012e36c3779912807a758b31f127cfc85b7ae413fd04b356b07a8bcd8ad25b2",
       "type": "file"
     },
     "openpilot/common/spinner.py": {
@@ -9336,7 +9341,7 @@
     },
     "openpilot/common/tests/test_software_info.py": {
       "mode": "644",
-      "sha256": "f7787b887bb5f21c60f064f971ad109c4f604de8c2fc513245152688e96056a7",
+      "sha256": "58e93a4a2c4aa34e21f2035052120fcba2bb33e321a1a5a7c090e822e33b7efe",
       "type": "file"
     },
     "openpilot/common/tests/test_swaglog.cc": {
@@ -9444,7 +9449,7 @@
     },
     "openpilot/common/version.py": {
       "mode": "755",
-      "sha256": "9aa85e260e1d19e2d6bb73837b35f30edf1f52841a1256c3d2dbc27c989d83b5",
+      "sha256": "9eb4b2af6229ebe780d765ae3a3ea1e5faab58682b1e70ba1c360c5962eab752",
       "type": "file"
     },
     "openpilot/common/yuv.cc": {
@@ -10900,7 +10905,7 @@
     },
     "openpilot/selfdrive/controls/lib/desire_helper.py": {
       "mode": "644",
-      "sha256": "22e5c1cac8af79315eac6a1958c576cba642ab02af3047e66e30d8f24255cfee",
+      "sha256": "37a6030347acbd130ceb526a6c64e4406a12ca4a45457aa83de7b73ceefc22f8",
       "type": "file"
     },
     "openpilot/selfdrive/controls/lib/drive_helpers.py": {
@@ -11286,32 +11291,32 @@
     },
     "openpilot/selfdrive/locationd/models/generated/car.cpp": {
       "mode": "644",
-      "sha256": "75a28053f9cf68620a2d2282d2631fbb5f38d147e92afc66a4bd35800b3647b3",
+      "sha256": "c2b1cb32c23611e4a51065794677a5d9b4a16349a0f1c5b1a1f5e6ed85fad895",
       "type": "file"
     },
     "openpilot/selfdrive/locationd/models/generated/car.h": {
       "mode": "644",
-      "sha256": "1470008a04b77229a382da622937f8f7cd1a1b635f16f204f7638e2298f14a96",
+      "sha256": "661f6ef55077ceb0da704cdf33a2d794e8653d23487946998d08b914e89c5022",
       "type": "file"
     },
     "openpilot/selfdrive/locationd/models/generated/libcar.so": {
       "mode": "755",
-      "sha256": "9258e59c3b2168d28ee265fcdb9dbdff4910f6625810e6179e036d808ef5bbb8",
+      "sha256": "477b4e29992fd21883539943833a199ac2f16c5a4cc6e03418ea546c4c59d64a",
       "type": "file"
     },
     "openpilot/selfdrive/locationd/models/generated/libpose.so": {
       "mode": "755",
-      "sha256": "48258e69e192b70cfbbe752fc7f7b60bd70ed8018c4c2048fc9ba8d9a0b301ad",
+      "sha256": "de7d462f26c6f261625cad06b428bb75ea5de25d0359cf67ae844dd9ac552acb",
       "type": "file"
     },
     "openpilot/selfdrive/locationd/models/generated/pose.cpp": {
       "mode": "644",
-      "sha256": "24af528da1e24e4b0f1b36e6fced8428bdcfe2ca3681cbb65cba94ae3c3c5a0d",
+      "sha256": "c6dd7251c183216cd01bd99c225553d1bf657e6e06469614009ec9e402a26cae",
       "type": "file"
     },
     "openpilot/selfdrive/locationd/models/generated/pose.h": {
       "mode": "644",
-      "sha256": "bc4e97dd1d8e6091b379c8ba73ed610275169fde037797331c08f08d7a7eee5b",
+      "sha256": "8fa506f399ae0f4c9905cf40ab1fd6b21ea282cdb6c60c4ce26a59ad37555979",
       "type": "file"
     },
     "openpilot/selfdrive/locationd/models/pose_kf.py": {
@@ -11394,7 +11399,7 @@
     },
     "openpilot/selfdrive/modeld/modeld.py": {
       "mode": "755",
-      "sha256": "b731ab5f47ec350ac3a6a153045ca853030ee92092a743fff96dfd004e5a8157",
+      "sha256": "e511a1df87577cf2e4e57482e1c59e683b635d89a7f51e92c3262e07aa6a7662",
       "type": "file"
     },
     "openpilot/selfdrive/modeld/models": {
@@ -11672,7 +11677,7 @@
     },
     "openpilot/selfdrive/selfdrived/selfdrived.py": {
       "mode": "755",
-      "sha256": "98b306475094a5a04c70a1b4dc4d022716d98f52a32489d945d44cb515d44d88",
+      "sha256": "88a2f5ae8cb429c9b58df3cee8171da36f114bbdc2a5888d6fc330caae57be75",
       "type": "file"
     },
     "openpilot/selfdrive/selfdrived/state.py": {
@@ -11704,9 +11709,14 @@
       "sha256": "c488fb141bfb7188144a715a565aff5fac90aaca6743fa7607cb74d75ce1105c",
       "type": "file"
     },
+    "openpilot/selfdrive/selfdrived/tests/test_personality_scroll.py": {
+      "mode": "644",
+      "sha256": "f5faf857801f8a5622e98aaa664cd0d3b5bfc56bd1792fa11c49f31776e74159",
+      "type": "file"
+    },
     "openpilot/selfdrive/selfdrived/tests/test_staged_stalk.py": {
       "mode": "644",
-      "sha256": "96704fe00f1e70305d43093fbce2914aace759e1e49d2714ceaa03024ebfce40",
+      "sha256": "99219d00f2e2edf8a745be97ff0944ad693faecf89d785dcef04dc7691210ff1",
       "type": "file"
     },
     "openpilot/selfdrive/selfdrived/tests/test_state_machine.py": {
@@ -11972,7 +11982,7 @@
     },
     "openpilot/selfdrive/ui/layouts/settings/software.py": {
       "mode": "644",
-      "sha256": "3a51b164406e73de1a3709b8f7fa7f06aa55a2055c969b746253363443b67409",
+      "sha256": "f2c37290deceb0421ca0d8fc1da7a02b9a58f2d91c9cfc110f6ed8d01a5a0883",
       "type": "file"
     },
     "openpilot/selfdrive/ui/layouts/settings/toggles.py": {
@@ -12116,7 +12126,7 @@
     },
     "openpilot/selfdrive/ui/mici/layouts/settings/software.py": {
       "mode": "644",
-      "sha256": "b02746bce1f310320f42ba35f98a34bc5365b67ddcf16386fee96b99e0de580b",
+      "sha256": "a1ca86b4af21cf6d63ae619bfd5cbd6ce41f4975e555a88951327c77de703d14",
       "type": "file"
     },
     "openpilot/selfdrive/ui/mici/onroad": {
@@ -12373,7 +12383,7 @@
     },
     "openpilot/selfdrive/ui/sunnypilot/layouts/settings/software.py": {
       "mode": "644",
-      "sha256": "c5de9ed8fbdb5ff1fe0be2f0d284cc89ac0f2a8d921a95b232ceeec42c03290d",
+      "sha256": "d9d5f0a4c09d8e07661392353707462e8cd76a34fa0be880b5b25d4609a3233b",
       "type": "file"
     },
     "openpilot/selfdrive/ui/sunnypilot/layouts/settings/steering.py": {
@@ -12786,7 +12796,7 @@
     },
     "openpilot/selfdrive/ui/tests/diff/replay_script.py": {
       "mode": "644",
-      "sha256": "c4aac39954af058886ab27e40961b987aa1bfb88d25693eed2e2d0013de6035d",
+      "sha256": "3a911513060690e89c7a20c201fe9d90d03ec81bcba89fce02b2f8f25ab0020c",
       "type": "file"
     },
     "openpilot/selfdrive/ui/tests/profile_onroad.py": {
@@ -13015,7 +13025,7 @@
     },
     "openpilot/sunnypilot/mads/mads.py": {
       "mode": "644",
-      "sha256": "6f7446ae1dad96ccfa02d38df60f183a43796975031da3facc9d24b6c810cef4",
+      "sha256": "827dba19e406c988fece86372a7717b5b66ad4194412429c639772de17ae7332",
       "type": "file"
     },
     "openpilot/sunnypilot/mads/state.py": {
@@ -13220,7 +13230,7 @@
     },
     "openpilot/sunnypilot/modeld_v2/modeld.py": {
       "mode": "755",
-      "sha256": "86372e66d24b88852ac78901ba1a340ce2a2de845a199af9c6c8795e3acdbabc",
+      "sha256": "523facb586a105e45e0744367abb66c1f27ad85f51402d9a401341d59a500020",
       "type": "file"
     },
     "openpilot/sunnypilot/modeld_v2/modeld_base.py": {
@@ -14503,7 +14513,7 @@
     },
     "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_auto_lane_change.py": {
       "mode": "644",
-      "sha256": "ee441a15766d3a87ef8b3697d2b575c0901001cb856770039e402d0ca58cec82",
+      "sha256": "755f774b9eb8bdc8e5d42ba3e456eb9958357b0797c087f07b22f029ab51340a",
       "type": "file"
     },
     "openpilot/sunnypilot/selfdrive/controls/lib/tests/test_blinker_pause_lateral.py": {
@@ -15678,7 +15688,7 @@
     },
     "openpilot/system/manager/manager.py": {
       "mode": "755",
-      "sha256": "927a273c01041c13a9dc70db83d39961f857169ccb0bf9e2adc2f89c80fb627e",
+      "sha256": "b99e8601b919194043db739b19b17a655f65eeae5df4a9c885bb585fbaffefa5",
       "type": "file"
     },
     "openpilot/system/manager/process.py": {
@@ -19469,7 +19479,7 @@
     },
     "third_party/wireguard/README.md": {
       "mode": "644",
-      "sha256": "12e06775ac852c23385ad8331a1dc40206f78f615364d27bce33642cfb47d93f",
+      "sha256": "04417180f94792425b3e8bc646a8ab3cc8cab171d0009abdbdec791683f8a8dd",
       "type": "file"
     },
     "third_party/wireguard/SHA256SUMS": {
@@ -26098,7 +26108,7 @@
     },
     "tools/rivpilot/build-trial-arm.sh": {
       "mode": "755",
-      "sha256": "bf0ab79c26041ffe73912305e59dc787dc168ebb0e6e11e0aa18fdf4920e1833",
+      "sha256": "bc2153b89abfdcf79815a573486247e8cf23b660ff3918ce4043d28ddfd21c3f",
       "type": "file"
     },
     "tools/rivpilot/check-models-offroad.py": {
@@ -26113,12 +26123,12 @@
     },
     "tools/rivpilot/check_workflows.py": {
       "mode": "755",
-      "sha256": "a29903213c15532f40dacb677458b93475b1de1fbb19de65a2d8616d9e068252",
+      "sha256": "9b6975f6aa46023459de14169b4d2f8768d24483f4ecef7e27f04903e2f35948",
       "type": "file"
     },
     "tools/rivpilot/prebuilt_branch.py": {
       "mode": "755",
-      "sha256": "2168aee04f0892f140932927ca89a3b9c5625eead269e1a1cbef8ba8fe8d05a6",
+      "sha256": "ccb2dc7c54e347486e5428513120f516ad5bb66fa50c391d888096a9bc405657",
       "type": "file"
     },
     "tools/rivpilot/prepare_wireguard_bump.py": {
@@ -26128,7 +26138,7 @@
     },
     "tools/rivpilot/promote-prebuilt-branch.sh": {
       "mode": "755",
-      "sha256": "132da5f746f060ab4f54764789bb99b60a982b1dc6037e8dfd630ff9397a46cb",
+      "sha256": "88d919eee00a894ecc7ceabe06447d151936985ca39bfcce75cde8fbfecac07b",
       "type": "file"
     },
     "tools/rivpilot/publish-release.sh": {
@@ -26138,7 +26148,7 @@
     },
     "tools/rivpilot/publish_github.py": {
       "mode": "755",
-      "sha256": "89ce2188ef819e3343297143a811be37abba4068dea471f415135a2908ff8fa9",
+      "sha256": "4ffca9d0612210de71851714003a7e5412b79ceeb4a8e6e20d1a952fea5baf16",
       "type": "file"
     },
     "tools/rivpilot/qcom_pickle_compare.py": {
@@ -26146,9 +26156,14 @@
       "sha256": "47d53e6422dcf2e5bd918a709872259776d175c1c2c37c56f9a416d673e32145",
       "type": "file"
     },
+    "tools/rivpilot/release_assets.py": {
+      "mode": "644",
+      "sha256": "a254ad8ef3c4a0771e0dd40b39e58e7f8681bb7f5fc47ec9f6c473c124c69a02",
+      "type": "file"
+    },
     "tools/rivpilot/release_notes.py": {
       "mode": "755",
-      "sha256": "97502076ac094f29e8e7f5a155d7c869bfc19586fc24529658efd5faeb258f1d",
+      "sha256": "da69881df2952b7276b32ff8b47efe094d289cc13a8ca187a6b0b89ed5cbe533",
       "type": "file"
     },
     "tools/rivpilot/resolve_wireguard_upstream.py": {
@@ -26172,7 +26187,12 @@
     },
     "tools/rivpilot/tests/package.py": {
       "mode": "644",
-      "sha256": "49cc6fde7dbb2e5adf1de180f810dd4fa5442f25552b77796339aa260127a83f",
+      "sha256": "b7024bd89f247901574f76de00dae37703dc6e0afec469d978a59ca6e18555a9",
+      "type": "file"
+    },
+    "tools/rivpilot/tests/test_channels.py": {
+      "mode": "644",
+      "sha256": "74b4faad9a3c4d899287f42fd2524e681554102fb974d8bc530c911f39a66ec1",
       "type": "file"
     },
     "tools/rivpilot/tests/test_check_models_offroad.py": {
@@ -26187,12 +26207,12 @@
     },
     "tools/rivpilot/tests/test_prebuilt_branch.py": {
       "mode": "644",
-      "sha256": "2216f26585cd4d6198cbc9702ece24c4604bb9196dae83c73259331b42a0fbde",
+      "sha256": "80db166452c52ae8098b8c868848d923117b265f5ed3de30e25e7368ed86ab49",
       "type": "file"
     },
     "tools/rivpilot/tests/test_publish_release.py": {
       "mode": "644",
-      "sha256": "6a531445264e658b008bcb44eee17295212e6a823a8ca74c591fea2a81f79e58",
+      "sha256": "caa4fce92761fc601c95056f4aea15ca3032db617a9d5de8d029a7e0649127eb",
       "type": "file"
     },
     "tools/rivpilot/tests/test_qcom_pickle_compare.py": {
@@ -26217,7 +26237,7 @@
     },
     "tools/rivpilot/tests/test_workflow_branch.py": {
       "mode": "644",
-      "sha256": "7004762961a33c4ca7c842d13ee4163e2c5f769e404adc306a75d99f0b5507a9",
+      "sha256": "6801bb7d3f3f55e03f4ab5ae0c1d5a7f6cb26fd1c6b6fd5e2eeb843f27d9c32d",
       "type": "file"
     },
     "tools/rivpilot/trial_manifest.py": {
@@ -26541,17 +26561,17 @@
     "tinygrad": "8ece463716190a5ccc93d6a0f3894b97f726eae2"
   },
   "qcom_cpu_parity": false,
-  "source_files_verified": 4428,
-  "source_sha": "11eecad7c75e240df7024d8814e2e0a58eee1077",
+  "source_files_verified": 4432,
+  "source_sha": "5589b057009bac1606efe852c1b9906ef2b223b8",
   "submodules": {
     "jetlink_repo": "c4261f1b319141aee654194625a6d95c15c33667",
     "msgq_repo": "5ae2281f6f2af3b3540eacd37c3365db88638b8d",
-    "opendbc_repo": "12c2ee2ef0560ac3384038be87e368281427f09b",
+    "opendbc_repo": "fa27bd6bfbfa28ce2646686e8f8056718c1744b0",
     "openpilot/sunnypilot/neural_network_data": "03cac2d30e111e0689c0429cb8c1fe6cb5a905af",
     "panda": "bb6cef0d604324b515f60f48cf1aba281b3f4e9d",
     "rednose_repo": "b0113ffe5e0cd161275c9216351c75ded5230cdc",
     "teleoprtc_repo": "f19ceb4553d1d9ccd46cc86f47483564814423ec",
     "tinygrad_repo": "8ece463716190a5ccc93d6a0f3894b97f726eae2"
   },
-  "version": "RivPilot 1.0 Build 18"
+  "version": "RivPilot 1.0 Build 19"
 }

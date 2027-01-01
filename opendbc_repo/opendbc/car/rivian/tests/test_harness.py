@@ -459,15 +459,72 @@ class TestSetSpeed(unittest.TestCase):
     truck.run(WHEEL_BUTTONS_TIMEOUT_NS // DT_NS + 2)
     self.assertFalse(truck.car_state.buttonEvents)
 
-  def test_gap_button(self):
+  def _scroll_events(self, counter):
+    self.truck.scroll = counter
+    self.truck.step()
+    events = self.truck.car_state.buttonEvents
+    self.assertFalse(any(event.pressed for event in events))
+    return [event.type for event in events]
+
+  def test_scroll_starts_at_received_baseline_and_keeps_direction(self):
+    self.truck.scroll = 37
+    self.truck.step()
+    self.assertEqual(self._scroll_events(37), [])
+    self.assertEqual(self._scroll_events(38), [ButtonType.leftBlinker])
+    self.assertEqual(self._scroll_events(38), [])
+    self.assertEqual(self._scroll_events(37), [ButtonType.rightBlinker])
+
+  def test_scroll_wraps_through_255_in_both_directions(self):
+    self.truck.scroll = 0
+    self.truck.run(10)
+    for counter, expected in (
+      (1, [ButtonType.leftBlinker]), (2, [ButtonType.leftBlinker]),
+      (0, [ButtonType.rightBlinker] * 2), (255, [ButtonType.rightBlinker]),
+      (255, []), (255, []), (254, [ButtonType.rightBlinker]),
+      (255, [ButtonType.leftBlinker]), (0, [ButtonType.leftBlinker]),
+      (255, [ButtonType.rightBlinker]), (0, [ButtonType.leftBlinker]),
+    ):
+      with self.subTest(counter=counter, expected=expected):
+        self.assertEqual(self._scroll_events(counter), expected)
+
+  def test_scroll_emits_one_release_per_detent_in_a_jump(self):
+    self.truck.scroll = 0
+    self.truck.run(10)
+    self.assertEqual(self._scroll_events(3), [ButtonType.leftBlinker] * 3)
+    self.assertEqual(self._scroll_events(254), [ButtonType.rightBlinker] * 5)
+    self.assertEqual(self._scroll_events(254), [])
+
+  def test_scroll_ignores_glitches_and_resyncs(self):
+    self.truck.scroll = 0
+    self.truck.run(10)
+    self.assertEqual(self._scroll_events(50), [])
+    self.assertEqual(self._scroll_events(51), [ButtonType.leftBlinker])
+    self.assertEqual(self._scroll_events(10), [])
+    self.assertEqual(self._scroll_events(0), [])
+    self.assertEqual(self._scroll_events(1), [ButtonType.leftBlinker])
+
+  def test_scroll_keeps_frame_order_in_a_can_batch(self):
     truck = self.truck
+    truck.scroll = 0
     truck.run(10)
-    self.assertEqual(len(truck.car_state.buttonEvents), 0)
-    truck.scroll = 3
-    truck.step()
-    self.assertEqual([b.type for b in truck.car_state.buttonEvents], [ButtonType.gapAdjustCruise])
-    truck.step()
-    self.assertEqual(len(truck.car_state.buttonEvents), 0)
+    packer = truck.packers["alt"]
+    truck.send_buttons = False
+    forwards = [packer.make_can_msg("WheelButtons_Fwd", 1, {"RightButton_Scroll": counter}) for counter in (1, 2, 1)]
+    truck.step(extra_rx=forwards)
+    self.assertEqual([(b.type, b.pressed) for b in truck.car_state.buttonEvents],
+                     [(ButtonType.leftBlinker, False), (ButtonType.leftBlinker, False), (ButtonType.rightBlinker, False)])
+    self.assertEqual(self._scroll_events(1), [])
+
+  def test_scroll_is_quiet_while_stale_and_recovers_from_counter_reset(self):
+    truck = self.truck
+    truck.scroll = 10
+    truck.run(10)
+    truck.send_buttons = False
+    for counter in range(WHEEL_BUTTONS_TIMEOUT_NS // DT_NS + 2):
+      self.assertEqual(self._scroll_events(counter), [])
+    truck.send_buttons = True
+    self.assertEqual(self._scroll_events(0), [])
+    self.assertEqual(self._scroll_events(1), [ButtonType.leftBlinker])
 
   def _drive_then_cancel(self):
     truck = self.truck

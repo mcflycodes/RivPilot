@@ -554,6 +554,8 @@ def main(demo=False):
       left_edge, right_edge = RELC.update_and_fill(modelv2_send.modelV2, mdv2sp_send.modelDataV2SP, v_ego)
       turn_clear_pending = turn_clear_pending or DH.turn_frames > 0
       DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, left_edge, right_edge)
+      mdv2sp = mdv2sp_send.modelDataV2SP
+      mdv2sp.leftLaneChangeEdgeBlock, mdv2sp.rightLaneChangeEdgeBlock = DH.road_edge_lane_change_blocks(left_edge, right_edge)
       turn_clear_pending = clear_finished_turn(turn_clear_pending, DH.turn_frames, desire_state, local_model, small_model)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction

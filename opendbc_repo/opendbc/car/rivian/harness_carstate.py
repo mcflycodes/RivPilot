@@ -7,7 +7,7 @@ from opendbc.car import Bus, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.rivian.lateral_grant import LateralGrant
 from opendbc.car.rivian.stalk import ACC_MIN_ENGAGE_SPEED, DOWN_TWO_HOLD_FRAMES, LATERAL_ENGAGE_MIN_SPEED_MS, LATERAL_SPEED_SAMPLES, StalkRequestFilter
-from opendbc.car.rivian.values import DBC, RivianFlags
+from opendbc.car.rivian.values import DBC, RivianFlags, SCROLL_PROFILE_UP_BUTTON, SCROLL_PROFILE_DOWN_BUTTON
 from opendbc.car.rivian.acc_fault_recorder import AccFaultRecorder
 from opendbc.car.rivian.torque_rt import LONG_REFUSED_CYCLES, TORQUE_PROBE, refused_torque_parser
 from opendbc.sunnypilot.car.rivian.values import RivianFlagsSP
@@ -35,6 +35,7 @@ BSM_TIMEOUT_NS = 500_000_000
 # The steering wheel buttons are forwarded on bus 1 at 20 Hz. A forward that has been quiet this long is not a
 # held button: the last frame seen says nothing about the wheel any more.
 WHEEL_BUTTONS_TIMEOUT_NS = 250_000_000
+SCROLL_MAX_STEP = 5
 
 
 class HarnessCarState:
@@ -83,7 +84,7 @@ class HarnessCarState:
     self.last_buttons_ns = 0
     self.increase_counter = 0
     self.decrease_counter = 0
-    self.distance_button = 0
+    self.right_scroll_prev: int | None = None
     # Until a fresh frame shows a button released, a press of it is not taken: at startup, and after the forward
     # went quiet, a "pressed" frame may be the tail of a press that began unseen.
     self.increase_needs_release = True
@@ -250,12 +251,18 @@ class HarnessCarState:
 
     self.last_buttons_ns = last_seen
 
-    # distance scroll wheel
-    right_scroll = buttons["RightButton_Scroll"]
-    if fresh and right_scroll != 255:
-      if self.distance_button != right_scroll:
-        button_events.append(structs.CarState.ButtonEvent(pressed=False, type=ButtonType.gapAdjustCruise))
-      self.distance_button = right_scroll
+    if fresh and received:
+      # The wheel holds its position between detents. Use every fresh sample in arrival order.
+      for sample in cp_park.vl_all["WheelButtons_Fwd"]["RightButton_Scroll"]:
+        position = int(sample)
+        previous = self.right_scroll_prev
+        self.right_scroll_prev = position
+        if previous is None:
+          continue
+        step = (position - previous + 128) % 256 - 128
+        if 0 < abs(step) <= SCROLL_MAX_STEP:
+          button_type = SCROLL_PROFILE_UP_BUTTON if step > 0 else SCROLL_PROFILE_DOWN_BUTTON
+          button_events.extend(structs.CarState.ButtonEvent(pressed=False, type=button_type) for _ in range(abs(step)))
 
     increase = fresh and buttons["RightButton_RightClick"] == 2
     decrease = fresh and buttons["RightButton_LeftClick"] == 2

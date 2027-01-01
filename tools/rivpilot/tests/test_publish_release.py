@@ -13,11 +13,13 @@ from unittest.mock import patch
 
 from tools.rivpilot import publish_github
 from tools.rivpilot.publish_github import GitHubError
-from tools.rivpilot.release_notes import ASSETS, ROOT
+from tools.rivpilot.release_assets import archive_names, asset_names
+from tools.rivpilot.release_notes import ROOT
 from tools.rivpilot.tests.fake_github import FakeGitHub
 from tools.rivpilot.tests.package import NOTES, PackageTestCase, git
 
 TAG = 'rivpilot-1.0-build-17'
+ASSETS = asset_names(TAG)
 TITLE = 'RivPilot 1.0 Build 17'
 
 
@@ -66,10 +68,12 @@ class TestPublishRelease(PackageTestCase):
     self.assertEqual((release['tag_name'], release['name'], release['draft'], release['prerelease']), (tag, title, False, prerelease))
     self.assertEqual(release['latest'], 'false' if prerelease else 'true')
     self.assertEqual(self.github.tags, {tag: self.sha})
-    self.assertEqual(sorted(asset['name'] for asset in release['assets']), sorted(ASSETS))
+    self.assertEqual(sorted(asset['name'] for asset in release['assets']), sorted(asset_names(tag)))
     for asset in release['assets']:
       content = (self.directory / asset['name']).read_bytes()
       self.assertEqual((asset['state'], asset['size'], asset['digest']), ('uploaded', len(content), f'sha256:{hashlib.sha256(content).hexdigest()}'))
+    archive, checksum = archive_names(tag)
+    self.assertIn(f'Download `{archive}` and `{checksum}`', release['body'])
     self.assertIn(f'{title} · Source commit `{self.sha[:8]}`', release['body'])
 
   def test_publishes_each_kind_through_a_draft(self):
@@ -79,7 +83,23 @@ class TestPublishRelease(PackageTestCase):
         self.assertIn(f'Published and verified: https://github.com/mcflycodes/RivPilot/releases/tag/{TAG}{suffix}', self.publish())
         self.assert_published(TAG + suffix, TITLE + name, kind != 'release')
         # an empty draft, six uploads that replace nothing, and publishing last
-        self.assertEqual(github.steps(), ['release create', *(f'upload {name}' for name in ASSETS), 'publish'])
+        self.assertEqual(github.steps(), ['release create', *(f'upload {name}' for name in asset_names(TAG + suffix)), 'publish'])
+
+  def test_new_official_release_requires_versioned_assets(self):
+    self.package('release', '19')
+    tag = 'rivpilot-1.0-build-19'
+    archive, checksum = archive_names(tag)
+    self.assertEqual((archive, checksum), (f'{tag}.tar.gz', f'{tag}.tar.gz.sha256'))
+    path = self.directory / archive
+    old_path = path.rename(self.directory / 'prebuilt.tar.gz')
+    self.untouched(f'{archive} is missing')
+    old_path.rename(path)
+    record = (self.directory / checksum).read_text()
+    (self.directory / checksum).write_text(record.replace(archive, 'prebuilt.tar.gz'))
+    self.untouched('must be exactly one line')
+    (self.directory / checksum).write_text(record)
+    self.publish()
+    self.assert_published(tag, 'RivPilot 1.0 Build 19')
 
   def test_refuses_a_checksum_file_that_vouches_for_something_else(self):
     checksum = self.directory / 'prebuilt.tar.gz.sha256'
@@ -120,6 +140,10 @@ class TestPublishRelease(PackageTestCase):
     self.untouched('set RIVPILOT_RELEASE_KIND', RIVPILOT_RELEASE_KIND='')
     self.untouched('never published', RIVPILOT_RELEASE_KIND='trial', RIVPILOT_BUILD_NUMBER='')
     self.untouched('the package is 1.0-build-17, not 1.0-build-18', RIVPILOT_BUILD_NUMBER='18')
+    rc_archive, rc_checksum = archive_names(f'{TAG}-rc1')
+    archive, checksum = archive_names(TAG)
+    (self.directory / rc_archive).write_bytes((self.directory / archive).read_bytes())
+    (self.directory / rc_checksum).write_text((self.directory / checksum).read_text().replace(archive, rc_archive))
     self.untouched('the package is 1.0-build-17, not 1.0-build-17-rc1', RIVPILOT_RELEASE_KIND='rc', RIVPILOT_STAGE_NUMBER='1')
     git(self.checkout, 'commit', '-q', '--allow-empty', '-m', 'later')
     self.untouched('the package is from commit')
