@@ -100,16 +100,20 @@ or down for a slower one. Each notch moves one step. The selection stops at Rela
 and Aggressive. The profile name appears briefly, and RivPilot saves your choice. You can also tap
 **driving personality** in **Settings → Driving** while offroad.
 
-| Profile | Driving feel | Default following gap | Default Assist offset (Profile mode) |
+| Profile | Driving feel | Default following gap | Assist offset in Profile mode |
 | --- | --- | --- | --- |
 | Relaxed | Gentler acceleration | Stock (0%) | +0% |
 | Standard | Recommended default | 5% closer | +8% |
 | Aggressive | Firmer gas and braking | 10% closer | +15% |
 
-Following adjustments change the time gap from stock. A closer gap leaves less
-room if the vehicle ahead brakes hard. The Assist offsets apply when **limit offset**
-is set to **profile** (the default). You can pick one fixed percentage for all three
-profiles. Assist never raises your chosen set speed.
+Following adjustments are relative to each profile's stock time gap. Aggressive
+already uses a shorter stock gap (1.25 s versus 1.45 s for Relaxed and Standard).
+A closer gap leaves less room if the vehicle ahead brakes hard.
+
+The offsets in the table apply when **limit offset** shows **profile**. On a fresh
+install, it can show **0%**, which caps every profile at the camera-read limit in
+Assist. Tap **limit offset** while offroad to pick **profile** or a fixed
+percentage. Assist never raises your chosen set speed.
 
 In **Settings → Driving** while offroad, use **speed limits**, **limit offset**,
 and **stop gap**. Use **relaxed follow** and **relaxed speed** or the matching
@@ -232,9 +236,9 @@ for pinned upstream commits and versions.
 ### Data and Sunnylink defaults
 
 Sunnylink is off by default. To use it, opt in and register under **Settings → Sunnylink**.
-Its separate file uploader also starts off and requires its own opt-in. Regular
-comma uploads can run onroad by default. Their on-road toggle controls when
-uploads run. Review the upload and data collection settings directly if you
-want uploads disabled. [sunnypilot's upstream data and logging notes](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md)
+Its separate file uploader also starts off and requires its own opt-in. Regular comma
+uploads can run onroad by default; the on-road uploads toggle controls when regular
+uploads run, and turning it off limits regular uploads to offroad rather than disabling
+them. For what upstream logs and uploads, see [sunnypilot's upstream data and logging notes](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md).
 
 Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the work RivPilot is built on.

@@ -6,7 +6,7 @@ On comma four, open **Settings → Driving** while offroad. On the larger displa
 - **Information** (default) displays the accepted sign. Speed is unaffected until you choose Assist. A thought bubble means the limit is remembered from the last sign and may be outdated.
 - **Assist** also lowers the cruise maximum when openpilot controls acceleration. With stock ACC it only displays the sign.
 
-**Limit offset** uses Profile on a fresh Assist opt-in (Aggressive +15%, Standard +8%, Relaxed +0%). Choose a percentage for the same offset in every profile. The sign shows the limit before the offset. The driver’s set speed and the vehicle ceiling always apply. Autospeed can choose a lower speed. Normal cruise jerk and deceleration limits apply, so actual speed may exceed the target during a slowdown.
+When **limit offset** shows **profile**, Assist uses the selected driving profile's offset (Relaxed +0%, Standard +8%, Aggressive +15%). On a fresh install, it can start at a fixed **0%**. Tap **limit offset** while offroad to choose **profile** or a fixed percentage for all profiles. The sign shows the limit before the offset. The driver’s set speed and the vehicle ceiling always apply. Autospeed can choose a lower speed. Normal cruise jerk and deceleration limits apply, so actual speed may exceed the target during a slowdown.
 
 Only the truck camera supplies limits. A reading must remain sound for two seconds, within 5.5 m/s to 85 mph or 140 km/h in the cluster units. After a cap lifts, the normal cruise acceleration and jerk limits apply immediately. The driving model, curves or a lead vehicle can still limit acceleration.
 
