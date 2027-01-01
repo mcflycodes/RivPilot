@@ -1,16 +1,9 @@
 #!/usr/bin/env python3
-"""Put a published release on the rivpilot-1.0-prebuilt branch, which devices clone and update from.
-Usually run through promote-prebuilt-branch.sh.
+"""Promote a verified published build to RivPilot's OTA channels.
 
-TAG is an official release, like rivpilot-1.0-build-17. Its files are downloaded from the GitHub Release and verified, then
-committed on top of the branch exactly as packaged. The commit is exported and verified again before it is pushed. A
-release candidate, a dev build, a trial, a draft or an older build than the branch holds is refused.
-
-Running it again is safe: when the branch already holds this release, nothing is pushed. A push is never forced.
-
-The push uses GH_TOKEN if it is set, otherwise the credentials git is set up with (gh auth setup-git).
-
-  tools/rivpilot/promote-prebuilt-branch.sh rivpilot-1.0-build-17
+By default, official releases advance release and dev together. Dev builds and release candidates advance dev.
+A branch only advances to a newer build, using non-force pushes. Missing branches require --allow-create.
+Use --branch to seed a single channel or mirror an official release to the legacy prebuilt branch for migration.
 """
 
 import argparse
@@ -21,13 +14,15 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from openpilot.common.rivpilot_channels import LEGACY_PREBUILT_BRANCH, RIVPILOT_PUBLIC_CHANNELS
 from openpilot.system.ui.lib.rivpilot_brand import format_version, parse_stamp
 from tools.rivpilot import trial_manifest
 from tools.rivpilot.publish_github import REPO, GitHubError, api, gh, open_package, run, tag_commit, wrong_assets
 
-BRANCH = 'rivpilot-1.0-prebuilt'
+BRANCH = 'release'
+PROMOTION_BRANCHES = (*RIVPILOT_PUBLIC_CHANNELS, LEGACY_PREBUILT_BRANCH)
 REMOTE = f'https://github.com/{REPO}.git'
-OFFICIAL_TAG = re.compile(r'rivpilot-(1\.0-build-[1-9][0-9]{0,3})')
+TAG = re.compile(r'rivpilot-(1\.0-build-[1-9][0-9]{0,3}(?:-(?:rc|dev)[1-9][0-9]{0,2})?)')
 # files that would change what a checkout holds, or run in the repository
 UNSAFE = re.compile(r'(?:.*/)?\.git(?:attributes|modules)?(?:/.*)?|\.github/workflows/.*')
 BOT = {'NAME': 'github-actions[bot]', 'EMAIL': '41898282+github-actions[bot]@users.noreply.github.com'}
@@ -82,9 +77,9 @@ class Repository:
   def git_remote(self, *args):
     return self._run([*self.network_options, *args], self.network, NETWORK_TIMEOUT)
 
-  def head(self) -> str | None:
+  def head(self, branch=BRANCH) -> str | None:
     """The commit the branch is at on the remote, None if there is no such branch."""
-    lines = self.git_remote('ls-remote', '--', self.remote, f'refs/heads/{BRANCH}').splitlines()
+    lines = self.git_remote('ls-remote', '--', self.remote, f'refs/heads/{branch}').splitlines()
     return lines[0].split('\t')[0] if lines else None
 
 
@@ -96,17 +91,41 @@ def version_order(stamp) -> tuple[list[int], int]:
   return [int(part) for part in build.comma.split('.')], build.number
 
 
-def check_newer(repository, head, stamp) -> None:
-  """A device follows the branch wherever it goes, so it only ever goes forward."""
+def channel_branches_for_kind(kind: str) -> tuple[str, ...]:
+  if kind == 'release':
+    return RIVPILOT_PUBLIC_CHANNELS
+  if kind in ('dev', 'rc'):
+    return ('dev',)
+  return ()
+
+
+def dev_order(stamp) -> tuple[int, int, int]:
+  build = parse_stamp(stamp)
+  if build is None or build.comma != '1.0' or build.number is None:
+    raise ValueError(f'{stamp!r} is not a numbered RivPilot 1.0 build')
+  return build.number, {'dev': 0, 'rc': 1, 'release': 2}[build.kind], build.stage_number or 0
+
+
+def branch_order(branch, stamp):
+  if branch == 'dev':
+    return dev_order(stamp)
+  if branch in ('release', LEGACY_PREBUILT_BRANCH):
+    return version_order(stamp)
+  raise ValueError(f'unsupported promotion branch: {branch!r}')
+
+
+def check_newer(repository, head, stamp, branch=BRANCH) -> None:
+  """Devices follow their channel, so a promotion must advance it."""
   current = json.loads(repository.git('show', f'{head}:build.json'))['rivpilot']['stamp']
-  if version_order(current) >= version_order(stamp):
-    raise ValueError(f'{BRANCH} holds {current}: {stamp} is not newer. The branch only goes forward: ship a fix under the next number.')
+  if branch_order(branch, current) >= branch_order(branch, stamp):
+    raise ValueError(f'{branch} holds {current}: {stamp} is not newer. The branch only goes forward.')
 
 
-def check_commit(repository, commit, tree, receipt) -> None:
+def check_commit(repository, commit, tree, receipt, scratch) -> None:
   """Export the commit as a clone would hold it and run the strict package check on it. Git keeps no empty directories, so
   the ones the manifest lists are made first; everything else must already be there, and nothing more."""
-  archive, export = repository.work / 'export.tar.gz', repository.work / 'export'
+  scratch.mkdir()
+  archive, export = scratch / 'export.tar.gz', scratch / 'export'
   repository.git('archive', '--format=tar.gz', '-1', '-o', str(archive), commit)
   trial_manifest.extract(archive, export)
   for name, entry in sorted(trial_manifest.load_manifest(tree)['files'].items()):
@@ -116,71 +135,91 @@ def check_commit(repository, commit, tree, receipt) -> None:
   trial_manifest.verify(export, receipt)
 
 
-def promote_tree(tree, receipt, tag, remote, work) -> tuple[str, bool]:
-  """Commit a verified package on top of the branch and push it. Returns the branch's commit and whether it is new."""
+def promote_tree(tree, receipt, tag, remote, work, *, branches=(BRANCH,), allow_create=False) -> dict[str, str]:
+  """Verify each channel commit before publishing any of them in one atomic, non-force push."""
   stamp, provenance = (tree / 'RIVPILOT_BUILD').read_text().strip(), json.loads(receipt.read_text())
+  if not branches or len(branches) != len(set(branches)):
+    raise ValueError('choose at least one distinct promotion branch')
   if unsafe := [name for name in trial_manifest.load_manifest(tree)['files'] if UNSAFE.fullmatch(name)]:
     raise ValueError(f'these files cannot be on the branch: {unsafe[:5]}')
   repository = Repository(work, remote)
-  head = repository.head()
-  if head:
-    repository.git_remote('fetch', '-q', '--depth=1', '--no-tags', '--', remote, f'refs/heads/{BRANCH}')
+  heads = {}
+  for branch in branches:
+    branch_order(branch, stamp)
+    head = heads[branch] = repository.head(branch)
+    if head is None:
+      if not allow_create:
+        raise ValueError(f'{branch} does not exist: seed it explicitly with --allow-create')
+      if branch == LEGACY_PREBUILT_BRANCH:
+        raise ValueError('only an existing legacy branch can be mirrored')
+      continue
+    repository.git_remote('fetch', '-q', '--depth=1', '--no-tags', '--', remote, f'refs/heads/{branch}')
     if repository.git('rev-parse', 'FETCH_HEAD') != head:
-      raise ValueError(f'{BRANCH} moved while it was read: run this again')
+      raise ValueError(f'{branch} moved while it was read: run this again')
+    check_newer(repository, head, stamp, branch)
 
-  # The verified package itself is the work tree. Forced: the package ships .gitignore files that name its built files.
+  # Ignore package .gitignore files when staging, since they omit files the built tree must carry.
   repository.git(f'--work-tree={tree}', 'add', '--all', '--force', '--', '.', cwd=tree)
   content = repository.git('write-tree')
-  if head and repository.git('rev-parse', f'{head}^{{tree}}') == content:
-    check_commit(repository, head, tree, receipt)
-    return head, False
-  if head:
-    check_newer(repository, head, stamp)
-
   message = (f'{format_version(stamp)}\n\nSource: {provenance["source_sha"]}\nRelease: https://github.com/{REPO}/releases/tag/{tag}\n' +
              f'Manifest-SHA256: {provenance["manifest_sha256"]}\n')
-  commit = repository.git('commit-tree', content, *(['-p', head] if head else []), '-F', '-', input=message)
-  if repository.git('rev-list', '--parents', '-n1', commit).split() != [commit, *([head] if head else [])]:
-    raise ValueError('the new commit does not follow the branch')
-  check_commit(repository, commit, tree, receipt)
+  commits = {}
+  for index, (branch, head) in enumerate(heads.items()):
+    parent = ['-p', head] if head else []
+    commit = commits[branch] = repository.git('commit-tree', content, *parent, '-F', '-', input=message)
+    if repository.git('rev-list', '--parents', '-n1', commit).split() != [commit, *([head] if head else [])]:
+      raise ValueError(f'the new commit does not follow {branch}')
+    check_commit(repository, commit, tree, receipt, work / f'verify-{index}')
 
-  if repository.head() != head:
-    raise ValueError(f'{BRANCH} moved in the meantime: run this again')
+  for branch, head in heads.items():
+    if repository.head(branch) != head:
+      raise ValueError(f'{branch} moved in the meantime: run this again')
   failure = None
   try:
-    repository.git_remote('push', '-q', '--', remote, f'{commit}:refs/heads/{BRANCH}')
+    repository.git_remote('push', '--atomic', '-q', '--', remote, *(f'{commit}:refs/heads/{branch}' for branch, commit in commits.items()))
   except GitHubError as e:
     failure = e
-  # the answer to a push may get lost: where the branch is decides
-  if repository.head() != commit:
-    raise failure or GitHubError(f'{BRANCH} is not at {commit} after the push')
-  return commit, True
+  # The answer to a push may get lost. Check the resulting remote refs.
+  for branch, commit in commits.items():
+    if repository.head(branch) != commit:
+      raise failure or GitHubError(f'{branch} is not at {commit} after the push')
+  return commits
 
 
-def promote(tag, remote, directory=None) -> None:
-  official = OFFICIAL_TAG.fullmatch(tag)
-  if not official or os.environ.get('RIVPILOT_RELEASE_KIND', 'release') not in ('', 'release'):
-    raise ValueError(f'only an official release, like rivpilot-1.0-build-17, goes on {BRANCH}')
-  stamp = official[1]
+def promote(tag, remote, directory=None, *, branch=None, allow_create=False) -> None:
+  match = TAG.fullmatch(tag)
+  build = parse_stamp(match[1]) if match else None
+  if build is None:
+    raise ValueError(f'{tag!r} is not a numbered RivPilot 1.0 release tag')
+  stamp = tag.removeprefix('rivpilot-')
+  if os.environ.get('RIVPILOT_RELEASE_KIND') not in (None, '', build.kind):
+    raise ValueError(f'{tag} does not match the requested release kind')
+  branches = channel_branches_for_kind(build.kind)
+  if branch is not None:
+    if branch not in branches and not (build.kind == 'release' and branch == LEGACY_PREBUILT_BRANCH):
+      raise ValueError(f'{tag} cannot go on {branch}')
+    branches = (branch,)
   release = api(f'releases/tags/{tag}')
-  if release['draft'] or release['prerelease'] or (release['tag_name'], release['name']) != (tag, format_version(stamp)):
-    raise ValueError(f'{tag} is not a published official release')
+  prerelease = build.kind != 'release'
+  if release['draft'] or release['prerelease'] != prerelease or (release['tag_name'], release['name']) != (tag, format_version(stamp)):
+    raise ValueError(f'{tag} is not a matching published GitHub Release')
   with tempfile.TemporaryDirectory() as temporary:
     work = Path(temporary)
     if directory is None:
       directory = work / 'download'
       directory.mkdir()
       gh('release', 'download', tag, '--repo', REPO, '--dir', str(directory), timeout=NETWORK_TIMEOUT)
-    package = open_package(directory, work)
+    package = open_package(directory, work, tag=tag)
     if package.stamp != stamp:
       raise ValueError(f'the package is {package.stamp}, not {stamp}')
     if wrong := wrong_assets(release, package.files):
       raise ValueError(f'these files differ from the published release: {wrong}')
     if tag_commit(tag) != package.source_sha:
       raise ValueError(f'{tag} does not point at the commit this package was built from, {package.source_sha}')
-    commit, new = promote_tree(package.tree, package.files['receipt.json'].path, tag, remote, work)
-  print(f"{f'{BRANCH} now holds {format_version(stamp)}' if new else 'Branch already matches this release'}: " +
-        f'https://github.com/{REPO}/commit/{commit}')
+    commits = promote_tree(package.tree, package.files['receipt.json'].path, tag, remote, work,
+                           branches=branches, allow_create=allow_create)
+  for target, commit in commits.items():
+    print(f'{target} now holds {format_version(stamp)}: https://github.com/{REPO}/commit/{commit}')
 
 
 def main():
@@ -188,9 +227,11 @@ def main():
   parser.add_argument('tag', metavar='TAG', help='the tag of the published release')
   parser.add_argument('--artifact-dir', type=Path, help='use these six files instead of downloading them; they must match the release')
   parser.add_argument('--remote-url', default=REMOTE, help='the git repository to push to (default: %(default)s)')
+  parser.add_argument('--branch', choices=PROMOTION_BRANCHES, help='promote to a single eligible branch')
+  parser.add_argument('--allow-create', action='store_true', help='allow explicit initial seeding of missing public channels')
   args = parser.parse_args()
-  promote(args.tag, args.remote_url, args.artifact_dir)
+  promote(args.tag, args.remote_url, args.artifact_dir, branch=args.branch, allow_create=args.allow_create)
 
 
 if __name__ == '__main__':
-  run(main, f'{BRANCH} was not changed, or its state is unknown. It is safe to run this again.')
+  run(main, 'Check the remote channel tips before retrying an interrupted promotion.')

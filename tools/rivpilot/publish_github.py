@@ -35,12 +35,11 @@ from urllib.parse import quote
 
 from openpilot.system.ui.lib.rivpilot_brand import format_version
 from tools.rivpilot import trial_manifest
-from tools.rivpilot.release_notes import ASSETS, RELEASE_REF, ROOT, build_stamp, parse_inputs, read_human_notes, release_tag, render_github_notes
+from tools.rivpilot.release_assets import archive_names, asset_names
+from tools.rivpilot.release_notes import RELEASE_REF, ROOT, build_stamp, parse_inputs, read_human_notes, release_tag, render_github_notes
 
 REPO = 'mcflycodes/RivPilot'
-ARCHIVE, CHECKSUM, RECEIPT = 'prebuilt.tar.gz', 'prebuilt.tar.gz.sha256', 'receipt.json'
-# what sha256sum writes for the archive, and nothing else: the file must not vouch for another name or path
-CHECKSUM_LINE = re.compile(r'([0-9a-f]{64}) [ *]?prebuilt\.tar\.gz\n?')
+RECEIPT = 'receipt.json'
 UPLOAD_TIMEOUT = 900
 RERUN = ("It is safe to re-run publish-release.sh on the same files: it resumes its own draft, and only checks a release that is already " +
          "out. If GitHub refused the workflow's token, publish as a maintainer: see docs/RELEASING.md.")
@@ -72,10 +71,11 @@ class Plan(NamedTuple):
   files: dict[str, File]
 
 
-def check_files(directory) -> dict[str, File]:
+def check_files(directory, tag=None) -> dict[str, File]:
   """The six files of a build, each a real, non-empty file, with the archive matching its checksum file."""
   files = {}
-  for name in ASSETS:
+  archive, checksum = archive_names(tag)
+  for name in asset_names(tag):
     path = Path(directory) / name
     try:
       info = path.lstat()
@@ -84,22 +84,24 @@ def check_files(directory) -> dict[str, File]:
     if not stat.S_ISREG(info.st_mode) or not info.st_size:
       raise ValueError(f'{name} must be a regular, non-empty file')
     files[name] = File(path, info.st_size, trial_manifest.digest(path))
-  line = CHECKSUM_LINE.fullmatch(files[CHECKSUM].path.read_bytes().decode('utf-8', 'replace'))
+  # The checksum must name this archive and no other file or path.
+  line = re.fullmatch(rf'([0-9a-f]{{64}}) [ *]?{re.escape(archive)}\n?', files[checksum].path.read_bytes().decode('utf-8', 'replace'))
   if not line:
-    raise ValueError(f'{CHECKSUM} must be exactly one line, for {ARCHIVE}')
-  if line[1] != files[ARCHIVE].sha256:
-    raise ValueError(f'{ARCHIVE} does not match {CHECKSUM}')
+    raise ValueError(f'{checksum} must be exactly one line, for {archive}')
+  if line[1] != files[archive].sha256:
+    raise ValueError(f'{archive} does not match {checksum}')
   return files
 
 
-def open_package(directory, work, run_id='') -> Package:
+def open_package(directory, work, run_id='', *, tag=None) -> Package:
   """Verify the files and unpack the archive below work: archive, manifest and receipt must all agree."""
-  files = check_files(directory)
+  files = check_files(directory, tag)
+  archive, _ = archive_names(tag)
   receipt = json.loads(files[RECEIPT].path.read_text())
   if run_id and receipt['run_id'] != run_id:
     raise ValueError(f'{RECEIPT} is not from this run')
   tree = Path(work) / 'tree'
-  trial_manifest.extract(files[ARCHIVE].path, tree)
+  trial_manifest.extract(files[archive].path, tree)
   trial_manifest.verify(tree, files[RECEIPT].path)
   if trial_manifest.digest(tree / trial_manifest.QCOM_REPORT) != files[trial_manifest.QCOM_REPORT].sha256:
     raise ValueError(f'{trial_manifest.QCOM_REPORT} differs from the one in the package')
@@ -369,10 +371,10 @@ def main():
   inputs = parse_inputs(env('RIVPILOT_RELEASE_KIND'), env('RIVPILOT_BUILD_NUMBER'), env('RIVPILOT_STAGE_NUMBER'), publish=True,
                         ref=env('GITHUB_REF') or RELEASE_REF)
   stamp = build_stamp(ROOT, inputs, '1', '1')
-  title = format_version(stamp)
+  title, tag = format_version(stamp), release_tag(stamp)
 
   with tempfile.TemporaryDirectory() as work:
-    package = open_package(args.directory, work, env('GITHUB_RUN_ID', ''))
+    package = open_package(args.directory, work, env('GITHUB_RUN_ID', ''), tag=tag)
     sha = checkout_commit()
     if sha != (env('GITHUB_SHA') or sha):
       raise ValueError(f'this checkout is at {sha}, not at GITHUB_SHA')
@@ -382,10 +384,10 @@ def main():
       raise ValueError(f'the package is {package.stamp}, not {stamp}')
     if (ROOT / 'CHANGELOG.md').read_bytes() != (package.tree / 'CHANGELOG.md').read_bytes():
       raise ValueError("the package's CHANGELOG.md differs from this checkout's")
-    body = render_github_notes(read_human_notes(package.tree / 'CHANGELOG.md', inputs.number), sha, version=title)
+    body = render_github_notes(read_human_notes(package.tree / 'CHANGELOG.md', inputs.number), sha, archive_name=archive_names(tag)[0], version=title)
     notes = Path(work) / 'notes.md'
     notes.write_text(body)
-    plan = Plan(release_tag(stamp), title, sha, body, inputs.kind != 'release', package.files)
+    plan = Plan(tag, title, sha, body, inputs.kind != 'release', package.files)
     print(f'{publish(plan, notes)}: https://github.com/{REPO}/releases/tag/{plan.tag}')
 
 

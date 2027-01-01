@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Put a published release on the rivpilot-1.0-prebuilt branch, which devices update from. --help says how;
+# Put a published release on its OTA channel branches. --help says how;
 # docs/RELEASING.md is the policy. Never forces a push and never touches another branch.
 set -euo pipefail
 

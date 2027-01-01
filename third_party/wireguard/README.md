@@ -3,7 +3,7 @@
 RivPilot packages two static Linux AArch64 executables as regular Git blobs.
 Git clones and Git-based OTA updates receive real executable files without Git LFS.
 `tools/release/release_files.py` includes this directory in the prebuilt release
-archive, which also supplies the `rivpilot-1.0-prebuilt` OTA branch.
+archive, which also supplies the `release` and `dev` OTA channels.
 
 Stock RivPilot creates zero WireGuard interfaces and has zero WireGuard network
 side effects. The package contains no tunnel configuration, keys, endpoints,

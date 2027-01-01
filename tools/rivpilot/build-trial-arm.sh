@@ -135,16 +135,18 @@ test "$size_mb" -le 600
 PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py create "$tree" "$root/output/receipt.json" --comparison "$root/output"
 PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py verify "$tree" "$root/output/receipt.json"
 cp "$tree/qcom-model-verification.json" "$root/output/"
-tar -C "$tree" -czf "$root/output/prebuilt.tar.gz" .
+names=$(PYTHONPATH="$PWD" python3 -B tools/rivpilot/release_assets.py "$(<"$tree/RIVPILOT_BUILD")")
+read -r archive checksum <<< "$names"
+tar -C "$tree" -czf "$root/output/$archive" .
 (
   cd "$root/output"
-  test "$(stat -c %s prebuilt.tar.gz)" -le "$((1536 * 1024 * 1024))"
-  sha256sum prebuilt.tar.gz > prebuilt.tar.gz.sha256
-  du -h prebuilt.tar.gz
+  test "$(stat -c %s "$archive")" -le "$((1536 * 1024 * 1024))"
+  sha256sum "$archive" > "$checksum"
+  du -h "$archive"
 )
 # Round trip: unpack the archive as a user would, with the entry checks, and verify the unpacked tree.
-PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py extract "$root/output/prebuilt.tar.gz" "$root/roundtrip"
+PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py extract "$root/output/$archive" "$root/roundtrip"
 PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py verify "$root/roundtrip" "$root/output/receipt.json"
 # The recorded permission bits also survive plain tar under a normal umask.
-(umask 022 && mkdir "$root/roundtrip-tar" && tar -xzf "$root/output/prebuilt.tar.gz" -C "$root/roundtrip-tar")
+(umask 022 && mkdir "$root/roundtrip-tar" && tar -xzf "$root/output/$archive" -C "$root/roundtrip-tar")
 PYTHONPATH="$PWD" python3 tools/rivpilot/trial_manifest.py verify "$root/roundtrip-tar" "$root/output/receipt.json"

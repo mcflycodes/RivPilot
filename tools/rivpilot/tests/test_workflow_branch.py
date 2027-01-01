@@ -51,7 +51,7 @@ class TestReleaseBranch(unittest.TestCase):
     jobs = workflow['jobs']
     assert 'validate-inputs --publish "$PUBLISH"' in next(step['run'] for step in jobs['build']['steps'] if 'run' in step)
     self.assertEqual((jobs['publish']['needs'], jobs['promote-branch']['needs']), ('build', 'publish'))
-    assert "inputs.release_kind == 'release'" in jobs['promote-branch']['if']
+    assert "inputs.release_kind != 'trial'" in jobs['promote-branch']['if']
 
   def test_main_gets_its_checks(self):
     for name in ('rivpilot.yaml', 'tests.yaml', 'docs.yaml'):
