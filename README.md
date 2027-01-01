@@ -11,7 +11,8 @@ Parked and offroad only — please read [Warnings](#warnings) before installing.
 
 ### What you need
 
-- A **comma four** running **AGNOS `20.8-sunnypilot.1`**.
+- A **comma four**. RivPilot uses AGNOS `20.8-sunnypilot.1` — if yours is
+  different, it asks to download and install the OS update (about 1 GB) on first boot.
 - A **2022–2024 Gen 1 Rivian R1T or R1S** with a [supported harness](docs/RIVIAN_HARNESSES.md).
   The [XNOR Extreme Dev Kit](https://xnor.shop/products/r1s-r1t-gen1-extreme-dev-kit)
   is recommended for the full steering and speed-control features.
@@ -25,7 +26,9 @@ Parked and offroad only — please read [Warnings](#warnings) before installing.
    [https://installer.comma.ai/mcflycodes/release](https://installer.comma.ai/mcflycodes/release)
    and confirm. Both go to the same installer.
 3. Let the download and install finish. Stay parked and keep power and Wi-Fi
-   connected while the device boots.
+   connected while the device boots. If you see **update required** on first boot,
+   tap **download & install** and keep it parked on power and Wi-Fi until the OS
+   update finishes and restarts.
 
 This installs the official `release` branch as a prebuilt Git checkout, with no
 on-device compilation. Automatic updates are on by default.
@@ -38,9 +41,16 @@ and `dev` when available. Keep it on `release` for official builds, and leave
 **Disable Updates** off in Sunnylink's Software settings if you use Sunnylink.
 
 Normal updates keep your saved settings and custom files stored outside the
-openpilot software folder on persistent storage. If your older install needs a
-fresh setup to move to `release`, back up your custom files first and use the
-on-screen installer when the setup screen is available.
+openpilot software folder on persistent storage.
+
+- **Already on `release` or `dev`?** Update or switch between them in
+  **Settings → Software** while parked. No reinstall or uninstall needed.
+- **Coming from another branch or fork?** The setup screen appears on new or
+  factory-reset devices. **Factory reset erases all user content and data.** Copy anything
+  you want to keep off the device first, including settings, SSH keys, custom
+  files, and saved drives. On RivPilot, open **Settings → Software → uninstall RivPilot**,
+  confirm **uninstall**, then choose **reset & erase** on **factory reset** to
+  return to setup. Another fork's uninstall button may have a different name.
 
 [Install guide and recovery notes](docs/INSTALLING.md)
 
@@ -94,8 +104,9 @@ Blendful.
   6 m, with shorter choices applied at lower set speeds.
 - **Camera speed limits:** **Information** is the default. **Assist** can cap cruise
   at the camera-read sign plus your offset, up to your chosen set speed. Assist uses
-  camera signs alone, so a missed or stale sign can leave the displayed limit different
-  from the truck's cluster. [Speed-limit modes and offsets](docs/RIVIAN_SPEED_LIMITS.md)
+  camera signs alone and keeps the last confirmed sign until another is confirmed.
+  On a faster road it can keep you at an older, lower limit. Press the accelerator
+  to override it temporarily. [Speed-limit modes and offsets](docs/RIVIAN_SPEED_LIMITS.md)
 
 ### Stops, turns, and lane changes
 
@@ -148,16 +159,19 @@ RivPilot detects your harness and steering setup automatically.
   installing, updating, or switching branches.
 - **Stay in control.** RivPilot is driver assistance. Stay attentive and ready to
   steer or brake at all times.
-- **Back up before a fresh install.** The installer replaces the openpilot software
-  folder. Back up custom files and scripts off-device and note your settings.
-- **Skip Uninstall or factory reset when switching or reinstalling.**
-  **Settings → Software → uninstall RivPilot** restarts into **factory reset**.
-  **reset & erase** wipes settings, SSH keys, custom files, and saved drives.
-  If you open factory reset by mistake, choose **cancel**.
+- **Back up before a fresh install.** Normal updates keep files outside the
+  openpilot folder, but reinstalling replaces that folder and factory resetting
+  erases everything on the device.
+- **Factory reset wipes all device data.** **uninstall RivPilot** restarts into
+  **factory reset**. Confirming **reset & erase** deletes settings, SSH keys, custom
+  files, and saved drives. Back up first, or choose **cancel** if you opened it by mistake.
 - **Legacy pre-1.0.** The frozen `rivpilot` branch is Build 11 on AGNOS `20.6`.
   It is outside supported RivPilot 1.0 installs and switching to it requires an OS image change.
 
 ## License and acknowledgments
+
+RivPilot is not affiliated with, endorsed by or sponsored by Rivian Automotive, comma.ai,
+sunnypilot or AdventurePilot. All trademarks belong to their owners.
 
 Every component keeps its own license: [openpilot's MIT license](LICENSE),
 [sunnypilot's custom license](LICENSE.md) and the license files of each submodule. The custom

@@ -5,16 +5,17 @@ to get the official `release` Git branch and built-in updates.
 
 ## Before you start
 
-- Use a **comma four** on **AGNOS `20.8-sunnypilot.1`**.
+- Use a **comma four**. RivPilot uses **AGNOS `20.8-sunnypilot.1`**. If your
+  device is on a different version, RivPilot prompts you to install the OS update
+  on first boot.
 - Check that your **Gen 1 Rivian R1T or R1S** has a
   [supported harness](RIVIAN_HARNESSES.md).
 - Park and go offroad, with stable power and Wi-Fi ready.
-- If you're replacing an existing setup, back up your custom files and scripts
-  off-device and note your settings. The installer replaces the openpilot
-  software folder.
+- If you're replacing an existing setup, back up anything you want to keep,
+  including custom files and SSH keys, off-device and note your settings.
+  See [Moving from an existing install](#moving-from-an-existing-install).
 
-See the [Warnings](../README.md#warnings) before you start. If you're already
-running RivPilot from `release`, you can update it in **Settings → Software**.
+See the [Warnings](../README.md#warnings) before you start.
 
 ## Install on the device
 
@@ -24,11 +25,23 @@ running RivPilot from `release`, you can update it in **Settings → Software**.
    [https://installer.comma.ai/mcflycodes/release](https://installer.comma.ai/mcflycodes/release),
    then confirm.
 4. Let the device download, install, and finish its first boot. Keep it parked,
-   powered, and connected to Wi-Fi throughout.
+   powered, and connected to Wi-Fi throughout. If you see **update required**,
+   tap **download & install**. The download is about 1 GB. Keep power and Wi-Fi
+   connected until the OS update finishes and the device restarts.
 
-Both URL forms install a prebuilt Git checkout of `release`. The installer
-fetches the submodules as part of setup, so the device can run the prebuilt
-software after it boots. Automatic updates are enabled by default.
+Both URL forms install a prebuilt Git checkout of `release` with everything
+already included, so it runs without compiling on the device. Automatic updates
+are enabled by default.
+
+## Moving from an existing install
+
+Already on `release` or `dev`? Update or switch channels in **Settings → Software** while parked.
+
+**Factory reset erases all user content and data**, including settings, SSH keys, custom files,
+and saved drives. Back up off-device first. On RivPilot, open **Settings → Software → uninstall RivPilot**
+and confirm **uninstall**. Another fork's uninstall button may have a different name.
+On **factory reset**, choose **reset & erase** to continue or **cancel** if you opened it by mistake.
+After reboot, follow [Install on the device](#install-on-the-device).
 
 ## Verify after install
 
@@ -67,8 +80,9 @@ connected to Wi-Fi and re-enter `mcflycodes/release` or
 
 ### The device is on a different OS version
 
-Build 19 targets **AGNOS `20.8-sunnypilot.1`**. Follow the supported OS upgrade
-path for your current setup first so the device is on the required version.
+Stay on the **update required** prompt and tap **download & install**. RivPilot
+runs the OS update itself at boot. Keep the device parked on stable power and Wi-Fi
+until the roughly 1 GB download and install finish and it restarts.
 
 ### You need files from an older build
 
@@ -84,8 +98,6 @@ with the on-screen installer.
 
 ### You reached factory reset
 
-For branch changes, use **Target Branch** where available. For a fresh install,
-use the steps above when the setup screen is available. If you reach
-**factory reset** through **Settings → Software → uninstall RivPilot**, choose
-**cancel** to keep your settings, SSH keys, custom files, and saved drives.
-Confirming **reset & erase** wipes that data.
+If you opened **factory reset** by mistake, choose **cancel** to keep your settings,
+SSH keys, custom files, and saved drives. If you're moving to `release` and have
+backed up what you need, follow [Moving from an existing install](#moving-from-an-existing-install).
