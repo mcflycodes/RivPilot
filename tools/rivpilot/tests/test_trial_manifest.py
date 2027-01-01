@@ -268,6 +268,27 @@ class TestTrialManifest(unittest.TestCase):
 
 
 class TestCreateAndVerify(PackageTestCase):
+  def test_build_origin_matches_the_repository(self):
+    for repo, expected in (
+      ('mcflycodes/RivPilot', 'mcflycodes/RivPilot'),
+      ('RivPilot/RivPilot', 'RivPilot/RivPilot'),
+      (None, 'mcflycodes/RivPilot'),
+    ):
+      with self.subTest(repo=repo), tempfile.TemporaryDirectory() as directory:
+        tree, receipt = self.build(directory, repository=repo)
+        metadata = json.loads((tree / 'build.json').read_text())
+        self.assertEqual(metadata['openpilot']['git_origin'], f'https://github.com/{expected}.git')
+        self.assertEqual(json.loads(receipt.read_text())['repository'], expected)
+        # Verification binds build.json to the artifact and can run outside either repository.
+        with patch.dict(os.environ, {}, clear=True):
+          trial_manifest.verify(tree, receipt)
+
+  def test_unsupported_repository_cannot_stamp_a_build(self):
+    with tempfile.TemporaryDirectory() as directory:
+      with self.assertRaisesRegex(ValueError, 'unsupported GITHUB_REPOSITORY for RivPilot release: someone-else/RivPilot'):
+        self.build(directory, repository='someone-else/RivPilot')
+      self.assertFalse((Path(directory) / 'tree/build.json').exists())
+
   def test_every_kind_round_trips(self):
     cases = {
       ('release', '17', ''): ('1.0-build-17', 'RivPilot 1.0 Build 17', 'RivPilot 1.0 · Build 17', 'main', NOTES),

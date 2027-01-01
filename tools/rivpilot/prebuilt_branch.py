@@ -18,6 +18,7 @@ from openpilot.common.rivpilot_channels import LEGACY_PREBUILT_BRANCH, RIVPILOT_
 from openpilot.system.ui.lib.rivpilot_brand import format_version, parse_stamp
 from tools.rivpilot import trial_manifest
 from tools.rivpilot.publish_github import REPO, GitHubError, api, gh, open_package, run, tag_commit, wrong_assets
+from tools.rivpilot.repository import resolve_repo
 
 BRANCH = 'release'
 PROMOTION_BRANCHES = (*RIVPILOT_PUBLIC_CHANNELS, LEGACY_PREBUILT_BRANCH)
@@ -135,7 +136,7 @@ def check_commit(repository, commit, tree, receipt, scratch) -> None:
   trial_manifest.verify(export, receipt)
 
 
-def promote_tree(tree, receipt, tag, remote, work, *, branches=(BRANCH,), allow_create=False) -> dict[str, str]:
+def promote_tree(tree, receipt, tag, remote, work, *, repo, branches=(BRANCH,), allow_create=False) -> dict[str, str]:
   """Verify each channel commit before publishing any of them in one atomic, non-force push."""
   stamp, provenance = (tree / 'RIVPILOT_BUILD').read_text().strip(), json.loads(receipt.read_text())
   if not branches or len(branches) != len(set(branches)):
@@ -161,7 +162,7 @@ def promote_tree(tree, receipt, tag, remote, work, *, branches=(BRANCH,), allow_
   # Ignore package .gitignore files when staging, since they omit files the built tree must carry.
   repository.git(f'--work-tree={tree}', 'add', '--all', '--force', '--', '.', cwd=tree)
   content = repository.git('write-tree')
-  message = (f'{format_version(stamp)}\n\nSource: {provenance["source_sha"]}\nRelease: https://github.com/{REPO}/releases/tag/{tag}\n' +
+  message = (f'{format_version(stamp)}\n\nSource: {provenance["source_sha"]}\nRelease: https://github.com/{repo}/releases/tag/{tag}\n' +
              f'Manifest-SHA256: {provenance["manifest_sha256"]}\n')
   commits = {}
   for index, (branch, head) in enumerate(heads.items()):
@@ -187,6 +188,9 @@ def promote_tree(tree, receipt, tag, remote, work, *, branches=(BRANCH,), allow_
 
 
 def promote(tag, remote, directory=None, *, branch=None, allow_create=False) -> None:
+  repo = resolve_repo()
+  if remote is None:
+    remote = f'https://github.com/{repo}.git'
   match = TAG.fullmatch(tag)
   build = parse_stamp(match[1]) if match else None
   if build is None:
@@ -199,7 +203,7 @@ def promote(tag, remote, directory=None, *, branch=None, allow_create=False) -> 
     if branch not in branches and not (build.kind == 'release' and branch == LEGACY_PREBUILT_BRANCH):
       raise ValueError(f'{tag} cannot go on {branch}')
     branches = (branch,)
-  release = api(f'releases/tags/{tag}')
+  release = api(repo, f'releases/tags/{tag}')
   prerelease = build.kind != 'release'
   if release['draft'] or release['prerelease'] != prerelease or (release['tag_name'], release['name']) != (tag, format_version(stamp)):
     raise ValueError(f'{tag} is not a matching published GitHub Release')
@@ -208,25 +212,25 @@ def promote(tag, remote, directory=None, *, branch=None, allow_create=False) -> 
     if directory is None:
       directory = work / 'download'
       directory.mkdir()
-      gh('release', 'download', tag, '--repo', REPO, '--dir', str(directory), timeout=NETWORK_TIMEOUT)
+      gh('release', 'download', tag, '--repo', repo, '--dir', str(directory), timeout=NETWORK_TIMEOUT)
     package = open_package(directory, work, tag=tag)
     if package.stamp != stamp:
       raise ValueError(f'the package is {package.stamp}, not {stamp}')
-    if wrong := wrong_assets(release, package.files):
+    if wrong := wrong_assets(repo, release, package.files):
       raise ValueError(f'these files differ from the published release: {wrong}')
-    if tag_commit(tag) != package.source_sha:
+    if tag_commit(repo, tag) != package.source_sha:
       raise ValueError(f'{tag} does not point at the commit this package was built from, {package.source_sha}')
     commits = promote_tree(package.tree, package.files['receipt.json'].path, tag, remote, work,
-                           branches=branches, allow_create=allow_create)
+                           repo=repo, branches=branches, allow_create=allow_create)
   for target, commit in commits.items():
-    print(f'{target} now holds {format_version(stamp)}: https://github.com/{REPO}/commit/{commit}')
+    print(f'{target} now holds {format_version(stamp)}: https://github.com/{repo}/commit/{commit}')
 
 
 def main():
   parser = argparse.ArgumentParser(prog='promote-prebuilt-branch.sh', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument('tag', metavar='TAG', help='the tag of the published release')
   parser.add_argument('--artifact-dir', type=Path, help='use these six files instead of downloading them; they must match the release')
-  parser.add_argument('--remote-url', default=REMOTE, help='the git repository to push to (default: %(default)s)')
+  parser.add_argument('--remote-url', help=f'the git repository to push to (default: {REMOTE})')
   parser.add_argument('--branch', choices=PROMOTION_BRANCHES, help='promote to a single eligible branch')
   parser.add_argument('--allow-create', action='store_true', help='allow explicit initial seeding of missing public channels')
   args = parser.parse_args()

@@ -30,13 +30,13 @@ class TestPublishRelease(PackageTestCase):
     self.package()
     self.enterContext(patch.object(publish_github.time, 'sleep'))
 
-  def package(self, kind='release', number='17', stage='', **kwargs):
+  def package(self, kind='release', number='17', stage='', *, repository='mcflycodes/RivPilot', **kwargs):
     """Build a package and check out its commit, with an empty GitHub. Returns that GitHub."""
     directory = Path(tempfile.mkdtemp(dir=self.base))
-    self.directory = self.artifact(directory, kind, number, stage, **kwargs)
+    self.directory = self.artifact(directory, kind, number, stage, repository=repository, **kwargs)
     self.checkout, self.inputs = directory / 'source', (kind, number, stage)
     self.sha = git(self.checkout, 'rev-parse', 'HEAD')
-    self.github = FakeGitHub(self.sha)
+    self.github = FakeGitHub(self.sha, repository)
     return self.github
 
   def publish(self, **env):
@@ -84,6 +84,24 @@ class TestPublishRelease(PackageTestCase):
         self.assert_published(TAG + suffix, TITLE + name, kind != 'release')
         # an empty draft, six uploads that replace nothing, and publishing last
         self.assertEqual(github.steps(), ['release create', *(f'upload {name}' for name in asset_names(TAG + suffix)), 'publish'])
+
+  def test_transferred_repository_publishes_through_its_own_draft(self):
+    repo = 'RivPilot/RivPilot'
+    github = self.package(repository=repo)
+    self.assertIn(f'Published and verified: https://github.com/{repo}/releases/tag/{TAG}', self.publish(GITHUB_REPOSITORY=repo))
+    self.assert_published()
+    self.assertEqual(github.steps(), ['release create', *(f'upload {name}' for name in ASSETS), 'publish'])
+
+  def test_transferred_repository_rejects_old_repository_upload_url(self):
+    repo = 'RivPilot/RivPilot'
+    self.package(repository=repo)
+    release = self.github.add_release(TAG, TITLE, self.sha, self.body(), draft=True)
+    release['upload_url'] = release['upload_url'].replace(f'/{repo}/', '/mcflycodes/RivPilot/')
+    self.untouched('unexpected upload address', GITHUB_REPOSITORY=repo)
+
+  def test_unsupported_repository_is_refused_before_github_calls(self):
+    self.untouched('unsupported GITHUB_REPOSITORY for RivPilot release: someone-else/RivPilot', GITHUB_REPOSITORY='someone-else/RivPilot')
+    self.assertEqual(self.github.calls, [])
 
   def test_new_official_release_requires_versioned_assets(self):
     self.package('release', '19')

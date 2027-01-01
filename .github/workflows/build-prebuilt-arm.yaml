@@ -40,7 +40,7 @@ env:
 jobs:
   build:
     name: 1.0 comma four ${{ inputs.release_kind }}
-    if: github.repository == 'mcflycodes/RivPilot'
+    if: (github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot')
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     permissions:
@@ -92,7 +92,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.build.result == 'success' }}
+    if: ${{ (github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot') && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -122,7 +122,7 @@ jobs:
   promote-branch:
     name: Update OTA channels
     needs: publish
-    if: ${{ github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.publish.result == 'success' }}
+    if: ${{ (github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot') && inputs.publish_release == true && inputs.release_kind != 'trial' && needs.publish.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

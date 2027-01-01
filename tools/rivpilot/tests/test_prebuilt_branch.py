@@ -48,7 +48,7 @@ class TestPromote(PackageTestCase):
     self.github = FakeGitHub('')
     for module in (prebuilt_branch, publish_github):
       self.enterContext(patch.object(module, 'gh', self.github))
-    self.enterContext(patch.dict(os.environ, {'GH_TOKEN': 'not-a-real-token'}))
+    self.enterContext(patch.dict(os.environ, {'GH_TOKEN': 'not-a-real-token', 'GITHUB_REPOSITORY': 'mcflycodes/RivPilot'}))
 
   def release(self, number='17', kind='release', stage='', add=built_files):
     """Publish a build on the fake GitHub. Returns its tag; self.package is where it was built."""
@@ -66,6 +66,23 @@ class TestPromote(PackageTestCase):
     with redirect_stdout(output):
       promote(tag, remote or str(self.remote), directory, branch=branch, allow_create=allow_create)
     return output.getvalue()
+
+  def test_transferred_repository_promotes_to_its_canonical_remote(self):
+    repo = 'RivPilot/RivPilot'
+    self.github = FakeGitHub('', repo)
+    tag = self.release()
+    output = io.StringIO()
+    # Exercise release verification and capture the destination without making a network push.
+    with (patch.dict(os.environ, {'GITHUB_REPOSITORY': repo}),
+          patch.object(prebuilt_branch, 'gh', self.github), patch.object(publish_github, 'gh', self.github),
+          patch.object(prebuilt_branch, 'promote_tree', return_value={'release': self.sha, 'dev': self.sha}) as push,
+          redirect_stdout(output)):
+      promote(tag, None, allow_create=True)
+    self.assertEqual(push.call_args.args[3], f'https://github.com/{repo}.git')
+    self.assertEqual(push.call_args.kwargs['repo'], repo)
+    self.assertEqual(push.call_args.kwargs['branches'], ('release', 'dev'))
+    self.assertIn(('release', 'download', tag, '--repo', repo), [call[:5] for call in self.github.calls])
+    self.assertIn(f'https://github.com/{repo}/commit/{self.sha}', output.getvalue())
 
   def head(self, branch=BRANCH):
     return subprocess.run(['git', 'rev-parse', '-q', '--verify', f'refs/heads/{branch}'], cwd=self.remote, capture_output=True, text=True,
@@ -387,7 +404,9 @@ class TestWorkflow(unittest.TestCase):
     self.assertEqual(workflow['permissions'], {'contents': 'read'})
     self.assertEqual({name: job['permissions'] for name, job in jobs.items()},
                      {'build': {'contents': 'read'}, 'publish': {'contents': 'write'}, 'promote-branch': {'contents': 'write'}})
-    common = "github.repository == 'mcflycodes/RivPilot' && inputs.publish_release == true && "
+    guard = "(github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot')"
+    self.assertEqual(jobs['build']['if'], guard)
+    common = guard + " && inputs.publish_release == true && "
     self.assertEqual(jobs['publish']['if'], '${{ ' + common + "inputs.release_kind != 'trial' && needs.build.result == 'success' }}")
     # Promotion is serialized and runs only once a numbered build is published.
     promote = jobs['promote-branch']

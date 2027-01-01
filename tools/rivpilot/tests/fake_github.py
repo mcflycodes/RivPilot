@@ -9,9 +9,6 @@ from urllib.parse import unquote
 from tools.rivpilot.publish_github import REPO, GitHubError
 
 
-UPLOADS = f'https://uploads.github.com/repos/{REPO}/releases'
-
-
 def step(args) -> str:
   """What a gh command does: read, 'release create', 'upload FILE', delete, notes, publish, ..."""
   if args[0] == 'release':
@@ -27,8 +24,11 @@ def step(args) -> str:
 class FakeGitHub:
   """Stands in for publish_github.gh. Names in lost do their work and then fail; names in broken only fail."""
 
-  def __init__(self, head):
+  def __init__(self, head, repo=REPO):
     self.head, self.releases, self.tags, self.data = head, [], {}, {}
+    self.repo = repo
+    self.repo_path = f'repos/{repo}/'
+    self.uploads = f'https://uploads.github.com/{self.repo_path}releases'
     self.calls, self.lost, self.broken = [], set(), set()
     self.digests = True
     self.branch_checks = []  # what happens during each check of the branch, in turn
@@ -51,7 +51,7 @@ class FakeGitHub:
 
   def add_release(self, tag, name, sha, body, *, draft, prerelease=False, files=()):
     self.next_id += 1
-    release = {'id': self.next_id, 'upload_url': f'{UPLOADS}/{self.next_id}/assets{{?name,label}}',
+    release = {'id': self.next_id, 'upload_url': f'{self.uploads}/{self.next_id}/assets{{?name,label}}',
                'tag_name': tag, 'name': name, 'target_commitish': sha, 'body': body.replace('\n', '\r\n'), 'draft': draft,
                'prerelease': prerelease, 'assets': [], 'latest': None}
     for path in files:
@@ -62,7 +62,7 @@ class FakeGitHub:
     return release
 
   def __call__(self, *args, timeout=60, stdout=None):
-    assert args[0] != 'release' or args[args.index('--repo') + 1] == REPO
+    assert args[0] != 'release' or args[args.index('--repo') + 1] == self.repo
     self.calls.append(args)
     names = set(step(args).split(' ', 1)) | {step(args)}
     if names & self.broken:
@@ -87,7 +87,7 @@ class FakeGitHub:
     assert args[0] == 'api', f'{args} is not allowed: a release is only ever written by its ID'
     if '-X' in args:
       return self._write(args)
-    path = next(arg for arg in args[1:] if arg.startswith('repos/')).removeprefix(f'repos/{REPO}/').split('?')[0]
+    path = next(arg for arg in args[1:] if arg.startswith(self.repo_path)).removeprefix(self.repo_path).split('?')[0]
     if path == 'branches/main':
       if self.branch_checks:
         self.branch_checks.pop(0)()
@@ -113,16 +113,16 @@ class FakeGitHub:
     kind, rest = step(args), args[4:]
     if kind.startswith('upload '):
       assert args[1:6] == ('-X', 'POST', '-H', 'Content-Type: application/octet-stream', '--input') and len(args) == 8, args
-      release = next(release for release in self.releases if args[7].startswith(f"{UPLOADS}/{release['id']}/assets?name="))
+      release = next(release for release in self.releases if args[7].startswith(f"{self.uploads}/{release['id']}/assets?name="))
       name = kind.removeprefix('upload ')
       assert name == Path(args[6]).name and name not in [asset['name'] for asset in release['assets']]
       self.add_asset(release, name, Path(args[6]).read_bytes())
     elif kind == 'delete':
-      release = next(release for release in self.releases if args[3].rsplit('/', 1)[1] in [str(asset['id']) for asset in release['assets']])
+      release = next(release for release in self.releases if any(args[3] == f"{self.repo_path}releases/assets/{asset['id']}" for asset in release['assets']))
       assert not rest, args
       release['assets'] = [asset for asset in release['assets'] if not args[3].endswith(f"/assets/{asset['id']}")]
     else:
-      release = self._release(args[3].removeprefix(f'repos/{REPO}/'))
+      release = self._release(args[3].removeprefix(self.repo_path))
     assert release['draft'], f'a published release was changed: {args}'
     if kind == 'notes':
       release['body'] = Path(rest[1].removeprefix('body=@')).read_text()
