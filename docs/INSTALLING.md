@@ -11,8 +11,8 @@ to get the official `release` Git branch and built-in updates.
 - Check that your **Gen 1 Rivian R1T or R1S** has a
   [supported harness](RIVIAN_HARNESSES.md).
 - Park and go offroad, with stable power and Wi-Fi ready.
-- If you're replacing an existing setup, back up anything you want to keep,
-  including custom files and SSH keys, off-device and note your settings.
+- For a fresh install, back up anything you want to keep off-device, including
+  custom files and SSH keys, and note your settings.
   See [Moving from an existing install](#moving-from-an-existing-install).
 
 See the [Warnings](../README.md#warnings) before you start.
@@ -37,9 +37,6 @@ are enabled by default.
 
 Already on `release` or `dev`? Update or switch channels in **Settings → Software** while parked —
 no reinstall or reset needed.
-
-On the older `rivpilot-1.0-prebuilt` branch? Update normally in **Settings → Software** — don't reset.
-Once you're updated to the latest build, comma four follows `release` for later updates.
 
 For another fork, the legacy `rivpilot` branch, or a manual archive install, you need the setup screen,
 which appears on a new or factory-reset device. **Factory reset erases all user content and data**,

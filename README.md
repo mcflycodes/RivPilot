@@ -24,7 +24,7 @@ Parked and offroad only — please read [Warnings](#warnings) before installing.
    tap **next**, connect to Wi-Fi, then tap **choose software**.
 2. In **custom software URL...**, enter `mcflycodes/release` or
    [https://installer.comma.ai/mcflycodes/release](https://installer.comma.ai/mcflycodes/release)
-   and confirm. Both go to the same installer.
+   to install RivPilot's official `release` branch, and confirm. Both go to the same installer.
 3. Let the download and install finish. Stay parked and keep power and Wi-Fi
    connected while the device boots. If you see **update required** on first boot,
    tap **download & install** and keep it parked on power and Wi-Fi until the OS
@@ -45,7 +45,6 @@ openpilot software folder on persistent storage.
 
 - **Already on `release` or `dev`?** Update or switch between them in
   **Settings → Software** while parked. No reinstall or uninstall needed.
-- **On the older `rivpilot-1.0-prebuilt` branch?** Update normally in **Settings → Software** — no reset needed. Once you're updated to the latest build, comma four follows `release` for later updates.
 - **Coming from another fork, the legacy `rivpilot` branch, or a manual archive install?** The setup screen appears on new or
   factory-reset devices. **Factory reset erases all user content and data.** Copy anything
   you want to keep off the device first, including settings, SSH keys, custom
@@ -93,31 +92,55 @@ models and JetLink's big-model path. Find it under **Settings → Models → Ble
 The packaged Default model runs without a download. Its built-in runner does not use
 Blendful.
 
-### Following distance, driving profiles, and speed limits
+### Driving profiles and camera speed limits
 
-- **Following gap:** choose how closely RivPilot follows in Relaxed, Standard, and
-  Aggressive. The default adjustments to the comfort gap are 0%, −5%, and −10%.
-  Use **Settings → Driving** while parked.
-- **Driving profile:** with RivPilot speed control, roll the right wheel up for one
-  step toward Aggressive or down for one step toward Relaxed. It stops at either end,
-  and RivPilot saves your choice.
-- **Stop gap:** choose the distance to leave behind a stopped vehicle. The default is
-  6 m, with shorter choices applied at lower set speeds.
-- **Camera speed limits:** **Information** is the default. **Assist** can cap cruise
-  at the camera-read sign plus your offset, up to your chosen set speed. Assist uses
-  camera signs alone and keeps the last confirmed sign until another is confirmed.
-  On a faster road it can keep you at an older, lower limit. Press the accelerator
-  to override it temporarily. [Speed-limit modes and offsets](docs/RIVIAN_SPEED_LIMITS.md)
+Choose **Relaxed**, **Standard** (default), or **Aggressive**. With RivPilot speed
+control, roll the **right steering-wheel scroll wheel** up for a faster profile
+or down for a slower one. Each notch moves one step. The selection stops at Relaxed
+and Aggressive. The profile name appears briefly, and RivPilot saves your choice. You can also tap
+**driving personality** in **Settings → Driving** while offroad.
+
+| Profile | Driving feel | Default following gap | Default Assist offset (Profile mode) |
+| --- | --- | --- | --- |
+| Relaxed | Gentler acceleration | Stock (0%) | +0% |
+| Standard | Recommended default | 5% closer | +8% |
+| Aggressive | Firmer gas and braking | 10% closer | +15% |
+
+Following adjustments change the time gap from stock. A closer gap leaves less
+room if the vehicle ahead brakes hard. The Assist offsets apply when **limit offset**
+is set to **profile** (the default). You can pick one fixed percentage for all three
+profiles. Assist never raises your chosen set speed.
+
+In **Settings → Driving** while offroad, use **speed limits**, **limit offset**,
+and **stop gap**. Use **relaxed follow** and **relaxed speed** or the matching
+standard and aggressive rows to tune each profile.
+
+**Camera speed limits are on by default in Information mode.** The **speed limits**
+choices are **off**, **information**, and **assist**. **Information** displays the
+truck's camera-read limit without changing your speed. A thought bubble marks a
+remembered sign that may be outdated.
+
+**Assist** caps cruise at the camera-read limit plus your offset when RivPilot
+speed control (**alpha longitudinal**) controls acceleration. With stock ACC,
+it only displays the sign. Assist uses camera signs alone, with built-in checks
+for isolated false readings. It holds the last confirmed sign until another is
+confirmed, so it can keep you at an older, lower limit on a faster road. Press
+the accelerator to override it temporarily. [Speed-limit modes and offsets](docs/RIVIAN_SPEED_LIMITS.md)
 
 ### Stops, turns, and lane changes
 
 - **Steadier stops:** on angle steering with RivPilot speed control, brake hold keeps
   the truck stopped behind a lead vehicle until it's ready to resume. Short-range
-  radar helps it keep track of the lead as it moves.
+  radar keeps track of the lead while filtering out guardrail-like false leads.
+- **Stop gap:** choose the distance behind a stopped lead in **Settings → Driving**
+  while offroad. The default is 6.0 m. Shorter choices apply only at set speeds up
+  to about 30 mph.
 - **Sharper turns:** angle steering can hand off to limited torque assist in a sharp
   turn at low speed, then return to angle steering as the wheel straightens.
 - **Lane-change nudges:** a gentle steering-wheel nudge can start a signaled lane change.
   Blind-spot detection still blocks the move when it detects a vehicle.
+- **Settings survive a rough startup:** if the truck isn't cleanly recognized on
+  startup, RivPilot keeps your alpha longitudinal, cruise step, and speed-limit settings.
 
 ### JetLink external models
 
@@ -130,6 +153,26 @@ Match the host to JetLink v0.11.2, use a direct USB 3 cable, and keep the comma 
 its normal vehicle power connection. JetLink and comma's Chestnut accessory use the
 same USB port. If JetLink drops while driving, the model switches back to local and
 the device asks you to take control.
+
+### WireGuard VPN tools included
+
+RivPilot ships the official userspace programs `wireguard-go` and `wg` in
+`/data/openpilot/third_party/wireguard/`. Connect your comma four to your own
+VPN for uses like remote SSH without sourcing or building the tools. WireGuard
+is off by default. You provide the keys, tunnel configuration, and startup
+setup. Files in `/data/wireguard/` survive normal updates.
+[WireGuard setup guide](docs/WIREGUARD.md)
+
+### Prebuilt official builds and update channels
+
+- **Prebuilt installs and updates** run directly from the official `release` branch
+  without compiling on the device.
+- **Update channels** are `release` for official builds and `dev` for development
+  builds, release candidates, and official builds. **Target Branch** lists those
+  channels when available. **Settings → Software** shows the branch you're running.
+- **Verified downloads** include SHA-256 checksums and build manifests with tagged
+  official builds on [GitHub Releases](https://github.com/mcflycodes/RivPilot/releases)
+  so you can check the files before manual recovery.
 
 ## Vehicle and harness compatibility
 
@@ -182,41 +225,16 @@ This software is licensed under a custom license requiring permission for use.
 
 This project uses software from Haibin Wen and SUNNYPILOT LLC and is licensed under a custom license requiring permission for use.
 
-### Upstream licensing notice
+See [sunnypilot's upstream license and notices](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md#licensing)
+and [LICENSE](LICENSE) for the upstream terms, and [Attribution](ATTRIBUTION.md)
+for pinned upstream commits and versions.
 
-Reproduced verbatim from sunnypilot's `README.md` at
-[`273a337e40`](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md):
+### Data and Sunnylink defaults
 
-> sunnypilot is released under the [MIT License](LICENSE). This repository includes original work as well as significant portions of code derived from [openpilot by comma.ai](https://github.com/commaai/openpilot), which is also released under the MIT license with additional disclaimers.
->
-> The original openpilot license notice, including comma.ai’s indemnification and alpha software disclaimer, is reproduced below as required:
->
-> > openpilot is released under the MIT license. Some parts of the software are released under other licenses as specified.
-> >
-> > Any user of this software shall indemnify and hold harmless Comma.ai, Inc. and its directors, officers, employees, agents, stockholders, affiliates, subcontractors and customers from and against all allegations, claims, actions, suits, demands, damages, liabilities, obligations, losses, settlements, judgments, costs and expenses (including without limitation attorneys’ fees and costs) which arise out of, relate to or result from any use of this software by user.
-> >
-> > **THIS IS ALPHA QUALITY SOFTWARE FOR RESEARCH PURPOSES ONLY. THIS IS NOT A PRODUCT.
-> > YOU ARE RESPONSIBLE FOR COMPLYING WITH LOCAL LAWS AND REGULATIONS.
-> > NO WARRANTY EXPRESSED OR IMPLIED.**
->
-> For full license terms, please see the [`LICENSE`](LICENSE) file.
+Sunnylink is off by default. To use it, opt in and register under **Settings → Sunnylink**.
+Its separate file uploader also starts off and requires its own opt-in. Regular
+comma uploads can run onroad by default. Their on-road toggle controls when
+uploads run. Review the upload and data collection settings directly if you
+want uploads disabled. [sunnypilot's upstream data and logging notes](https://github.com/sunnypilot/sunnypilot/blob/273a337e4017665a383d8dbbc1f2fd9735d769a9/README.md)
 
-### User data
-
-Also from sunnypilot's `README.md` at the same commit; it applies to RivPilot unchanged:
-
-> By default, sunnypilot uploads the driving data to comma servers. You can also access your data through [comma connect](https://connect.comma.ai/).
->
-> sunnypilot is open source software. The user is free to disable data collection if they wish to do so.
->
-> sunnypilot logs the road-facing camera, CAN, GPS, IMU, magnetometer, thermal sensors, crashes, and operating system logs.
-> The driver-facing camera and microphone are only logged if you explicitly opt-in in settings.
->
-> By using this software, you understand that use of this software or its related services will generate certain types of user data, which may be logged and stored at the sole discretion of comma. By accepting this agreement, you grant an irrevocable, perpetual, worldwide right to comma for the use of this data.
-
-Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the work RivPilot
-is built on.
-
-### RivPilot data and Sunnylink defaults
-
-RivPilot-specific defaults outside that upstream notice: **Sunnylink starts disabled** on a fresh install (off until you opt in and register in **Settings → Sunnylink**), and Sunnylink's separate file **uploader opt-in is also off** by default. The inherited comma upload path and Sunnylink uploads are separate settings, and the on-road uploads toggle controls *when* regular uploads are allowed to run (onroad vs offroad only), not whether data is collected — review upload/data collection settings directly if you want uploads disabled.
+Thanks to comma.ai, sunnypilot, AdventurePilot and their contributors for the work RivPilot is built on.
