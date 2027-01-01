@@ -45,7 +45,8 @@ openpilot software folder on persistent storage.
 
 - **Already on `release` or `dev`?** Update or switch between them in
   **Settings → Software** while parked. No reinstall or uninstall needed.
-- **Coming from another branch or fork?** The setup screen appears on new or
+- **On the older `rivpilot-1.0-prebuilt` branch?** Update normally in **Settings → Software** — no reset needed. Once you're updated to the latest build, comma four follows `release` for later updates.
+- **Coming from another fork, the legacy `rivpilot` branch, or a manual archive install?** The setup screen appears on new or
   factory-reset devices. **Factory reset erases all user content and data.** Copy anything
   you want to keep off the device first, including settings, SSH keys, custom
   files, and saved drives. On RivPilot, open **Settings → Software → uninstall RivPilot**,

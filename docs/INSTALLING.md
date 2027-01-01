@@ -35,13 +35,18 @@ are enabled by default.
 
 ## Moving from an existing install
 
-Already on `release` or `dev`? Update or switch channels in **Settings → Software** while parked.
+Already on `release` or `dev`? Update or switch channels in **Settings → Software** while parked —
+no reinstall or reset needed.
 
-**Factory reset erases all user content and data**, including settings, SSH keys, custom files,
-and saved drives. Back up off-device first. On RivPilot, open **Settings → Software → uninstall RivPilot**
-and confirm **uninstall**. Another fork's uninstall button may have a different name.
-On **factory reset**, choose **reset & erase** to continue or **cancel** if you opened it by mistake.
-After reboot, follow [Install on the device](#install-on-the-device).
+On the older `rivpilot-1.0-prebuilt` branch? Update normally in **Settings → Software** — don't reset.
+Once you're updated to the latest build, comma four follows `release` for later updates.
+
+For another fork, the legacy `rivpilot` branch, or a manual archive install, you need the setup screen,
+which appears on a new or factory-reset device. **Factory reset erases all user content and data**,
+including settings, SSH keys, custom files, and saved drives. Back up off-device first. On RivPilot,
+open **Settings → Software → uninstall RivPilot** and confirm **uninstall**. Another fork's uninstall
+button may have a different name. On **factory reset**, choose **reset & erase** to continue or **cancel**
+if you opened it by mistake. After reboot, follow [Install on the device](#install-on-the-device).
 
 ## Verify after install
 
