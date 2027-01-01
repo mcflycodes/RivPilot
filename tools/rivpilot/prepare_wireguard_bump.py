@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 
+from tools.rivpilot.repository import resolve_repo
 from tools.rivpilot.sync_wireguard_readme import (
   BUNDLE, COMMIT_SHA, HEX_SHA256, UPSTREAM, Provenance, archive_url, read_provenance, render_provenance, sync_readme,
 )
@@ -53,7 +54,7 @@ def bump_summary(current: dict[str, Provenance]) -> str:
       not re.fullmatch(HEX_SHA256, digest) for digest in (source.archive_sha, source.binary_sha)
     ):
       raise ValueError("Invalid WireGuard provenance in bump summary")
-  compare = f"https://github.com/mcflycodes/RivPilot/compare/main...{branch}?expand=1"
+  compare = f"https://github.com/{resolve_repo()}/compare/main...{branch}?expand=1"
   return "\n".join((
     "### WireGuard bundle ready for review",
     "",

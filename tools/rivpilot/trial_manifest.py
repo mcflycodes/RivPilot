@@ -29,6 +29,7 @@ import zlib
 from openpilot.system.ui.lib.rivpilot_brand import comma_version, format_label, format_version, parse_stamp
 from tools.rivpilot.qcom_pickle_compare import HF_DEFAULTS, STAGING_BLOBS, blob_id, compare_models, compare_tree, staging_tree
 from tools.rivpilot.release_notes import build_stamp, parse_inputs, read_human_notes
+from tools.rivpilot.repository import resolve_repo
 
 MANIFEST = 'rivpilot-manifest.json'
 FORMAT = 3
@@ -340,6 +341,7 @@ def check_build_info(root, metadata, stamp):
 
 
 def create(root, receipt, comparison):
+  repo = resolve_repo()
   sha = git('rev-parse', 'HEAD')
   submodules = {path: git('-C', path, 'rev-parse', 'HEAD') for path in SUBMODULES}
   for path, commit in submodules.items():
@@ -359,7 +361,7 @@ def create(root, receipt, comparison):
       'release_notes': notes,
       'git_commit': sha,
       'git_commit_date': git('show', '-s', "--format='%ct %ci'", sha),
-      'git_origin': 'https://github.com/mcflycodes/RivPilot.git',
+      'git_origin': f'https://github.com/{repo}.git',
       'build_style': 'prebuilt',
     },
     'rivpilot': rivpilot_info(root, build),
@@ -401,7 +403,7 @@ def create(root, receipt, comparison):
   write_json(receipt, {
     'source_sha': sha,
     'manifest_sha256': digest(root / MANIFEST),
-    'repository': os.environ['GITHUB_REPOSITORY'],
+    'repository': repo,
     'run_id': os.environ['GITHUB_RUN_ID'],
     'run_attempt': os.environ['GITHUB_RUN_ATTEMPT'],
     'workflow_sha': os.environ['GITHUB_WORKFLOW_SHA'],

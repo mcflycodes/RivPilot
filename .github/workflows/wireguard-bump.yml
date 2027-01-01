@@ -32,7 +32,7 @@ env:
 jobs:
   build:
     name: Build and verify the userspace bundle
-    if: github.repository == 'mcflycodes/RivPilot'
+    if: (github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     outputs:
@@ -109,7 +109,7 @@ jobs:
   push:
     name: Push the verified WireGuard bump branch
     needs: build
-    if: github.repository == 'mcflycodes/RivPilot' && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'
+    if: (github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot') && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

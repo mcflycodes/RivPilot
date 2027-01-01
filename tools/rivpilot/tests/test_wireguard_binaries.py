@@ -1,5 +1,6 @@
 """Check the integrity and passive packaging of the vendored WireGuard tools."""
 import hashlib
+import os
 from pathlib import Path
 import re
 import shutil
@@ -143,8 +144,9 @@ class TestWireGuardBinaries(unittest.TestCase):
     workflow = BUMP_WORKFLOW.read_text()
     trigger_block = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
     self.assertEqual(re.findall(r"^  ([\w_]+):", trigger_block, re.MULTILINE), ["workflow_dispatch"])
-    self.assertIn("github.repository == 'mcflycodes/RivPilot'", workflow)
-    self.assertIn("refs/heads/main", workflow)
+    guard = "(github.repository == 'mcflycodes/RivPilot' || github.repository == 'RivPilot/RivPilot')"
+    self.assertIn(f"    if: {guard}\n", workflow)
+    self.assertIn(f"    if: {guard} && github.ref == 'refs/heads/main' && needs.build.outputs.changed == 'true'\n", workflow)
     self.assertIn("bash third_party/wireguard/build-wireguard.sh", workflow)
     self.assertNotIn("pr create", workflow)
     self.assertNotIn("pull-requests: write", workflow)
@@ -274,12 +276,18 @@ class TestWireGuardProvenance(unittest.TestCase):
       sources = write_fixture(Path(directory))
     branch = "chore-wireguard-bump-0.0.20300101-v1.0.20300102"
     self.assertEqual(bump.bump_branch(sources), branch)
-    summary = bump.bump_summary(sources)
-    self.assertIn(f"Pushed branch `{branch}`.", summary)
-    self.assertIn(f"https://github.com/mcflycodes/RivPilot/compare/main...{branch}?expand=1", summary)
-    for source in sources.values():
-      for field in (source.tag, source.commit, source.archive_sha, source.binary_sha):
-        self.assertIn(field, summary)
+    for repo in (None, "mcflycodes/RivPilot", "RivPilot/RivPilot"):
+      with self.subTest(repo=repo), patch.dict(os.environ):
+        if repo is None:
+          os.environ.pop("GITHUB_REPOSITORY", None)
+        else:
+          os.environ["GITHUB_REPOSITORY"] = repo
+        summary = bump.bump_summary(sources)
+        self.assertIn(f"Pushed branch `{branch}`.", summary)
+        self.assertIn(f"https://github.com/{repo or 'mcflycodes/RivPilot'}/compare/main...{branch}?expand=1", summary)
+        for source in sources.values():
+          for field in (source.tag, source.commit, source.archive_sha, source.binary_sha):
+            self.assertIn(field, summary)
 
   def test_branch_and_summary_reject_injected_metadata(self):
     original = provenance.read_provenance(BUNDLE)

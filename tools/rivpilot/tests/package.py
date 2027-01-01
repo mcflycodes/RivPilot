@@ -53,7 +53,7 @@ class PackageTestCase(unittest.TestCase):
       git(repo, 'commit', '-q', '--allow-empty', '-m', 'x')
     return source, files
 
-  def build(self, directory, notes=NOTES, add=lambda tree: None, **inputs):
+  def build(self, directory, notes=NOTES, add=lambda tree: None, *, repository: str | None = 'mcflycodes/RivPilot', **inputs):
     """Package the source as the build script does. add puts built files in the tree. Returns the tree and its receipt."""
     source, files = self.source(directory, notes)
     tree, output = Path(directory) / 'tree', Path(directory) / 'output'
@@ -64,20 +64,25 @@ class PackageTestCase(unittest.TestCase):
     (tree / 'prebuilt').write_bytes(b'')
     add(tree)
     sha = git(source, 'rev-parse', 'HEAD')
-    env = {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_REPOSITORY': 'mcflycodes/RivPilot', 'GITHUB_WORKFLOW_SHA': sha,
+    env = {'GITHUB_RUN_ID': '123', 'GITHUB_RUN_ATTEMPT': '2', 'GITHUB_WORKFLOW_SHA': sha,
            'RIVPILOT_RELEASE_KIND': '', 'RIVPILOT_BUILD_NUMBER': '', 'RIVPILOT_STAGE_NUMBER': '', **inputs}
     with patch.dict(os.environ, env), chdir(source):
+      if repository is None:
+        os.environ.pop('GITHUB_REPOSITORY', None)
+      else:
+        os.environ['GITHUB_REPOSITORY'] = repository
       trial_manifest.create(tree, output / 'receipt.json', output)
     return tree, output / 'receipt.json'
 
-  def artifact(self, directory, kind='release', number='17', stage='', **kwargs) -> Path:
+  def artifact(self, directory, kind='release', number='17', stage='', *, repository='mcflycodes/RivPilot', **kwargs) -> Path:
     """The six files of a build's workflow artifact."""
     def add(tree):
       (tree / trial_manifest.QCOM_REPORT).write_text('{}\n')
       kwargs.get('add', lambda tree: None)(tree)
 
     notes = kwargs.get('notes', NOTES.replace('Build 17', f'Build {number}'))
-    tree, receipt = self.build(directory, notes, add, RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
+    tree, receipt = self.build(directory, notes, add, repository=repository,
+                               RIVPILOT_RELEASE_KIND=kind, RIVPILOT_BUILD_NUMBER=number, RIVPILOT_STAGE_NUMBER=stage)
     output = receipt.parent
     shutil.copy(tree / trial_manifest.QCOM_REPORT, output)
     stamp = (tree / 'RIVPILOT_BUILD').read_text().strip()

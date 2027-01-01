@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that inherited GitHub workflows cannot run in mcflycodes/RivPilot.
+"""Check that inherited GitHub workflows cannot run in mcflycodes/RivPilot or RivPilot/RivPilot.
 
 RivPilot keeps sunnypilot's workflow files so upstream syncs merge cleanly, but only the workflows in
 RUNS_HERE may run here. Every job of every other workflow must start its `if:` with an upstream
